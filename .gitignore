@@ -28,6 +28,7 @@ sessions/
 *.log
 tmp/
 .tmp/
+.tmp_*
 
 # --- Agent scratch ---
 .claude/
