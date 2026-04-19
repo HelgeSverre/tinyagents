@@ -1,0 +1,15 @@
+# Nim build cache
+nimcache/
+nimblecache/
+
+# Nimble dependencies (vendored per-project)
+nimbledeps/
+
+# Compiled binary
+tinyagent
+tinyagent-nim
+*.exe
+
+# Platform / debug
+*.dSYM/
+*.pdb

@@ -1,0 +1,20 @@
+# Haxe / hxcpp build output
+bin/
+out/
+build/
+dump/
+
+# Haxelib local state
+.haxelib/
+
+# Compiled binary
+tinyagent
+tinyagent-haxe
+*.exe
+
+# hxcpp intermediates
+*.obj
+*.o
+*.a
+*.so
+*.dylib

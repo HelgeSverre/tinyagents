@@ -1,0 +1,34 @@
+# --- OS ---
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# --- Editors / IDEs ---
+.vscode/
+.idea/
+*.iml
+.fleet/
+.zed/
+*.swp
+*.swo
+*~
+
+# --- Env / secrets ---
+.env
+.env.*
+!.env.example
+
+# --- tinyagent runtime state ---
+# Session logs live in ~/.tinyagent/sessions/ — not in-tree — but guard against
+# accidental in-tree runs dropping artifacts here.
+.tinyagent/
+sessions/
+
+# --- Logs & temp ---
+*.log
+tmp/
+.tmp/
+
+# --- Agent scratch ---
+.claude/
+.aider*

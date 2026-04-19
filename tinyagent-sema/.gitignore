@@ -1,0 +1,7 @@
+# Sema build output
+.sema/
+target/
+build/
+
+# Compiled binary
+tinyagent-sema

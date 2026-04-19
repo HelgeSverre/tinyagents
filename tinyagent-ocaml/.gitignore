@@ -1,0 +1,20 @@
+# OCaml / dune
+_build/
+_opam/
+*.install
+*.merlin
+.merlin
+
+# Native artifacts
+*.exe
+*.cmi
+*.cmo
+*.cmx
+*.cmxa
+*.cma
+*.o
+*.a
+*.so
+
+# Installed binary (produced by `just build-release`)
+bin/tinyagent-ocaml

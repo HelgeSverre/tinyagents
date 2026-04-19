@@ -1,0 +1,28 @@
+# .NET build output
+bin/
+obj/
+publish/
+
+# User / tooling
+*.user
+*.suo
+*.userprefs
+.vs/
+.vscode/
+.ionide/
+.idea/
+
+# NuGet
+*.nupkg
+.nuget/
+packages/
+
+# Test / coverage
+TestResults/
+coverage/
+*.coverage
+*.coveragexml
+
+# Rider / ReSharper
+_ReSharper*/
+*.DotSettings.user
