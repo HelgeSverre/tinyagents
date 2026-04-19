@@ -1,0 +1,443 @@
+# tinyagent-haxe — journal
+
+Design notes, tradeoffs, and step-by-step metrics for the Haxe implementation.
+
+## Tokens
+
+_To be filled as steps complete._
+
+## Wall clock
+
+Haxe toolchain not yet installed — builds will start once haxe is available.
+
+## LOC
+
+_To be filled as steps complete._
+
+## Startup
+
+_To be filled as steps complete._
+
+## Per-step notes
+
+### Step 1: Hello TUI
+
+**Status:** Code written, **not compiled, not run.** Haxe is not installed on
+the dev box (`which haxe` → not found). Verification per SPEC §Verification
+step 1 ("footer visible, typing works, Ctrl-D exits cleanly, terminal not
+left in bad state") is blocked on a real Haxe install.
+
+**LOC (`wc -l src/*.hx`):**
+
+- `src/Main.hx`: 83
+- `src/Tui.hx`: 231
+- **Total: 314**
+
+**Approach — main-thread only (not threaded yet).**
+SPEC §Implementation spirit plus the plan's Haxe section both point at
+`haxe-concurrent` + three threads (input / agent / render). That split only
+pays for itself once streaming tokens arrive alongside keystrokes — i.e.
+step 3. For step 1 the loop is input-blocks-render-blocks-input and there's
+no real concurrency to buy. Consolidating onto the main thread drops a
+haxelib dependency, cuts ~40 LOC of queue plumbing, and keeps the step-1
+surface area honest. Thread split lands at step 3; `Event.hx` will come
+back then as the queue payload type. `build.hxml` therefore has no `-lib`
+lines yet — everything is stdlib.
+
+**Architectural shape.**
+
+- `Tui.hx` owns raw-mode lifecycle, ANSI primitives, scroll-region setup,
+  footer render, terminal-size query, input buffer state.
+- `Main.hx` is the blocking byte-at-a-time read loop that dispatches keys
+  into `Tui` methods and returns an exit code. The `try` in `main()` is the
+  single place that guarantees `tui.restore()` runs on any exit path,
+  including an unexpected throw.
+- Scroll region `ESC[top;bottomr` carves out rows `[1 .. rows - 4]` so
+  `emitLine` writes above the footer without the footer scrolling off.
+  DECSC/DECRC (`ESC 7` / `ESC 8`) for save/restore — better terminal
+  coverage than SCO SCOSC/SCORC.
+
+**Known step-1 simplifications (revisit later):**
+
+- No SIGWINCH handling. Terminal resize doesn't redraw. `refreshSize()`
+  exists on `Tui` but isn't wired to a signal handler; hxcpp gets us
+  `cpp.vm.Signal` via interop, but that's step-3 territory.
+- Arrow keys / CSI escape sequences aren't fully consumed. A bare `ESC`
+  is a no-op (step-1 spec says so); follow-up bytes from a CSI arrow key
+  leak into the next read iteration but are ignored by the default branch
+  (`[` is printable, then the letter is also printable — so arrows will
+  print `[A` etc. into the buffer). Acceptable for step 1; step 3 will
+  parse CSI properly.
+- UTF-8 input is not decoded. Only 0x20..0x7E bytes are treated as
+  printable. Non-ASCII input is dropped.
+- Status-line is fully hardcoded.
+
+**Haxe-API uncertainty (would validate with a real `haxe build.hxml`):**
+
+- `sys.io.Process("sh", ["-c", "stty size < /dev/tty"])` then
+  `p.stdout.readLine()` — the shape of the constructor and `Input.readLine`
+  is per the Haxe 4 stdlib docs, but I have not seen hxcpp spawn a
+  subprocess under raw-mode stdin. If `readLine` blocks indefinitely or
+  the process inherits the parent tty weirdly, swap to a pre-raw-mode
+  query and cache the result. Currently we query ONCE in the `Tui`
+  constructor (before `enterRawMode`), which should sidestep the tty
+  inheritance question.
+- `Sys.stdin().readByte()` — docs say it throws `haxe.io.Eof` on EOF.
+  Confirmed typed-catch `catch (_:Eof)` is Haxe-4 valid syntax. Not 100%
+  sure Ctrl-D on a raw-mode tty produces a clean EOF vs. returning `0x04`
+  as a byte. The loop handles both (`b < 0` branch and `case 0x04`).
+- `Sys.command("stty -icanon -echo < /dev/tty")` — relies on `/dev/tty`
+  being available. Fine for interactive use; piped stdin (e.g. CI) will
+  break, which is acceptable for a TUI app.
+- `switch { case 0x0D | 0x0A: ... }` — Haxe 4 or-patterns in switch. Per
+  the manual this is legal; unverified on a real compile.
+- `"\x1B"` string-escape — Haxe accepts `\x` two-digit hex escapes in
+  string literals. Confirmed by docs.
+- `public static inline var FOOTER_HEIGHT = 4;` — `static inline var` on
+  a class compiles to a constant. Standard Haxe.
+
+**Plan items that held up:**
+
+- Everything in the plan's "Tech picks" section for Haxe mapped cleanly.
+- The plan suggests `haxe-concurrent` via `-lib` — deferred, as above.
+- Justfile targets were already correct; no change needed for step 1.
+
+**Plan items that needed a tweak when I actually wrote code:**
+
+- None yet — we'll find out on first compile.
+
+### Step 2: Provider client
+
+**Status:** Code written, **not compiled, not run.** Haxe is still not
+installed on the dev box. Verification per SPEC §Verification step 2
+(`tinyagent --debug-prompt "hello"` prints raw provider response to stderr
+and exits 0) is blocked on the toolchain.
+
+**LOC (`wc -l src/*.hx`):**
+
+- `src/Main.hx`: 83 → 135 (+52)
+- `src/Provider.hx`: 0 → 76 (+76, new)
+- `src/Tui.hx`: 231 (unchanged)
+- **Total: 314 → 442 (+128)**
+
+**Approach — haxe.Http primary, curl shell-out as compile-time fallback.**
+Two paths behind `#if use_curl`. Default build uses stdlib `haxe.Http`
+synchronously — matches SPEC §Implementation spirit (no Promises bolted on).
+If hxcpp's bundled mbedTLS can't complete the TLS handshake to
+`api.anthropic.com`, flip `-D use_curl` in `build.hxml` to route through
+`sys.io.Process` and `/usr/bin/curl`. Curl is ubiquitous on dev machines
+and removes the SSL-on-hxcpp question from the critical path for step 2.
+
+The interface/type-class shape the plan called for (`Provider` trait) is
+deferred until step 7 when Groq arrives. Premature for step 2 — the
+second provider is what gives the interface its shape.
+
+**APIs used:**
+
+- `haxe.Json.stringify` — structural anon object → JSON. No escaping
+  concerns since the prompt goes through the encoder.
+- `haxe.Http.setPostData` + `request(true)` + `onData`/`onError` — the
+  stdlib blocking HTTP client. The `true` argument means "POST".
+- `Sys.getEnv`, `Sys.args`, `Sys.stderr().writeString` — unchanged from
+  step 1's usage patterns.
+- `sys.io.Process(cmd, args)` + `stdin.writeString`/`stdin.close` +
+  `stdout.readAll().toString()` + `exitCode()` + `close()` — curl path.
+- `StringTools.startsWith` — for the `--debug-prompt=<value>` form.
+- Conditional compilation with `#if use_curl … #else … #end` and matching
+  conditional `import` blocks — the canonical Haxe pattern.
+
+**Specific concerns a real `haxe build.hxml` would validate:**
+
+- **hxcpp HTTPS via `haxe.Http`** — the big unknown. mbedTLS _usually_
+  ships with hxcpp on macOS and Linux, but validation requires an actual
+  build + a live call to `api.anthropic.com`. If the handshake fails
+  with "SSL not supported" or mbedTLS errors, the fix is `-D use_curl`
+  (already wired) or `-lib hxssl` (which may not install cleanly on
+  Haxe 4.3 — flagged in README).
+- **`haxe.Http` error body exposure** — on error, hxcpp _sometimes_
+  populates `http.responseData` with the server's error body and
+  _sometimes_ leaves it null (this is target-dependent; on neko it's
+  populated, on hxcpp it varies by version). The code surfaces both
+  `onError` message and `responseData` when present.
+- **`Sys.getEnv` return type** — docs say `String` (not `Null<String>`
+  explicitly), but the runtime does return `null` for unset variables
+  on hxcpp. `key == null || key == ""` handles both.
+- **`Sys.args()` on hxcpp** — per docs, returns program args excluding
+  argv[0]. Confirmed by reading the Haxe std source.
+- **Anon object field order in `Json.stringify`** — Haxe preserves
+  declaration order for structurally-typed objects on hxcpp; field names
+  are emitted as bare identifiers which is valid JSON (quoted).
+- **Process.close() semantics** — calling `close()` after `exitCode()`
+  is the documented sequence; `exitCode()` blocks until the child exits.
+- **Conditional compilation import scoping** — `#if` around `import`
+  statements is the recommended pattern per the Haxe manual; only the
+  matching branch's imports are evaluated.
+
+**Tech-picks items that held up when writing code:**
+
+- `haxe.Http` with `setPostData` + `request(true)` matched docs 1:1.
+- `haxe.Json.stringify` with anon objects — clean.
+- `Sys.getEnv` + `Sys.args` — straightforward.
+
+**Tech-picks items that needed a tweak:**
+
+- Plan said "stdlib `haxe.Http` (sync) driven from a worker thread."
+  For step 2 there's no worker thread — we're blocking the main thread
+  on purpose because the TUI isn't in play on the `--debug-prompt` path.
+  Thread split arrives at step 3 (streaming) when a background reader
+  is actually needed.
+- Plan didn't anticipate the hxcpp-HTTPS question; the `-D use_curl`
+  escape hatch was added in response to re-reading the tech picks and
+  noting hxcpp SSL has a spotty reputation across Haxe versions.
+
+### Step 3: Streaming
+
+**Status:** Code written, **not compiled, not run.** Haxe is still not
+installed on the dev box (`which haxe` → not found). Verification per
+SPEC §Verification step 3 ("tokens appear character-by-character for
+5-second prompts; Esc cancels the stream without crashing") is blocked
+on the toolchain. `--stream-prompt` is the cleanest first thing to try
+on a real box — it exercises the reader thread + curl + SSE parser
+without the TUI layer.
+
+**LOC (`wc -l src/*.hx`):**
+
+- `src/Main.hx`: 135 → 285 (+150)
+- `src/Provider.hx`: 76 → 292 (+216)
+- `src/Tui.hx`: 231 → 347 (+116)
+- **Total: 442 → 924 (+482)**
+
+**Libs added:** `haxe-concurrent` via `-lib haxe-concurrent` in
+`build.hxml`. (Ended up using only `sys.thread.Mutex` and
+`sys.thread.Thread` from the stdlib — `sys.thread` has been stdlib
+since Haxe 4.0 and is the part of the concurrency story we actually
+touched. The `-lib` line stays for forward compatibility with step 4+
+which may want `hx.concurrent.collection.Queue` or similar; can be
+dropped if the next step also gets by on stdlib alone.)
+
+**Architecture — "monitor Tui" over actor-with-queue.**
+Considered two shapes for the render path:
+
+1. **Shared Tui + per-method Mutex** (chosen). Every public method of
+   `Tui` takes a single lock, does its work, releases. The reader
+   thread and the input thread both call `Tui.appendChunk` / `emitLine`
+   / `drawFooter` directly.
+2. Dedicated render thread fed by a `ConcurrentQueue<Event>`. More
+   "correct" per the SPEC's three-loops sketch, but requires an `Event`
+   sum type, a queue impl, and another thread. About +80 LOC for zero
+   visible benefit at step 3 — tokens come in at human reading speed,
+   contention is nil.
+
+Went with (1). Revisiting at step 6 when tool output also competes for
+the render path is cheap because the method boundary is already the
+synchronization boundary.
+
+**Provider.streamPrompt shape.**
+Callbacks, not iterators. The F# reference yields a `Delta` via
+`IAsyncEnumerable`; the natural Haxe translation is either a callback
+set or a message queue. Callbacks won on two counts: (a) no allocation
+per delta, (b) the reader thread is already the "loop" — we don't need
+another layer.
+
+Signature:
+
+```haxe
+streamPrompt(prompt, apiKey, {onChunk, onStop, onError},
+             stopFlag, onProcess)
+```
+
+`onProcess` is a "process-captured" hook so Main can save the
+`Process` handle and kill it from the input thread on Esc. Keeps
+Provider from having to know about ProcessHandle.
+
+**Cancellation belt-and-braces.**
+
+1. `stopFlag.get()` checked before every `readLine()`.
+2. `process.kill()` from the input thread when Esc lands — this EOFs
+   the pipe and releases any blocked `readLine()`.
+3. `catch (_:haxe.io.Eof)` in the reader → break out.
+
+Why both: the reader is blocked inside `readLine()` waiting for the
+next `\n`. Anthropic's SSE stream emits `event: ping` keepalive about
+every 15 seconds, which would be our only unblock without the kill.
+With kill(), Esc is effectively instant.
+
+**SSE parser.** Line-splitter only. Accumulate `data:` lines into a
+buffer, blank line → feed to `haxe.Json.parse`, dispatch on `type`.
+40 LOC (the F# impl is larger because it returns an
+`IAsyncEnumerable`). We don't even look at `event:` prefixes — the
+JSON body always carries the `type` field, so that's authoritative.
+
+**Haxe APIs a real `haxe build.hxml` would validate** (biggest → smallest):
+
+1. **`sys.thread.Mutex` API** — `new Mutex()`, `acquire()`, `release()`.
+   This is documented as stdlib since Haxe 4.0 on sys targets
+   (hxcpp/neko/hashlink/java/python). If the class moved or the method
+   names differ on the installed version, the fallback is
+   `hx.concurrent.lock.RLock` from haxe-concurrent (`execute(() -> ...)`
+   pattern). Documented but not verified against a real compile.
+2. **`sys.thread.Thread.create(fn)`** — signature documented as
+   `static function create(job:Void->Void):Thread`. No interrupt /
+   cancel API on the thread itself, which is why we use a stopFlag +
+   process kill for cancellation.
+3. **`sys.io.Process.stdout.readLine()` semantics on hxcpp under a
+   live streaming socket** — `haxe.io.Input.readLine()` is documented
+   as "reads until `\n` or EOF". Unknown whether hxcpp's pipe buffering
+   delivers SSE chunks line-by-line in practice, or whether we'd need
+   `readByte` + hand-rolled line framing. If `readLine()` buffers too
+   aggressively and blocks until several lines are available, tokens
+   will appear in bursts instead of inline. Fix: replace with a
+   byte-by-byte loop + `\n` split.
+4. **`sys.io.Process.kill()`** — documented to exist on sys targets.
+   On hxcpp it SIGTERMs the child. Haven't verified it's a no-op on
+   an already-exited child vs. throwing.
+5. **`#if !use_curl` at file scope around `import haxe.Http`** — standard
+   conditional compilation; confirmed by the Haxe manual.
+6. **`typedef StopFlag = { function get():Bool; }`** — structural
+   subtyping via anonymous-with-method typedef. Valid Haxe, but I've
+   only seen it spelled `{ var get : Void -> Bool; }` before; compiler
+   should accept both. If not, switch to the field-var form.
+7. **`process.stdin.writeString` / `process.stdin.close()`** — used in
+   step 2 without concerns; reused here unchanged.
+
+**haxe-concurrent specifically:**
+I deliberately avoided naming any `hx.concurrent.*` class in the code
+because the package has had a few name churns across releases (the
+haxelib page lists `hx.concurrent.atomic.AtomicBool`, older posts
+reference `hxconcurrent.*`, and the class existence / method names
+were unverifiable without a live `haxelib install`). The Mutex-wrapped
+Bool in Main.hx (`StopFlag` class) does the same job with sys.thread
+primitives only. The `-lib` line is in `build.hxml` for future steps
+that may need the collections, but nothing in step 3 actually imports
+from it. **Drop the line if a real haxelib install fails on
+`haxe-concurrent`.**
+
+**Plan items that held up:**
+
+- curl-via-`sys.io.Process` for streaming. Exactly what the plan said.
+- Mutex-guarded shared Tui. Called out explicitly as an option; picked it.
+- stopFlag + process.kill for cancellation. Exactly what the plan said.
+- SSE line-splitter is trivial. Confirmed: ~40 LOC.
+
+**Plan items that needed a tweak when writing the code:**
+
+- **Event.hx.** The plan allowed for a separate file if we went the
+  actor route. We didn't — `StopFlag` and `ProcessHandle` are small
+  enough to live inline in Main.hx. No Event sum type was needed for
+  step 3; tokens flow through direct method calls. `Event.hx` lands
+  at step 6 or 7 when there are more signal types (ToolStart, ToolEnd,
+  DelegateStart, …).
+- **`haxe-concurrent` naming.** The plan said "verify against docs;
+  alternates include hxConcurrent". Couldn't verify without a
+  toolchain; kept the `-lib` reference but didn't depend on any of
+  its types. Risk: low — stdlib `sys.thread` covers step 3's needs.
+- **Non-reentrant Mutex.** First draft had `drawFooter()` call itself
+  from inside the lock via nested calls; had to split into a public
+  `drawFooter()` and a private `drawFooterLocked()` to avoid re-
+  acquiring from the same thread. hxcpp's `sys.thread.Mutex` is not
+  documented as reentrant — assumed non-reentrant to be safe.
+- **`streamingLineOpen` state.** The plan talked about "tokens render
+  inline above the footer" but didn't address what happens when a
+  stream and a subsequent `[user]` line coexist in scrollback. Added
+  a small state flag so `emitLine` closes a mid-write stream line
+  before starting a new one. Keeps scrollback tidy.
+
+**Does the step-2 code still compile alongside step 3?**
+By inspection, yes. `debugPrompt` is unchanged line-for-line — only
+new code was added to `Provider.hx`. The `#if use_curl` / `#else`
+split around `import haxe.Http` was tightened to `#if !use_curl`
+so the unconditional `import sys.io.Process` at the top isn't
+duplicated; both branches of `debugPrompt` still compile the same
+way. `Main.runDebugPrompt` is byte-identical to step 2; the
+`parseDebugPrompt` helper was generalized to `parseFlag(args, name)`
+but the call site behaves the same. `Tui` gained a `lock` field and
+`lock.acquire()/release()` wraps around every public method that
+previously ran unguarded — single-threaded step-1 and step-2 code
+paths acquire an uncontested mutex, which is a few nanoseconds of
+overhead. No behavioural change.
+
+### Step 4: JSONL session log
+
+**Approach.** New `Session.hx` owns the `sys.io.FileOutput` (opened with `sys.io.File.append`) + in-memory `Meta` struct, guarded by a `sys.thread.Mutex` — same monitor pattern as `Tui`. Entries are plain Haxe anon-objects (`{type: "message", id: ulid, ts: iso, ...}`), _not_ an enum ADT — hxcpp's `haxe.Json.stringify` serializes anon-structs in declaration order and an enum-with-args would have needed a hand-rolled per-variant encoder. Trade-off: no compile-time exhaustiveness on entry shape. Revisit at step 5 if tool_use / tool_result growth gets hairy.
+
+**LOC delta (by inspection).** Main.hx 285 → 497 (+212), Provider.hx unchanged, Tui.hx unchanged, **new** Session.hx 568. Total impl +780.
+
+**Meta cadence.** Rewritten on clean exit and every N=20 entries. JSONL flushed after every append; at most 19 entries' aggregated meta can lag on a hard kill.
+
+**`--resume`**. Hand-rolled `last` resolver scans `~/.tinyagent/sessions/` for the most-recently-modified `*.jsonl`. Replay reads the file line-by-line, parses each with `haxe.Json.parse`, and pushes user + assistant messages into the scrollback via `Tui.emitLine` before returning to the input loop appending to the same file.
+
+**Directory creation.** `sys.FileSystem.createDirectory` on Haxe 4.3 is documented as `mkdir -p`-equivalent, but to stay portable with older toolchains we walk parents manually (`~` → `~/.tinyagent` → `~/.tinyagent/sessions`).
+
+**APIs a real build would most need to validate.** Risk-ordered:
+
+1. `sys.io.File.append(path, false)` returning `FileOutput` — semantics on macOS / Linux hxcpp.
+2. `FileOutput.writeString` + `.flush()` vs. kernel buffering.
+3. `haxe.Json.stringify` preserving anon-struct declaration order on hxcpp (same assumption as step 2 already relies on).
+4. `sys.FileSystem.createDirectory` recursion behavior.
+5. `Sys.getEnv("HOME")` → `null` handling.
+6. `haxe.Json.parse` round-trip with `usage` nested map + `content` array.
+
+**Verification gap.** Haxe still not installed on this dev box. Nothing compiled or run. Steps 1–4 code paths are written but unverified. First real build should run:
+
+```
+haxelib install haxe-concurrent && haxe build.hxml && \
+  ./bin/Main --stream-prompt "say OK" && \
+  jq -c 'select(.type=="message")' ~/.tinyagent/sessions/*.jsonl
+```
+
+### Step 5: Tools
+
+**Status.** Code written, **not compiled, not run.** Haxe still not installed on the dev box (`which haxe` → not found). Verification per SPEC §Verification step 5 ("LLM-driven `bash("ls")`, `read("README.md")`, `write("/tmp/x","hi")`, `grep("foo","src/")` all succeed end-to-end") is blocked on both toolchain install AND step 6 agent-loop wiring. `--tool-test` provides a proxy verification path: single-shot tool invocation with JSON args, no LLM in the loop.
+
+**LOC delta** (`wc -l src/*.hx`):
+- `src/Main.hx`: 497 → 538 (+41, just the `--tool-test` dispatch + `findToolTest` helper)
+- `src/Tool.hx`: 0 → 893 (+893, new — includes ~250 lines of commentary)
+- Provider/Session/Tui: unchanged
+- **Total: 1704 → 2638 (+934)**
+
+**Shape.**
+- `typedef Tool = {name, description, inputSchema, run}`. Anon-struct, structural typing — no class hierarchy. `inputSchema` is a tree of `haxe.DynamicAccess<Dynamic>` + nested Arrays which `haxe.Json.stringify` serializes to the JSON Schema shape providers expect in their `tools: [...]` field.
+- `typedef ToolResult = {content, isError, truncated, originalBytes}`. Anon-struct, matches SPEC §Architectural contracts. The CLI harness emits snake_case (`is_error`, `original_bytes`) on the wire per SPEC.
+- `class Registry` — lazy-init `Map<String, Tool>` with `get`, `names`, `all`, `schemaJson`. Four entries. Could be a macro if the list grew; not worth it at n=4.
+- `class ToolTest` — step-5 CLI harness. `ToolTest.run(name, jsonArgs)` is the single entry point; also what step 6 will reuse from the agent loop without Main in the way.
+
+**Per-tool notes.**
+- **`read`**. Binary detection via NUL-byte sniff on the first 8 KiB (same rule `git` uses). `originalBytes` comes from `sys.FileSystem.stat(path).size`. Trailing-empty-line handling so a 3-line file with terminator `\n` reports as 3 entries, not 4.
+- **`write`**. Inline `mkdir -p` (dup of Session.Paths.mkdirP — kept Tool.hx standalone instead of importing the whole session module). `bytes_written` uses `Bytes.ofString(content).length` so it's true UTF-8 byte count, not code-unit count.
+- **`bash`**. Three-thread shape per invocation: main thread reads stdout, one spawned thread drains stderr (prevents the classic pipe-buffer deadlock when a command writes 70 KB of errors and the kernel pipe buffer is 64 KB), one watchdog thread sleeps `timeout_s` and `Process.kill()`s on expiry. Cap: 100 KiB OR 2000 lines, whichever first; we still count `originalBytes` on discarded output. `Process.kill()` only SIGTERMs the direct child — **true process-tree kill needs `kill -- -PID` on the pgid, which Haxe's stdlib does not expose**. Documented as a trap.
+- **`grep`**. `RgProbe.available()` caches the result of a one-shot `rg --version` spawn. On fallback, we map `glob?` to `--include=<glob>` for POSIX grep. Exit-code policy: 1 = empty result (not an error — both `rg` and `grep` exit 1 on no match), ≥2 = real error.
+
+**Schema-building idiom.** Nested `DynamicAccess<Dynamic>` trees via a tiny `Schema` helper class (`prop`, `propWithDefault`, `obj`). Considered anon-object literals; JSON Schema's `additionalProperties: false` + `required: [...]` arrays + per-field `default` made the anon form noisy. DynamicAccess won on readability.
+
+**APIs a real `haxe build.hxml` would most need to validate** (risk-ordered):
+
+1. **`sys.io.Process.kill()`** on hxcpp — docs say SIGTERM to direct child, but I haven't watched it run. Error behaviour on an already-exited child is untested; `try/catch` wraps it.
+2. **Watchdog thread seeing outer-scope `self.timedOut` mutation** — relies on closure-captures-by-reference on sys targets. The same pattern is already used in Provider.hx step 3 for `stopFlag`, so confidence is moderate.
+3. **`sys.FileSystem.stat(path).size` field** — docs describe `FileStat.size: Int` but hxcpp's per-version adherence is untested. If missing, fall back to reading the file and counting bytes.
+4. **`sys.io.File.read(path, true)` + `.read(n)` returning Bytes** — used for the NUL-byte binary probe. Standard stdlib, unverified on hxcpp here.
+5. **`haxe.Json.stringify` on a `DynamicAccess<Dynamic>` tree with nested Arrays** — should serialize fields as if they were anon-struct fields via Reflect. Same assumption step 2 + step 4 already rely on.
+6. **`Process.stdout.readLine()` / `Process.stderr.readLine()` lifecycle under `Process.kill()`** — expected EOF on kill; the `catch (_:Eof) break` path handles it.
+7. **`Sys.sleep(timeoutS:Int)` accepting an Int where the signature is `Float`** — Haxe auto-promotes Int to Float in arithmetic contexts but the param rule is stricter. If the compiler balks, cast: `Sys.sleep(cast timeoutS)`.
+8. **`sys.thread.Thread.create` from inside a `ToolTest.run` call on the main thread** — spawned threads should live at least until the main thread exits. hxcpp's default is detached-ish; if the process exits while threads are running the OS cleans them up.
+
+**Non-goals addressed.**
+- **No process-tree kill.** SPEC says "Kill process tree on timeout"; we kill the direct child only. Children that `setsid` into their own pgroup will outlive the kill. Documented as a step-5 compromise.
+- **Not wired into agent loop.** SPEC verification step 5 calls for LLM-driven tool calls; that's step 6's job. `--tool-test` is the step-5 smoke harness.
+
+**By-inspection check of prior-step code.** Main.hx's new `findToolTest` helper lives above `parseFlag` and does not touch existing flag parsing. Everything after `if (tt != null) return ToolTest.run(...)` is byte-identical to step 4. `ToolTest` is a new import-free top-level name — no collision with existing `Entries` / `Ulid` / `Time` / `Paths` / `Git`. `src/Tool.hx` only imports stdlib (`haxe.Json`, `haxe.io.*`, `sys.*`) — no haxelib deps added. `build.hxml` unchanged. Steps 1–4 should still compile.
+
+**Verification gap.** Same as previous steps — Haxe not installed, nothing compiled or run. First real build should run:
+
+```
+haxe build.hxml && \
+  ./bin/Main --tool-test read  '{"path":"README.md","limit":5}' && \
+  ./bin/Main --tool-test write '{"path":"/tmp/ta-step5","content":"hi\n"}' && \
+  ./bin/Main --tool-test bash  '{"command":"echo hello"}' && \
+  ./bin/Main --tool-test grep  '{"pattern":"Tool","path":"src"}'
+```
+
+### Step 6: Agent loop
+
+### Step 7: Second agent + delegate
+
+### Step 8: read_history + safe buffer + planner

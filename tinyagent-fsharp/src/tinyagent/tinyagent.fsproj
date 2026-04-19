@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>tinyagent</AssemblyName>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\prompts\explorer.md" Link="prompts\explorer.md" LogicalName="prompts.explorer.md" />
+    <EmbeddedResource Include="..\..\prompts\planner.md" Link="prompts\planner.md" LogicalName="prompts.planner.md" />
+    <EmbeddedResource Include="..\..\prompts\coder.md" Link="prompts\coder.md" LogicalName="prompts.coder.md" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Compile order matters: leaves first, roots last. -->
+    <Compile Include="Common.fs" />
+    <Compile Include="Resources.fs" />
+    <Compile Include="Providers/Json.fs" />
+    <Compile Include="Providers/Sse.fs" />
+    <Compile Include="Session/Log.fs" />
+    <Compile Include="Session/Meta.fs" />
+    <Compile Include="Providers/Anthropic.fs" />
+    <Compile Include="Providers/Groq.fs" />
+    <Compile Include="Tools/Types.fs" />
+    <Compile Include="Tools/Read.fs" />
+    <Compile Include="Tools/Write.fs" />
+    <Compile Include="Tools/Bash.fs" />
+    <Compile Include="Tools/Grep.fs" />
+    <Compile Include="Tools/Task.fs" />
+    <Compile Include="Tools/ReadHistory.fs" />
+    <Compile Include="Tools/Registry.fs" />
+    <Compile Include="Agents/Spec.fs" />
+    <Compile Include="Tui.fs" />
+    <Compile Include="Agents/Loop.fs" />
+    <Compile Include="Tools/Delegate.fs" />
+    <Compile Include="App.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,43 @@
+set shell := ["bash", "-uc"]
+
+bin_name := "tinyagent-fsharp"
+local_bin := env_var_or_default("LOCAL_BIN", env_var("HOME") + "/.local/bin")
+project_dir := justfile_directory()
+proj := project_dir + "/src/tinyagent"
+runtime := "osx-arm64"
+built_dll := proj + "/bin/Debug/net10.0/tinyagent.dll"
+publish_dir := proj + "/bin/Release/net10.0/" + runtime + "/publish"
+
+default:
+    @just --list
+
+# Build + run. Optional path is used as the session's starting cwd.
+dev path=".":
+    @just build
+    cd "{{path}}" && dotnet "{{built_dll}}"
+
+# Build the binary (debug profile).
+build:
+    dotnet build "{{proj}}" -c Debug --nologo -v minimal
+
+# Release single-file publish (NativeAOT-capable once we add trimming-compatible deps).
+build-release:
+    dotnet publish "{{proj}}" -c Release -r {{runtime}} \
+      --self-contained true \
+      -p:PublishSingleFile=true \
+      --nologo -v minimal
+
+# Remove build artifacts.
+clean:
+    rm -rf "{{proj}}/bin" "{{proj}}/obj"
+
+# Install the release binary to ~/.local/bin (or $LOCAL_BIN).
+install: build-release
+    mkdir -p "{{local_bin}}"
+    install -m 0755 "{{publish_dir}}/tinyagent" "{{local_bin}}/{{bin_name}}"
+    @echo "installed: {{local_bin}}/{{bin_name}}"
+
+# Remove the installed binary.
+uninstall:
+    rm -f "{{local_bin}}/{{bin_name}}"
+    @echo "uninstalled: {{local_bin}}/{{bin_name}}"

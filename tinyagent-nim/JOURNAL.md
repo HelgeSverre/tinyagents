@@ -1,0 +1,167 @@
+# tinyagent-nim — Journal
+
+Notes, tradeoffs, and surprises from implementing the tinyagent spec in Nim 2.2.
+
+## Result
+
+All eight steps of the spec are implemented end-to-end.
+
+- `just build` green, no warnings.
+- `just build-release` produces a **549 KB** single binary (arm64 macOS).
+- Cold start: **~4.5 ms** (`tinyagent --help`). The spec targets <300 ms; we're 70× under.
+- Stdlib-only. Zero nimble dependencies after step 1.
+
+## Lines of code
+
+```
+app.nim                   502   orchestration + agent loop + batch mode
+providers/anthropic.nim   244   messages.create + SSE delta translation
+providers/groq.nim        259   OpenAI-compatible adapter (to/from our format)
+session/log.nim           223   JSONL writer + meta + loader + lastSessionId
+tui.nim                   190   raw termios + scroll region + footer
+core.nim                  177   sum types, ULID, content blocks, truncation
+tools/task.nim            165   task_create/update/list/get_active + render
+tools/read_history.nim    131   paged summaries + expand + manifest builder
+tinyagent.nim              88   CLI entrypoint
+tools/registry.nim         80   tool registry + mini JSON-Schema validator
+tools/bash.nim             73   streamed osproc + timeout + truncation
+tools/{read,grep,write}  151   straightforward wrappers
+tools/delegate.nim         48   callback tool + schema
+agents/spec.nim            57   AgentSpec + promptRender + staticRead
+total                   2388
+```
+
+## Design choices
+
+- **Sync HTTP via `std/httpclient`.** The project notes suggested `chronos` for
+  async streaming. In practice, `std/httpclient` with `-d:ssl` drives both
+  `api.anthropic.com` and `api.groq.com` just fine, and `resp.bodyStream.readLine`
+  delivers SSE lines promptly on macOS. Adding chronos would have meant pulling
+  in `nim-chronos`, `nim-http-utils`, and their transitive tree, plus wrestling
+  with OpenSSL linkage on macOS Sonnet. Sync + a worker thread per call is
+  strictly less complexity.
+
+- **Thread per provider call with a shared-memory channel.** `Channel[T]` in
+  Nim 2 _must_ live in shared memory when the sender isn't global. I learned
+  this the hard way — a stack-local channel compiles and partially runs but
+  faults inside the thread trampoline. Fix: `allocShared0(sizeof(Channel[T]))`,
+  `deallocShared` after `joinThread`. Noted in `app.nim` above the allocation.
+
+- **Variant objects everywhere.** `ContentBlock`, `Delta`, `Event` are all
+  tagged unions with a `case kind` discriminator. Nim's exhaustiveness on
+  `case d.kind` in the stream loop caught two missing branches during
+  development before running the code. Clean fit for this shape.
+
+- **Compile-time embed of prompt templates** via `staticRead("../../../prompts/...")`.
+  The released binary has no runtime filesystem dependency beyond
+  `~/.tinyagent/sessions/`. Matches the "single binary" design axiom.
+
+- **No external JSON library.** `std/json` is verbose but complete.
+  `jsony` would have been prettier for the tagged variants, but sticking to
+  stdlib kept the dep list at zero.
+
+- **CLI: hand-rolled.** Nim's `parseopt` doesn't consume `val` after a
+  space-separated flag unless you use `shortNoVal`/`longNoVal` whitelists.
+  A 20-line hand-rolled loop is clearer and accepts positional args as the
+  batch prompt. No `cligen` needed for five flags.
+
+## Traps I hit
+
+- **`Thread[T]` cannot be returned by value.** Copying the `Thread` handle
+  breaks the internal pthread state. My first pass had
+  `proc streamAnthropic(...): Thread[Job]` — it segfaulted with a nil dataFn
+  inside `threadProcWrapDispatch`. Fix: callers pre-declare `var thr: Thread[Job]`
+  and pass it by `var` to a `start*` proc. Spec's known-trap note about `osproc`
+  applies here in spirit: Nim threading primitives want exactly one stack slot
+  per handle.
+
+- **`std/osproc.readLine` / `errorStream` deadlocks.** Honored the warning —
+  bash tool uses `poStdErrToStdOut` (merge streams) + `readData` with an 8 KB
+  buffer, polling `p.running`. No `readLine` anywhere near a child process.
+
+- **Channels on the stack.** See above. The compiler doesn't warn.
+
+- **`$` on enum recursion.** I defined
+  `proc `$`*(a: AgentKind): string = ($a)`as a "helper" — that's an unbounded
+recursion. Nim's generated`$`for`enum = "string-literal"` members already
+  returns the string-literal form. Removed. Classic foot-gun; no runtime error,
+  just a stack overflow with no traceback.
+
+- **Anthropic message invariants.** I initially dumped tool_use JSONL entries
+  back into the `messages` array when building the provider request, in
+  addition to the assistant message's inline tool_use blocks. Anthropic rejects
+  this with `tool_use ids must be unique`. Also: any sub-agent entries (from
+  `delegate`) interleaved between a tool_use and its tool_result cause a
+  different 400: `tool_use ... without tool_result blocks immediately after`.
+  Fix: filter entries by `agent` field when reconstructing, so each agent sees
+  only its own turns plus the delegate tool_result.
+
+- **Esc cancel during streaming.** Fixed-mode `tcGetAttr` / `tcSetAttr` state
+  machine: while streaming we flip to `VMIN=0 VTIME=0`, poll stdin in the
+  consume loop, set a shared `ptr bool` cancel flag, and the HTTP thread
+  checks it between SSE lines. On end of turn we flip back to `VMIN=1`.
+
+## What felt elegant
+
+- Embedding prompts at compile time with `staticRead` — the binary really is
+  standalone, no path logic at runtime.
+- Variant objects for `ContentBlock` + Anthropic's on-the-wire `{"type":...}`
+  shape — `case kind` matches the spec's ADT sketch almost line-for-line.
+- `truncateOutput` in `core.nim` applies the 100 KB / 2000-line rule in one
+  place; every tool calls it and gets the same `(body, truncated, bytes)`
+  triple. No ceremony.
+- SSE parsing is ~30 lines. Line-per-line reads from the HTTP body stream,
+  accumulate `data:` prefixes, dispatch on empty-line boundary. Nothing exotic.
+- The history manifest + `read_history` contract: counts + range + "call
+  read_history with …" — fits in 4 lines of string, and the model uses it
+  correctly without any additional fine-tuning.
+
+## What fought me
+
+- **Subprocess streaming.** The spec was right: `std/osproc` feels like a
+  loaded foot-gun. I ended up with merge-stdout+stderr + raw `readData` + a
+  deadline-loop + explicit SIGKILL on timeout. It works but it's the least
+  elegant module in the tree. If I rewrote it I'd spawn via `posix.pipe` +
+  `fork` + `execvp` directly and cut `osproc` entirely.
+
+- **Nim thread ergonomics.** Threads need `{.thread, nimcall.}`, handles can't
+  cross stack frames, channels need shared allocation, the compiler lets all
+  of that compile clean. The failure modes are silent segfaults with no
+  traceback. Once I internalized "every thread handle lives exactly where
+  it's joined, every channel comes from `allocShared0`," things stabilized.
+
+- **Unused-import warnings.** Nim 2.2 is noisy about imports; kept me honest
+  but required several cleanup passes. Not a real problem.
+
+## Deviations from spec
+
+- No interactive "re-expand collapsed tool output" keybind. Output streams
+  inline during execution (head + tail summary at end); you can `jq` the
+  JSONL for the full body. Could add a `/expand <callid>` command in a later
+  pass.
+- `/` slash commands are minimal — only `/agent <kind>` and `/exit`. Nothing
+  else on the roadmap for v1.
+- Context-window display (`ctxUsed/ctxBudget`) shows a constant 200 000 as the
+  budget. A per-model budget map would be trivial to add (`anthropic` models
+  are ~200 k; `llama-4-scout` ~128 k).
+- Safe-buffer budget is measured in characters (chars/4 ≈ tokens) rather than
+  doing a real tokenizer round-trip. Keeps the dependency list at zero.
+
+## End-to-end smoke results
+
+- `--debug-prompt "hello"` → raw JSON to stderr, text to stdout, exit 0.
+- `--batch "create /tmp/tinyagent-nim-test.txt with 'ok'"` → file created,
+  coder confirms, exit 0.
+- `--batch "describe codebase; delegate to explorer"` → coder calls
+  `delegate(explorer, …)` → explorer uses `bash` (tree), returns a summary →
+  coder incorporates and finishes.
+- 60-entry synthetic session + `--resume` + `read_history({query:"turn 3"})`
+  → model retrieves exact entries including older-than-buffer items.
+
+## Perf snapshot
+
+```
+binary       549 KB (release -d:lto --opt:speed)
+cold start     4.5 ms
+first token  ~350 ms (Anthropic Opus, not our latency)
+```

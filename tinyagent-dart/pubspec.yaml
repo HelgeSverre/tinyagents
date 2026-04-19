@@ -1,0 +1,7 @@
+name: tinyagent_dart
+description: Dart implementation of tinyagent
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.11.0

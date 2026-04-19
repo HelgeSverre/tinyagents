@@ -1,0 +1,36 @@
+set shell := ["bash", "-uc"]
+
+bin_name := "tinyagent-kotlin"
+local_bin := env_var_or_default("LOCAL_BIN", env_var("HOME") + "/.local/bin")
+project_dir := justfile_directory()
+built_jar := project_dir + "/build/libs/tinyagent-kotlin.jar"
+
+default:
+    @just --list
+
+# Build + run. Optional path is used as the session's starting cwd.
+dev path=".":
+    @just build
+    cd "{{path}}" && gradle -q -p "{{project_dir}}" run
+
+# Build the JVM jar (debug profile).
+build:
+    cd "{{project_dir}}" && gradle -q assemble
+
+# Release build. nativeCompile added at step 1.
+build-release:
+    cd "{{project_dir}}" && gradle -q build
+
+# Remove build artifacts.
+clean:
+    cd "{{project_dir}}" && gradle -q clean
+
+# Install the release binary to ~/.local/bin (or $LOCAL_BIN).
+# Deferred at scaffold time — activates at step 1 once nativeCompile is wired.
+install: build-release
+    @echo "install deferred: nativeCompile landing at step 1"
+
+# Remove the installed binary.
+uninstall:
+    rm -f "{{local_bin}}/{{bin_name}}"
+    @echo "uninstalled: {{local_bin}}/{{bin_name}}"

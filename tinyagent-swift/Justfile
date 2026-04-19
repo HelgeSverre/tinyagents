@@ -1,0 +1,37 @@
+set shell := ["bash", "-uc"]
+
+bin_name := "tinyagent-swift"
+local_bin := env_var_or_default("LOCAL_BIN", env_var("HOME") + "/.local/bin")
+project_dir := justfile_directory()
+built_bin := project_dir + "/.build/debug/tinyagent-swift"
+
+default:
+    @just --list
+
+# Build + run. Optional path is used as the session's starting cwd.
+dev path=".":
+    @just build
+    cd "{{path}}" && "{{built_bin}}"
+
+# Build the binary (debug profile).
+build:
+    cd "{{project_dir}}" && swift build
+
+# Release build (optimized, for install).
+build-release:
+    cd "{{project_dir}}" && swift build -c release
+
+# Remove build artifacts.
+clean:
+    cd "{{project_dir}}" && swift package clean
+
+# Install the release binary to ~/.local/bin (or $LOCAL_BIN).
+install: build-release
+    mkdir -p "{{local_bin}}"
+    install -m 0755 "{{project_dir}}/.build/release/tinyagent-swift" "{{local_bin}}/{{bin_name}}"
+    @echo "installed: {{local_bin}}/{{bin_name}}"
+
+# Remove the installed binary.
+uninstall:
+    rm -f "{{local_bin}}/{{bin_name}}"
+    @echo "uninstalled: {{local_bin}}/{{bin_name}}"

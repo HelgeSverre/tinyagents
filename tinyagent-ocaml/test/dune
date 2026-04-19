@@ -1,0 +1,3 @@
+(executable
+ (name test_safe_buffer)
+ (libraries tinyagent_lib))

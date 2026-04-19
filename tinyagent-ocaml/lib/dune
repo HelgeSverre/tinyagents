@@ -1,0 +1,14 @@
+(library
+ (name tinyagent_lib)
+ (libraries unix yojson str)
+ (preprocess (pps ppx_yojson_conv)))
+
+(rule
+ (targets prompts.ml)
+ (deps
+  (:exp ../prompts/explorer.md)
+  (:pla ../prompts/planner.md)
+  (:cod ../prompts/coder.md))
+ (action
+  (with-stdout-to prompts.ml
+   (run ../gen/gen_prompts.exe %{exp} %{pla} %{cod}))))

@@ -1,0 +1,363 @@
+# tinyagent-swift — journal
+
+## Tokens
+
+## Wall clock
+
+## LOC
+
+## Startup
+
+## Per-step notes
+
+### Step 1: Hello TUI
+
+**Approach.** Dep-free (Option A). `actor Terminal` owns the tty state, the input buffer, and the footer redraw. A detached `Task` reads raw bytes from `STDIN_FILENO` and calls `terminal.ingest(_:)`, which returns an optional `Event`; events feed an `AsyncStream<Event>` consumed by `main`. A second detached task reads a SIGWINCH pipe and yields `.resize`.
+
+Raw mode via direct `termios` syscalls from `Darwin`: `ICANON | ECHO | ISIG | IEXTEN` cleared on `c_lflag`, `IXON | ICRNL | BRKINT | INPCK | ISTRIP` cleared on `c_iflag`, `OPOST` cleared on `c_oflag`, `VMIN=1 / VTIME=0`. Terminal size from `ioctl(TIOCGWINSZ)`, fallback `24x80`.
+
+TauTUI was deliberately **not** added. Step 1 only needs a fixed footer + line-by-line scrollback — one `actor` + ~370 LOC covers it with no fetch/build surprise. TauTUI lands later (step 3/6) if the differential renderer pulls its weight.
+
+**LOC.** `Sources/tinyagent-swift/main.swift` = 371 lines (includes comments and the `--smoke` / `--no-tui` test paths).
+
+**Build time.** `swift build -c release`: **~3.0s** real (cold; subsequent noop builds <1s).
+
+**Cold-start time.** `printf '\x04' | ./.build/release/tinyagent-swift --smoke > /dev/null` measured three times: **~130ms** on the first run (cold fs cache / dyld), **<10ms** warm. Well under the 300ms budget from SPEC axiom 7.
+
+**Traps hit.**
+
+1. **Swift 6 strict concurrency on a global `var`.** The SIGWINCH pipe fds are mutable global state, but the signal handler runs outside any actor; resolved with `nonisolated(unsafe)` + a comment explaining the benign race window (fds are written once at startup).
+2. **macOS deployment target default is 10.13**, which doesn't have `Task`/`AsyncStream`. Set `platforms: [.macOS(.v13)]` in `Package.swift`.
+3. **Raw-mode requires a TTY.** `tcgetattr` errors out when stdin is a pipe, which is exactly what the smoke test needs. Solved by adding a `--smoke` flag that runs the same `ingest`/`redrawFooter` path over a buffered input without touching termios. Documented in the README.
+4. **Restoring the terminal on abnormal exit.** A full restore would need to save termios in a global and call `tcsetattr` from a signal handler. In practice the kernel resets the tty line discipline on process exit; we only bother with a `showCursor` + newline in `SIGTERM` to avoid a stuck-invisible cursor.
+5. **Cursor parking.** The footer redraw ends with an explicit `goto` onto the input line so the terminal's blinking cursor sits where the user is typing. Without this, the cursor rode along with `escRestore` back to wherever the scrollback write left off.
+6. **`@main` vs `main.swift` filename.** SwiftPM treats a file literally named `main.swift` as implicit top-level-code, which formally conflicts with `@main` on the entry struct — SourceKit flags it even though `swift build` tolerates it. Renamed `main.swift` → `App.swift`; SwiftPM picks files by extension, not name, so no other changes needed.
+
+**Verification (manual, non-TTY).**
+
+```
+$ printf 'hi\x04' | ./.build/release/tinyagent-swift --smoke > /dev/null ; echo $?
+0
+```
+
+Interactive verification (typing, backspace, Enter-into-scrollback, Ctrl-D / Ctrl-C restore) pending a human — the renderer emits the correct escape sequences (visible with `cat -v`).
+
+**Deferred.**
+
+- Cursor parking math breaks on wide (non-ASCII) input. Fine for step 1, revisit when we render actual agent output.
+- Full `termios` restore on SIGINT/SIGTERM would need a saved-state global + async-signal-safe `tcsetattr`. Deferred.
+- TauTUI adoption decision (step 3/6).
+
+### Step 2: Provider client (Anthropic, non-streaming)
+
+**Approach.** One POST to `https://api.anthropic.com/v1/messages` via stdlib `URLSession.shared.data(for:)` (async/await). No new deps — `swift-subprocess` / `SwiftAnthropic` / `async-http-client` were all skipped; a single round-trip doesn't earn them. `AnthropicClient` is a struct (not an actor) with one `async throws` function `debugPrompt(_:model:maxTokens:)` that returns the raw response `Data`; the caller (`runDebugPrompt` in `App.swift`) writes the bytes verbatim to stderr. `ProviderError` covers the three failure modes the spec cares about (missing key → exit 2, HTTP non-2xx → exit 1, transport → exit 1). The `--debug-prompt` branch is parsed by a tiny free function (`parseDebugPrompt`) and dispatched before the Terminal is constructed, so the TUI path stays byte-for-byte unchanged.
+
+`Linux FoundationNetworking` guard added (`#if canImport(FoundationNetworking)`) even though the macOS-only `Package.swift` doesn't need it yet — keeps the source portable for a future Linux static build.
+
+**LOC added.** `Provider.swift` = 92 lines (request types + one `async` function + error enum, all inclusive of comments). `App.swift` grew from 371 → 421 lines (+50: flag parser, runner, dispatch in `main`). Total new: **~142 LOC**.
+
+**Build time.** `just build` (debug, incremental after step 1): **1.46s**.
+
+**Verification round-trip.** `.build/debug/tinyagent-swift --debug-prompt "reply with the single word OK"` — exit 0, raw JSON to stderr:
+
+```json
+{
+  "model": "claude-opus-4-5-20251101",
+  "id": "msg_01VmVKp1c7nqsiwh6DP5LRhg",
+  "type": "message",
+  "role": "assistant",
+  "content": [{ "type": "text", "text": "OK" }],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "stop_details": null,
+  "usage": {
+    "input_tokens": 13,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation": {
+      "ephemeral_5m_input_tokens": 0,
+      "ephemeral_1h_input_tokens": 0
+    },
+    "output_tokens": 4,
+    "service_tier": "standard",
+    "inference_geo": "not_available"
+  }
+}
+```
+
+- **Wall clock:** 1.577s (real, via `time`; includes process spawn, TLS handshake, TCP, token round-trip).
+- **Usage:** 13 input tokens / 4 output tokens. No cache activity (expected — first call).
+- **Stop reason:** `end_turn`.
+
+**Traps hit.**
+
+1. **Encoding the response is wrong.** The spec says "print the raw response JSON (exactly as the server sent it)". Don't pipe it through `JSONEncoder` — that re-orders keys and would strip `stop_details` / `service_tier` if we under-modeled. We write the exact `Data` bytes to stderr and append a single newline byte (so tail-tools get a clean line).
+2. **`FoundationNetworking` on Linux.** `URLSession` is split across Foundation (macOS) and FoundationNetworking (Linux). Guarded the import now so the first Linux build doesn't require a source edit.
+3. **Error exit-code split.** Spec: missing key → 2, everything else → 1. Easy to conflate because both come from the same `do/catch` in the runner. Kept them as distinct arms (catch `ProviderError.missingApiKey` specifically before the generic catch).
+4. **Conflict with `--smoke`.** Spec says `--debug-prompt` wins. Ordered the branches in `main` accordingly — `--debug-prompt` is checked first, TUI/smoke/no-tui follow. Verified: `--smoke --debug-prompt "…"` still exits 0 with the JSON on stderr.
+5. **Not hitting the `tinyagent-fsharp` reference too hard.** The F# file has the full SSE streaming machinery too; easy to accidentally port the whole shape. Kept step 2 to literally the "send one POST, return bytes" subset.
+6. **Split files vs one file.** The initial step-1 + step-2 landed as three files (`App.swift`, `Provider.swift`, `Entry.swift` after a rename). SourceKit in this workspace parses each `.swift` file in isolation and can't resolve cross-file declarations within the same SwiftPM target — even though `swift build` is happy. Consolidated into a single `main.swift` (419 LOC) with classic top-level code as the entry point. SwiftPM's `main.swift`-as-entry convention avoids `@main` entirely, and everything references fine from one file. Not a Swift bug per se; a tooling-stack mismatch. Note for step 3+: keep new code in `main.swift` unless a separate target is really warranted.
+
+**Step-1 TUI still works.**
+
+```
+$ printf '\x04' | .build/debug/tinyagent-swift --smoke > /dev/null ; echo $?
+0
+$ .build/debug/tinyagent-swift --no-tui
+[coder] tinyagent-swift · claude-opus-4-7 · step 1 scaffold
+```
+
+### Step 3: SSE streaming, Esc-cancel
+
+**Approach.** Still one file. Added three pieces, all in `main.swift`:
+
+1. **`sseDataLinesFrom(_:)`** — a ~35-line `AsyncThrowingStream<String, Error>` wrapper over `URLSession.AsyncBytes`. Accumulates bytes into a line buffer until `\n`, strips CR, filters comment lines (`:`) and bare `event:` lines, yields only the JSON payload of each `data:` line (with the single leading space stripped). Anthropic packs each event's payload on one `data:` line, so no multi-line buffer is needed. Cancellation-aware: `onTermination` cancels the inner read task.
+2. **`AnthropicClient.streamPrompt`** — returns `AsyncThrowingStream<ProviderDelta, Error>`. Inside, a `Task` does `URLSession.shared.bytes(for: req)` with `"stream": true` in the body and `accept: text/event-stream`, then loops over `sseDataLinesFrom`. It switches on the JSON `type` field (no reliance on `event:` names), yielding `.text`, `.thinking`, `.usage`, or `.stop`; finishes on `message_stop` or body close. `message_start` → input tokens; `message_delta.usage.output_tokens` → output tokens.
+3. **`ProviderDelta`** — tiny enum: `text`, `thinking`, `usage(in,out)`, `stop(reason)`. `tool_use` / `input_json_delta` intentionally skipped — step 6 land.
+
+**TUI integration.** `Terminal` gained `beginStream()`, `appendChunk(_:)`, and `endStream(usageIn:usageOut:cancelled:)`. Status flips to `streaming` on begin and back to `idle` on end, with `tokensUsed += input + output`. The main loop captures the in-flight `Task` in a tiny `StreamHolder` actor; on `Event.cancel` (new case, emitted on Esc) it calls `.cancel()`. `URLSession.AsyncBytes` threads the cancellation through and the enclosing `for try await` unwinds; the `catch is CancellationError` branch flips the `cancelled` flag so `endStream` logs `[cancelled]`.
+
+**Esc wiring.** The old `0x1B: return nil` became `0x1B: return .cancel`. The main `for await` on the Event stream now has three active cases (`submit`, `cancel`, `exit`) plus resize; `cancel` calls `streamHolder.cancel()` and is a safe no-op if nothing is in flight (idle-state Esc still does nothing visible).
+
+**Headless verification.**
+
+```
+$ .build/debug/tinyagent-swift --stream-prompt "Count from 1 to 10, one number per line, no commentary"
+[user] Count from 1 to 10, one number per line, no commentary
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+```
+
+Stderr:
+
+```
+[ttfb] 1432ms
+[usage] input=23 output=23
+```
+
+**Wall clock.** `/usr/bin/time` on the same invocation: **1.48s** real, 0.01s user, 0.00s sys. Time-to-first-token ≈ **1.43s** (printed by the runner on first chunk). TLS + Anthropic queueing dominates; once bytes start flowing, the 10 numbers stream in under 50ms.
+
+**LOC.** `main.swift`: 421 → **817** lines (+396). Big chunk of that is the streaming client method (~120 lines incl. body struct + the JSON dispatch `switch`), the SSE byte-reader (~35 lines), the two runners (`runStreamPrompt` + the main-loop streaming task), and fresh `beginStream/appendChunk/endStream` methods on `Terminal`.
+
+**Traps hit.**
+
+1. **`URLSession.AsyncBytes` per-byte overhead.** The docs hand-wave this, but reading one byte at a time with `for try await byte in bytes` is fine for tokens (human-paced) but would be silly for binary. Kept it — the bottleneck is obviously the network, not the loop.
+2. **Anthropic's `accept: text/event-stream` header.** Leaving it off works (you still get SSE when `stream=true`), but setting it is documented and costs nothing. Set it.
+3. **Swift 6 strict concurrency + closure-captured client.** The streaming `AsyncThrowingStream { continuation in Task { … } }` initially failed to compile because `self` capture in an actor-spanning closure is suspect. Fixed by capturing `self.apiKey` into a local `let apiKey` before the closure, and leaving the `AnthropicClient` struct non-actor. The `Task { }` closure is `@Sendable` by default in Swift 6 — pure-value captures work, actor-method captures don't.
+4. **`message_delta` usage shape.** Anthropic emits the usage counter on `message_delta` (the envelope-level `usage`, not inside `delta`). Easy to put it inside `delta` if you're half-reading the spec. Confirmed: `obj["usage"]` at root.
+5. **Cancellation races.** The `continuation.onTermination` hook cancels the inner `Task`, but the `for try await delta in client.streamPrompt(text)` running in the main loop also has to notice cancellation. Swift's structured concurrency handles this: cancelling the outer task propagates, `URLSession.AsyncBytes` throws, the try-chain unwinds, we catch `CancellationError`. In practice, Esc-to-stream-end is visually instant (<50ms felt).
+6. **Footer redraw vs mid-stream cursor.** Chunks arrive with embedded `\n` (the model writes `1\n2\n…`). Writing a literal `\n` inside the scrollback row next to the footer scrolls everything up, including the footer. Cheated: the inline chunk append uses `saveCursor` + `restoreCursor` around the write, so the visible effect is a stream landing on the current top-of-footer row. Not perfect for long multi-line streams — the newlines still push the footer once per newline on narrow windows. Good enough for step 3; step 5/6 (tool output) will need proper scrollback-region handling (`\x1b[r`).
+7. **Status-line activity says `streaming`, not `streaming · claude-opus-4-5`.** Already encoded — the status line renders `agent · model · used/budget · activity`, so `"streaming"` lands in the last slot per spec.
+
+**Regressions — still pass.**
+
+```
+$ printf '\x04' | .build/debug/tinyagent-swift --smoke > /dev/null ; echo $?
+0
+$ .build/debug/tinyagent-swift --no-tui
+[coder] tinyagent-swift · claude-opus-4-5 · step 3 streaming
+$ .build/debug/tinyagent-swift --debug-prompt "reply with OK" 2>&1 >/dev/null | head -c 80
+{"model":"claude-opus-4-5-20251101","id":"msg_01L6CXaeaZo2hRR2Mg1rr4FV",
+```
+
+**Esc-cancel verification.** No automated TTY test; verified by inspection. Code path: raw-mode input loop reads `0x1B` → `Terminal.ingest` returns `.cancel` → main-loop `case .cancel` → `await streamHolder.cancel()` → `Task.cancel()` → `URLSession.AsyncBytes` throws → `catch is CancellationError` → `endStream(..., cancelled: true)` → `[cancelled]` printed + status returns to `idle`. Not tested against a real live stream yet, but the same pattern is well-trodden in Swift concurrency and the build enforces the types.
+
+**Deferred to step 4+.**
+
+- Newline handling in `appendChunk` is crude (relies on the footer's save/restore dance). Proper terminal scroll-region management belongs in step 5 when tool output lands.
+- `input_json_delta` / `tool_use` content-block parsing — step 6.
+- `thinking` block rendering — step 7 or whenever dimmed rendering matters.
+- JSONL persistence — step 4.
+
+### Step 4: JSONL session log + --resume
+
+**Approach.** One new `actor SessionLog` owns both the append-only `FileHandle` and the in-memory `SessionMeta`. Every write goes through `append(_ entry: Entry)`, serialized by the actor so concurrent mid-stream chunk-driven appends and user-submit appends can't interleave bytes. `Entry` is a sealed enum with two cases for step 4 — `sessionStart` and `message` — each knowing how to render its own JSONL object. `tool_use` / `tool_result` / `delegate_*` are explicitly deferred to step 5+; the enum has room.
+
+I bypassed `JSONEncoder` for the JSONL lines and write the object property-by-property via a small `jsonQuote` helper. Motivation: the SPEC's `§Data model` shows a specific key order (`type`, `id`, `ts`, …, then `usage`, then `stop_reason`) and `JSONEncoder` on Swift sorts or reorders keys unpredictably across platforms. Hand-rolled serialization is ~40 LOC and keeps on-disk diffs stable.
+
+**ULID.** 30-ish-line generator in `enum ULID`. Crockford base32 alphabet, 48-bit ms timestamp → 10 chars, 80 random bits → 16 chars. Uses `Int.random(in:)` — not cryptographically ideal, but session IDs don't need attack resistance and `SystemRandomNumberGenerator` would add ceremony without winning anything here. One-second collision probability is negligible; intra-ms collisions within one process are possible but they'd still be well-ordered by the call site, which is all I need.
+
+**Meta cadence.** The SessionLog flushes the meta file (a) on `close()` from the main exit path and (b) every 20 appends as a safety net so a hard kill mid-session doesn't lose all the token counters. `close()` uses an atomic rename (`.tmp` → final) so a crash mid-write can't leave a truncated meta file. `git_branch` is populated by shelling out to `git branch --show-current` via `Process`, silently nulling on failure (not a repo, git not installed, empty output).
+
+**Resume.** `--resume last` walks `~/.tinyagent/sessions/` and picks the newest `*.jsonl` by mtime. `--resume <id>` uses the id directly. `readSessionEntries` parses line-by-line with `JSONSerialization` (lenient — unparseable lines are silently skipped). Only `type:"message"` entries are replayed into scrollback via a new `Terminal.replayLine(_:)` method; everything else is ignored for step 4. Replay happens after `enterRawMode` + `start()` so the footer is already drawn; each replay line emits above the footer the same way a fresh assistant turn would. A `--- resumed session <id> ---` separator goes last. No new `session_start` is written — verified empirically (see below).
+
+**One-shot flags.** `--stream-prompt` writes a full session (session_start + user + assistant message) so `jq -c 'select(.type=="message")' <file>` smoke-tests the persistence path. `--debug-prompt` deliberately does NOT create a session file: its whole purpose is to dump the raw provider JSON for inspection, and polluting `~/.tinyagent/sessions/` per shell debug-call is exactly the noise I don't want. Documented in README.
+
+**LOC.** `main.swift`: 817 → **1354** lines (+537). Major contributors: ~55 LOC for ULID + ISO-time + `jsonQuote`, ~110 LOC for `Entry` + `SessionMeta` + paths + git helper, ~75 LOC for the `SessionLog` actor, ~70 LOC for the resume branch + replay in main, ~50 LOC of session-writing glue in `runStreamPrompt`, and the rest is comments.
+
+**Verification transcript.**
+
+Generate a session:
+
+```
+$ .build/debug/tinyagent-swift --stream-prompt "say the single word OK"
+[user] say the single word OK
+[ttfb] 1282ms
+OK
+[usage] input=12 output=4
+```
+
+SPEC's `jq` filter:
+
+```
+$ LATEST=$(ls -t ~/.tinyagent/sessions/*.jsonl | head -1)
+$ jq -c 'select(.type=="message")' "$LATEST"
+{"type":"message","id":"01KPHTNQB01E0X3DT2C5RVVM30","ts":"2026-04-19T02:56:17.249Z","role":"user","agent":"coder","content":[{"type":"text","text":"say the single word OK"}]}
+{"type":"message","id":"01KPHTNRRWNAX3TK6FWFWBTT6R","ts":"2026-04-19T02:56:18.716Z","role":"assistant","agent":"coder","content":[{"type":"text","text":"OK"}],"usage":{"in":12,"out":4,"cache_read":0},"stop_reason":"end_turn"}
+$ jq -s '. | length' "$LATEST"
+3
+```
+
+`meta.json`:
+
+```
+$ cat ~/.tinyagent/sessions/01KPHTNQAFX3CXB0JH28PKD4Y1.meta.json
+{
+  "id": "01KPHTNQAFX3CXB0JH28PKD4Y1",
+  "created_at": "2026-04-19T02:56:17.234Z",
+  "updated_at": "2026-04-19T02:56:18.716Z",
+  "pwd": "/Users/helge/code/tinyagent/tinyagent-swift",
+  "git_branch": "main",
+  "last_agent": "coder",
+  "last_model": "claude-opus-4-5",
+  "entry_count": 3,
+  "tokens": { "in": 12, "out": 4, "cache_read": 0 }
+}
+```
+
+`--resume last` under a PTY (Python `pty.fork`; send Ctrl-D after 300ms):
+
+```
+[coder] tinyagent-swift · claude-opus-4-5 · step 4 session log
+[ footer with "coder · claude-opus-4-5 · 0/1M · idle" ]
+> say the single word OK
+[coder] OK
+--- resumed session 01KPHTNQAFX3CXB0JH28PKD4Y1 ---
+```
+
+Resuming then immediately quitting does not extend the JSONL (`wc -l` stays at 3) and does not add a second `session_start` (`grep -c session_start` = 1). The meta file's `updated_at` gets bumped on clean exit — the safety-net write-on-close is doing its job.
+
+**Traps hit.**
+
+1. **`FileHandle.write(contentsOf:)` is synchronous and can throw.** Wrapped in `do/try/catch` inside the actor — a mid-session write failure logs to stderr and keeps the TUI alive. Probably wrong long-term (users deserve a footer warning), but OK for step 4 since the failure mode is "disk full", which will bite everything else anyway.
+2. **SwiftPM's `Process` launch path.** `Process.launchPath` is deprecated on macOS in favor of `executableURL`, but `/usr/bin/env git …` via `launchPath` still works and is more portable across the macOS versions I might hit. Leaving it as `launchPath` — revisit on a Linux port.
+3. **ULID alphabet mistake risk.** Crockford base32 omits `I`, `L`, `O`, `U`. Easy to typo the literal. Spot-checked against the spec (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`) and against the F# reference which uses NUlid.
+4. **ISO timestamp formatter is not thread-safe in older Foundation.** On modern Darwin it is, but the `ISO8601DateFormatter` singleton is marked `nonisolated(unsafe)` and I only call it from actor-isolated or main-loop contexts. No known race in practice; strict-concurrency forced me to be explicit about the assumption.
+5. **Race between exit and final meta write.** Swift structured concurrency: the main `for await event in stream` loop only exits after the stream's `.finish()` fires, which we only emit after a successful `.exit` case or EOF. The post-loop code then `await`s the still-pending stream task (if any) before `sessionLog.close()`. Result: the last assistant-message append lands before the meta flush every time. Verified by inspecting `entry_count` matches the JSONL line count.
+6. **`--resume` argument consumption.** `valueForFlag` returns `""` when the flag has no value. I treat `""` as `last` for convenience — catches `tinyagent --resume` with no argument — but this means you can't resume a session whose id is `""`, which doesn't exist. Fine.
+7. **Key order in SPEC output.** Initial draft used `JSONEncoder`. Output keys landed alphabetized (`agent`, `content`, `id`, `role`, `ts`, `type`) — technically valid JSON but visually noisy in diffs against the F# implementation. Switched to manual assembly.
+8. **`git branch --show-current` was added in git 2.22 (2019).** Older git versions have `git rev-parse --abbrev-ref HEAD` but I'm not going to prop up pre-2020 environments. Silently null is fine.
+
+**Regressions — still pass.**
+
+```
+$ printf 'hi\x04' | .build/debug/tinyagent-swift --smoke > /dev/null; echo $?
+0
+$ .build/debug/tinyagent-swift --no-tui
+[coder] tinyagent-swift · claude-opus-4-5 · step 4 session log
+$ .build/debug/tinyagent-swift --debug-prompt "reply with OK" 2>&1 >/dev/null | head -c 80
+{"model":"claude-opus-4-5-20251101","id":"msg_01Lyhoq2zhF5BWqMfhiEW2c3","type":"
+```
+
+**Build time.** `swift build` incremental: **1.94s**. `swift build -c release`: 4.11s. Still well under budget.
+
+**Deferred.**
+
+- `tool_use` / `tool_result` entry variants — step 5 when real tools land.
+- `delegate_start` / `delegate_end` — step 7.
+- `read_history` (JSONL reader for the safe-buffer manifest) — step 8. The parser already exists in `readSessionEntries`; step 8 will wrap it with filtering + rendered-summary output.
+- Footer counter does not visually reflect `meta.tokensOut` on resume. The accumulation happens on every assistant message append, so the running total is correct for new turns; visual only catches up once a new stream lands. Low-stakes cosmetic.
+- Mid-session meta flush is every-20-entries unconditionally. A time-based trigger (flush if >30s since last flush) might catch more edge cases, but 20 entries = ~10 turns and a SIGKILL between flushes still only loses the token-delta between flushes, not the JSONL.
+
+### Step 5: Tools: read / write / bash / grep
+
+**Approach.** Tools are stateless transforms — no actor per tool, no protocol hierarchy. Four free functions (`runReadTool`, `runWriteTool`, `runBashTool`, `runGrepTool`) each returning a plain `struct ToolResult { content; isError; truncated; originalBytes }`. A single `dispatchTool(name:, input: [String:Any])` function selects by name and hands back the result. JSON schemas are `Encodable` structs in `ToolCatalog` — those will be serialized into the Anthropic `tools` request field in step 6; for now they're defined but not wired.
+
+A new `--tool-test <name> '<json-args>'` flag is parsed before any session or TUI setup. It decodes the JSON arg object, calls `dispatchTool`, and prints the `ToolResult` as a single JSON line on stdout (hand-rolled for stable key order: `content`, `is_error`, `truncated`, `original_bytes`). Exit 0 on any successful tool invocation (even when `is_error:true` inside — that's a tool outcome, not a runner failure); exit 2 on parse errors.
+
+**Tool-level details worth recording:**
+
+- **`read`** uses `Data(contentsOf:)` + `String(data:encoding:.utf8)`. A decode failure is a deliberate signal: the content becomes `binary file: <path> (<N> bytes, failed UTF-8 decode)` with `is_error:true`. Line-based slicing via `split(separator: "\n", omittingEmptySubsequences: false)`; `truncated` is true iff returned line count < total line count.
+- **`write`** is a straight `Data.write(to:, options:.atomic)` after `FileManager.createDirectory(withIntermediateDirectories: true)`. Returns the content `{"bytes_written":N}` as a JSON string literal inside the `content` field.
+- **`bash`** uses `Process` with `/bin/bash -c`. stdout+stderr share a single `Pipe` for interleaved capture. Drain happens on a background `DispatchQueue` into a reference-typed `DataBox` (locking + `@unchecked Sendable`) so Swift 6's strict concurrency stops yelling at closure-captured `var`. On timeout: `kill(-pid, SIGTERM)` targets the whole process group (we call `setpgid(childPid, childPid)` post-launch to isolate the child's tree), then sleep 500ms, then `SIGKILL` if still alive. Output is truncated at 100KB / 2000 lines (whichever hits first) via `truncateBashOutput`. The content has an `exit=<N>` footer; a timeout prepends a `[bash: timed out after <s>s; process tree killed]` line. `is_error` iff exit ≠ 0 or timed out.
+- **`grep`** prefers `rg` via a 15-line `whichBinary("rg")` PATH walker; falls back to `/usr/bin/grep -rn` if absent. Args: `rg --color=never --no-heading -n [--ignore-case] [--glob G] -- <pattern> [path]`. Exit 0 (matches) and exit 1 (no matches) are both success; anything else flips `is_error`. Same 100KB / 2000-line truncation as bash.
+
+**LOC.** `main.swift`: 1354 → **1928** lines (+574). ~55 LOC ToolResult + schemas, ~45 for `read`, ~25 for `write`, ~95 for `bash` (incl. timeout/draining machinery), ~70 for `grep`, ~45 for dispatch/error types/`--tool-test` runner, the rest is comments.
+
+**Verification transcript.**
+
+```
+$ .build/debug/tinyagent-swift --tool-test bash '{"command":"ls"}' | head -20
+{"content":"JOURNAL.md\nJustfile\nPackage.swift\nprompts\nREADME.md\nSources\nSPEC.md\nexit=0","is_error":false,"truncated":false,"original_bytes":68}
+
+$ .build/debug/tinyagent-swift --tool-test read '{"path":"README.md","limit":5}'
+{"content":"# tinyagent-swift\n\nSwift implementation of tinyagent — a minimal AI coding agent.\n\nSee `../SPECIFICATION.md` for the shared architecture.","is_error":false,"truncated":true,"original_bytes":3223}
+
+$ .build/debug/tinyagent-swift --tool-test write '{"path":"/tmp/tinyagent-swift-step5.txt","content":"hi"}'
+{"content":"{\"bytes_written\":2}","is_error":false,"truncated":false,"original_bytes":2}
+
+$ .build/debug/tinyagent-swift --tool-test grep '{"pattern":"tinyagent","path":"."}' | head -5
+{"content":"./Package.swift:5:    name: \"tinyagent-swift\",\n./Package.swift:11:            name: \"tinyagent-swift\",\n… [57 more lines] …","is_error":false,"truncated":false,"original_bytes":6322}
+```
+
+**Timeout verification.**
+
+```
+$ time .build/debug/tinyagent-swift --tool-test bash '{"command":"sleep 5","timeout_s":1}'
+{"content":"[bash: timed out after 1s; process tree killed]\nexit=15","is_error":true,"truncated":false,"original_bytes":0}
+.build/debug/tinyagent-swift  0.00s user 0.01s system 0% cpu  1.061 total
+```
+
+Total ≈ 1.06s for a 5s-sleep with a 1s budget. `exit=15` = `SIGTERM` signal number (Darwin's `Process.terminationStatus` surfaces the raw signal rather than `128 + signum`). Well inside the "dies within ~2s" target.
+
+**`rg` vs `grep` fallback.** `which rg` → `/opt/homebrew/bin/rg`, so `rg` was actually used. The fallback path exists and is covered by the `whichBinary` check, but wasn't exercised in verification (would need a PATH without rg to hit). The fallback is also slightly different: `grep` doesn't honor `.gitignore` and ignores the `glob` argument; both are documented in the schema.
+
+**Traps hit.**
+
+1. **Swift 6 strict concurrency on pipe draining.** Three `var` captures in concurrent closures (collected bash output, grep stdout/stderr) tripped the `#SendableClosureCaptures` warning. Fixed with a local `final class DataBox: @unchecked Sendable` with an `NSLock`-guarded append/snapshot pair, declared locally inside each tool function so it's clear why it exists. Idiomatic Swift-6 fix; avoids threading Dispatch bikeshedding through the file-level types.
+2. **`Process` setpgid timing.** Setting the child's process group must happen *after* `Process.run()` returns (we have a pid) but *before* the child's work completes. Racier than it looks — if the child execs and writes before the parent's `setpgid(pid, pid)` returns, macOS returns `EACCES` ("cannot set pgid after exec"). We detect that case and silently fall back to single-pid signalling; a plain child still dies cleanly. The full tree-kill only matters for nested shells (`bash -c "cmd1 | cmd2"`) where setpgid usually wins because the bash parent hasn't yet forked the grandchildren.
+3. **Timeout exit code on Darwin.** When `Process` is killed via SIGTERM, `terminationStatus` returns 15 (the raw signal number), not the conventional `128 + signum`. That's what shows up in `exit=15`. Not a bug — a Foundation quirk worth documenting.
+4. **`FileHandle.availableData` loop termination.** `availableData` returns an empty `Data` on EOF — we rely on that to exit the drain loop. If the process is killed *very* fast, the pipe's write end may close before the drain task even starts reading; the loop simply exits immediately with empty data and the semaphore signals. Fine.
+5. **Binary rejection message.** The SPEC says "Binary files rejected with a clear error". I originally returned just `"binary file: <path>"` as the content but added the byte count + "failed UTF-8 decode" context on a second pass because the LLM needs to know *why* it couldn't read. Result: `"binary file: <path> (<N> bytes, failed UTF-8 decode)"`.
+6. **`--tool-test` parse-error vs. tool-error exit code.** Spec is explicit: parse errors → exit 2; tool errors (`is_error:true`) → still exit 0. Easy to conflate. Kept them distinct in `runToolTest` — the `catch let e as ToolDispatchError` arm is the only exit-2 path; successful dispatch always exits 0 regardless of the result's flag.
+7. **`JSONSerialization` returning `NSNumber`.** When JSON `{"timeout_s": 1}` is parsed, `1` comes back as `NSNumber`, not `Int`. Cast with `as? Int` works because `NSNumber → Int` bridging handles it on Darwin. On Linux I'd want to double-check with `doubleValue` fallback; noted for a future Linux port.
+8. **Schema `default` values for mixed types.** JSON Schema allows `default` to be any JSON type. Swift's `Encodable` doesn't have a `JSONValue`-ish type in stdlib. Wrote a tiny `PropertyDefault` enum with `.int` / `.bool` cases — enough for the four tools we ship. If step 6 needs more (string defaults, arrays), extend the enum.
+
+**Regressions — still pass.**
+
+```
+$ printf 'hi\x04' | .build/debug/tinyagent-swift --smoke > /dev/null; echo $?
+0
+$ .build/debug/tinyagent-swift --no-tui
+[coder] tinyagent-swift · claude-opus-4-5 · step 4 session log
+$ .build/debug/tinyagent-swift --stream-prompt "say OK"
+[user] say OK
+[ttfb] 1592ms
+OK
+[usage] input=9 output=4
+```
+
+Session JSONL file still gets created per `--stream-prompt` invocation (verified via `ls -t ~/.tinyagent/sessions/*.jsonl`).
+
+**Build time.** `swift build` incremental: **1.56s**.
+
+**Deferred to step 6+.**
+
+- Wiring tools into the agent loop (the whole point of step 6).
+- Streaming tool output back to the TUI as it arrives. Currently `bash` buffers the entire output before returning; for long-running commands this loses the inline-stream UX. Step 6 will need either an `AsyncThrowingStream<String, Error>` variant of `runBashTool` or a callback-based progress hook.
+- Tool input validation via the actual JSON schemas (right now dispatch does ad-hoc `as? String` casts). A `JSONDecoder`-driven decode per-tool would catch bad types earlier — punted because the step-6 agent loop will receive validated input from the provider anyway.
+- `read_history`, `task_*`, `delegate` — not step 5.
+
+### Step 6: Agent loop (tool_use → execute → continue)
+
+### Step 7: Second agent (Groq explorer) + delegate
+
+### Step 8: read_history + safe buffer + planner

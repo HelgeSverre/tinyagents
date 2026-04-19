@@ -1,0 +1,17 @@
+# Dart build cache
+.dart_tool/
+.packages
+.pub/
+.pub-cache/
+
+# Compile output (`dart compile exe`)
+build/
+
+# Installed / compiled binary
+tinyagent-dart
+*.aot
+*.aotsnapshot
+*.snapshot
+
+# Generated API docs
+doc/api/

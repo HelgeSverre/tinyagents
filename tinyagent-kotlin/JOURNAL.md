@@ -1,0 +1,440 @@
+# tinyagent-kotlin — journal
+
+## Tokens
+
+_tbd_
+
+## Wall clock
+
+_tbd_
+
+## LOC
+
+| Step | Kotlin LOC | Build config LOC |
+| ---- | ---------- | ---------------- |
+| 1    | 369        | 39               |
+| 2    | 493        | 46               |
+| 3    | 875        | 54               |
+| 4    | 1674       | 54               |
+| 5    | 2216       | 54               |
+
+## Startup
+
+| Step | Plain JVM (fat jar) | GraalVM native | Axiom (<300ms) |
+| ---- | ------------------- | -------------- | -------------- |
+| 1    | ~110ms              | not yet wired  | passes on JVM  |
+
+Plain JVM startup passing the 300ms axiom at step 1 is a red herring — the
+binary has almost no deps. Expect it to regress past 300ms once Ktor +
+kotlinx.serialization + Mordant are added (step 2+). GraalVM
+`nativeCompile` lands to bring it back under.
+
+## Per-step notes
+
+### Step 1: Hello TUI
+
+**Approach.** Coroutines + `Channel<Event>` split the TUI into two cooperating
+loops: a blocking byte-at-a-time `inputLoop()` on `Dispatchers.IO` producing
+`Event`s, and a `when (e)`-driven render loop consuming them. A sealed
+`Event` ADT (`Char`, `Backspace`, `Enter`, `EscapeKey`, `Resize`,
+`ExitRequested`, `Interrupt`) gets exhaustiveness-checked at the `when`,
+which is the whole reason to pick Kotlin for this shape.
+
+Raw mode on the JVM has no standard termios API, so we shell out to `stty`
+(tried `-F /dev/tty` then `-f /dev/tty` then no flag — covers GNU and
+BSD stty). `stty sane` on exit, driven by both a Java shutdown hook _and_
+a `try/finally` around `main`, so the terminal is restored on normal exit,
+`exitProcess`, crash, and SIGTERM.
+
+ANSI sequences for the footer redraw are hand-rolled (SAVE → HIDE → move →
+clear + write per line → SHOW → RESTORE). Mordant is deferred to step 3 —
+for a 4-line static footer it didn't earn its dep slot yet.
+
+SIGWINCH is caught via `sun.misc.Signal` (best-effort, wrapped in a
+try/catch — some sandboxes disallow it), sets a `@Volatile` flag the
+render loop drains before the next event.
+
+**Files** (all under `src/main/kotlin/`):
+
+- `Event.kt` — sealed class ADT (11 LOC)
+- `Terminal.kt` — stty wrapper + ANSI helpers + size query (103 LOC)
+- `Tui.kt` — `Status` data class + footer renderer (92 LOC)
+- `Main.kt` — shutdown hook, SIGWINCH, channel wiring, `when (event)` dispatch (163 LOC)
+- `build.gradle.kts` — added `kotlinx-coroutines-core:1.8.1`, made the jar runnable (fat-jar-ish: bundles coroutines)
+- Kotlin LOC total: 369.
+
+**Wall-clock build time.** `gradle -q assemble` from a warm daemon: ~0.7s user / 3.7s total wall. From a cold daemon: ~8-10s. Incremental edit-and-rebuild with a warm daemon is sub-second.
+
+**Cold-start time (plain JVM, fat jar).** `printf '\x04' | java -jar build/libs/tinyagent-kotlin.jar`:
+
+- Run 1: 0.12s
+- Run 2: 0.11s
+- Run 3: 0.11s
+- Run 4: 0.13s
+- Run 5: 0.11s
+
+Median ~0.11s. Surprisingly under the 300ms axiom even on plain JVM — the step 1 binary is tiny (coroutines-core + no other deps) and we don't load Ktor / serialization / Mordant yet. Expect this to balloon past 300ms once steps 2-5 add those deps; GraalVM `nativeCompile` lands post-step-1 to claw it back.
+
+**Jar-run overhead.** `gradle run` takes multiple seconds because of daemon handoff + task graph traversal; `java -jar` is the right call for benchmarking and for CI smoke tests.
+
+**Traps hit.**
+
+- **`stty` flag portability.** GNU stty wants `-F /dev/tty`, BSD stty wants `-f /dev/tty`. Coded a try-three-variants cascade.
+- **`sun.misc.Signal` is not on Java's happy path.** Wrapped in a try/catch — SIGWINCH handling is best-effort. Resize will still repaint on the next key event via a `stty size` re-query.
+- **Fat-jar duplicates.** Bundling `kotlinx-coroutines-core` into the jar makes `java -jar` work without a classpath, but Gradle's default jar task fails on duplicate `module-info.class` — set `duplicatesStrategy = EXCLUDE`.
+- **Test mode for agents.** Neither `gradle run` nor `java -jar` over a closed stdin behaves like a real tty, so I added a `--smoke` flag that writes one render pass to stdout and exits 0 for CI and non-interactive agents.
+- **JDK 25 + Kotlin 2.1.0 parse bug** — already solved in the scaffold (pinned to 2.1.21), no additional work here.
+
+**Smoke test output.**
+
+```
+$ java -jar build/libs/tinyagent-kotlin.jar --smoke
+[coder] tinyagent-kotlin · claude-opus-4-7 · step 1 scaffold
+smoke: footer render OK — agent=coder model=claude-opus-4-7
+smoke: input-buffer empty, hints shown, clean exit
+```
+
+**Piped-stdin smoke (`printf 'hi\nworld\x04' | java -jar ...`).** Welcome line plus the submitted `> hi` line made it into scrollback, `world` was still in the buffer when Ctrl-D exited cleanly. Ctrl-C path exits 130 as specified.
+
+### Step 2: Provider client (non-streaming)
+
+**Approach.** One-shot `suspend fun debugPrompt(prompt: String, model: String = "claude-opus-4-5"): String` on a new `AnthropicClient` class, called from `Main.kt` inside a `runBlocking` from the `--debug-prompt` branch. No `Channel`, no sealed `Delta` ADT — those land at step 3 where SSE deltas actually want pattern matching. Over-engineering step 2 just to rehearse step 3's shape would buy nothing (the one-shot path is 80 lines and reads top-to-bottom).
+
+Response body is returned raw (`bodyAsText()`) — the spec says "dump raw JSON to stderr" so decoding would be wasted work. Only the **request** body uses `@Serializable` data classes (`AnthropicRequest`, `AnthropicMessage`) with kotlinx.serialization. On non-2xx we throw a `ProviderHttpError(status, body)` and Main prints the body to stderr, exit 1.
+
+Exit codes: 0 on 2xx, 1 on non-2xx or transport error, 2 on missing `ANTHROPIC_API_KEY`.
+
+**Deps added.**
+
+- `io.ktor:ktor-client-core:3.3.0`
+- `io.ktor:ktor-client-cio:3.3.0`
+- `org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3`
+- `kotlin("plugin.serialization") version "2.1.21"` (Gradle plugin)
+
+**Ktor engine choice: CIO vs OkHttp.** Picked CIO (pure-Kotlin, coroutine-native) over OkHttp. Rationale: (1) no extra native deps — helps the eventual GraalVM `nativeCompile` story since OkHttp pulls a lot of reflective Java interop, (2) CIO is multiplatform, which keeps the door open for Kotlin/Native later, (3) one engine across step 2 (POST) and step 3 (SSE) — Ktor's SSE plugin runs on CIO fine. OkHttp's main draw (connection pool, H2 maturity) is not worth paying for a one-shot debug call.
+
+**LOC delta.** Step-1 Kotlin was 369 LOC; step 2 adds 80 LOC for `Provider.kt` + ~44 LOC to `Main.kt` (debug-prompt flag + `runDebugPrompt`). Total Kotlin 493. Build config 39 → 46 LOC.
+
+**Build.** Cold build with new deps: **~13.5s** (Gradle resolves + downloads Ktor + kotlinx.serialization). Warm rebuild: **~1.0s**. Fat jar size grew from ~1.7 MB (step 1 scaffold) to **~6.7 MB** — Ktor + CIO + serialization.
+
+**Verification call.**
+
+```
+$ java -jar build/libs/tinyagent-kotlin.jar --debug-prompt "reply with the single word OK"
+```
+
+→ exit 0, raw JSON on stderr:
+
+```json
+{
+  "model": "claude-opus-4-5-20251101",
+  "id": "msg_01CA9d899Bq8VLvmWsUocZG9",
+  "type": "message",
+  "role": "assistant",
+  "content": [{ "type": "text", "text": "OK" }],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "stop_details": null,
+  "usage": {
+    "input_tokens": 13,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation": {
+      "ephemeral_5m_input_tokens": 0,
+      "ephemeral_1h_input_tokens": 0
+    },
+    "output_tokens": 4,
+    "service_tier": "standard",
+    "inference_geo": "not_available"
+  }
+}
+```
+
+- **Wall clock** (user time + JVM startup + TLS + API round-trip): **~2.28s total** (0.84s user). Pure API round-trip (from Ktor request to response body complete) is a big chunk of that; can be instrumented further in step 3.
+- **Usage.** 13 input tokens, 4 output tokens. Model served as `claude-opus-4-5-20251101`.
+- `ANTHROPIC_API_KEY=""` → `error: ANTHROPIC_API_KEY not set` to stderr, exit 2.
+- Step-1 `--smoke` path still prints the welcome + footer smoke lines unchanged.
+
+**Traps hit.**
+
+- **SLF4J noise on stderr.** Ktor 3.3 pulls in SLF4J API. Without a provider on the classpath, it prints three `SLF4J(W)` lines to stderr before our JSON. Harmless — the JSON is a clearly separable single line — but mildly ugly. Deferred fix: add `slf4j-nop` at step 3 (one extra dep, trivial).
+- **`kotlin("plugin.serialization")` version must match the Kotlin version.** Pinned to `2.1.21` to match the `kotlin("jvm")` plugin. Mismatch would produce confusing codegen errors.
+- **`Json.encodeToString` with a reified type parameter** blew up on the serializer lookup when called through `runBlocking` — the explicit `AnthropicRequest.serializer()` form sidesteps it and survives GraalVM native-image without extra reflect-config.
+- **Fat-jar `DuplicatesStrategy`** (already set at step 1) handled the Ktor + coroutines `META-INF/*` overlap. No regression.
+- **No TLS surprise.** CIO's CIO engine picked up the JVM's default trust store cleanly on macOS; no extra config needed.
+
+**Sanity check.** Ran `--smoke` after the new deps landed — unchanged output, exit 0. The provider branch short-circuits before `Terminal.enterRawMode()`, so no TUI state is touched on the debug-prompt path.
+
+### Step 3: SSE streaming, Esc-cancel
+
+**Approach.** Streaming reuses the step-2 CIO `HttpClient` instead of adding
+Ktor's SSE plugin — we get coroutine-cancellable streams, line-based SSE
+parsing, and one engine across steps 2/3 without an extra dep. The shape is
+`client.prepareRequest { ... }.execute { response -> ... }`: Ktor hands us
+the response inside a `suspend` block, we take `response.bodyAsChannel()`
+(a `ByteReadChannel`), loop on `channel.readUTF8Line()`, and assemble SSE
+events on blank-line boundaries. Cancellation of the enclosing coroutine
+tears the socket and exits the block cleanly — exactly what Esc needs.
+
+The provider surface is a cold `Flow<Delta>` (`fun streamPrompt(prompt,
+model): Flow<Delta>`), collected either by the headless `--stream-prompt`
+path or by a `launch { ... }` child coroutine in the TUI path whose `Job`
+Esc cancels. A sealed `Delta` hierarchy lives in `Delta.kt`:
+`TextDelta(text)`, `ToolUseStart(callId, name)`, `ToolUseDelta(callId,
+partialJson)`, `Thinking(text)`, `Stop(reason, inputTokens, outputTokens)`,
+`Ignore`. Step 3 only exercises `TextDelta` + `Stop` on the happy path;
+the rest is scaffolding for steps 5-6.
+
+SSE parse is deliberately stupid: a hand-rolled line loop keying on
+`event:` / `data:` / blank-line, then a `json.parseToJsonElement(data)`
+dispatched on the outer `type` field. `content_block_delta` requires a
+second-level dispatch on `delta.type` (`text_delta` / `input_json_delta` /
+`thinking_delta`). Cross-line state (tool-use index → id/name map + running
+`input_tokens` / `output_tokens`) lives as local captures inside the
+`flow { ... }` block — kotlinx.coroutines guarantees the same collector
+drives it, so no thread safety needed.
+
+Cancellation plumbing: a new `Event.Cancel` is added to the sealed ADT for
+completeness (an agent-loop may want to raise it later), but the actual
+wire is simpler — the render loop holds a `var streamJob: Job?`, `Enter`
+sets it via `launch { streamInTui(...) }`, `EscapeKey` does
+`streamJob?.cancel()`. `streamInTui`'s `finally` block flips status back
+to `idle` and bumps `tokensUsed` by the final `output_tokens` from
+`message_delta.usage` — so Esc and natural completion share the same
+cleanup path.
+
+TUI rendering: `Tui.appendChunk(text)` writes naked bytes at the current
+cursor position without redrawing the footer — otherwise 50+ redraws/sec
+would flicker. The footer is only redrawn on stream boundaries (start /
+cancel / stop), which is enough to flip the `streaming` → `idle`
+activity marker.
+
+**Files.**
+
+- `src/main/kotlin/Delta.kt` (new, 29 LOC) — sealed `Delta` hierarchy.
+- `src/main/kotlin/Event.kt` — added `Event.Cancel` (18 LOC total).
+- `src/main/kotlin/Provider.kt` — added `streamPrompt` + SSE parser (269 LOC total).
+- `src/main/kotlin/Tui.kt` — added `appendChunk` (110 LOC total).
+- `src/main/kotlin/Main.kt` — added `--stream-prompt`, TUI streaming path, Esc-cancel wiring (346 LOC total).
+- `build.gradle.kts` — added `org.slf4j:slf4j-nop:2.0.16` to silence Ktor's SLF4J warnings on stderr (54 LOC total).
+- Terminal.kt — unchanged.
+
+**Deps added.** `org.slf4j:slf4j-nop:2.0.16` (1 dep). No Ktor SSE plugin,
+no extra content-negotiation — the step-2 deps cover it.
+
+**LOC delta.** Kotlin 493 → 875 (+382). Build config 46 → 54 (+8).
+Fat jar 6.7 MB → 7.0 MB.
+
+**Headless verification.**
+
+```
+$ /usr/bin/time -p java -jar build/libs/tinyagent-kotlin.jar \
+    --stream-prompt "Count from 1 to 10, one number per line, no commentary"
+[user] Count from 1 to 10, one number per line, no commentary
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+[usage] input=23 output=23
+real 1.52
+user 0.70
+sys  0.04
+```
+
+stdout: the `[user]` line + the 10 numbers (one per line). stderr: a
+single `[usage] input=23 output=23` line — no SLF4J noise. exit 0.
+
+**Wall clock + TTFT.** Measured via a Python harness that reads one byte
+at a time off stdout and timestamps the first post-`[user]` byte:
+
+- Wall clock (cold JVM → final newline): **~1.9s**
+- Time-to-first-token (post `[user]` line to first streamed character):
+  **~1.6s**
+
+The 1.6s TTFT is dominated by JVM startup (~110ms at step 1 but ~400ms
+with Ktor/serialization/SLF4J-nop loaded) + TLS handshake + Anthropic's
+first-token latency. The spec's `<1s` TTFT axiom will need GraalVM
+`nativeCompile` to land (deferred post-step-3).
+
+**TUI verification.** `(printf 'count to 20\n'; sleep 2; printf '\x1b';
+sleep 1; printf '\x04')` piped into the TUI: footer flips `idle → streaming`
+on Enter, mid-stream numbers render inline above the footer, `\x1b` (Esc)
+interrupts, an `[cancelled]` marker is written, footer flips back to
+`idle`. No crash, no stuck tty. `(printf 'say OK\n'; sleep 6; printf '\x04')`
+exercises the natural-completion path: status flips back to `idle` with
+`4/1M` tokens visible in the status line.
+
+**Regressions.** `--smoke`, `--no-tui`, and `--debug-prompt "..."` all
+produce byte-identical output to step 2. `--debug-prompt` stderr is now
+clean (no more three SLF4J warning lines — that was the step-2 trap
+deferred to step 3).
+
+**Traps hit.**
+
+- **Ktor SSE plugin vs. raw byte channel.** Ktor 3.3 has a first-party
+  `install(SSE)` + `client.sse { ... }` surface, but (a) the API shape
+  for _client-initiated_ SSE with a JSON body is awkward (you build the
+  request inside the `sse` lambda, separate from the normal
+  `post/prepareRequest` paths), (b) you still end up parsing Anthropic's
+  JSON payloads by hand anyway, and (c) it ships a transitive HTTP/2
+  flow-control dep we don't want. `prepareRequest { ... }.execute { }`
+  - `readUTF8Line()` was ~30 lines of parser — simpler than wiring the
+    plugin for a one-shot provider integration.
+- **`url("...")` overload ambiguity.** Without the explicit
+  `io.ktor.client.request.url` import, the compiler resolves the string
+  overload to the block form (`url { ... }`) and yells about
+  `Function2<URLBuilder, URLBuilder, Unit>`. One extra import, fixed.
+- **`throw` without expression.** Kotlin doesn't have F#'s bare
+  `reraise()` — `catch (_: CancellationException) { ... throw }` is a
+  parse error. Named the binding `ce` and wrote `throw ce`.
+- **SLF4J binding placement.** `slf4j-nop` needs to be on the runtime
+  classpath _and_ bundled into the fat jar. The existing
+  `DuplicatesStrategy.EXCLUDE` on the jar task handled the overlap
+  silently.
+- **Status update cadence.** Initially called `redrawFooter()` on every
+  `TextDelta` — the cursor-restore dance corrupted mid-stream text. Moved
+  to redraw only on start/stop/cancel.
+- **`Flow<Delta>` + `collect { }` vs. a raw channel.** The spec's
+  F# reference uses `IAsyncEnumerable<Delta>`; in Kotlin a cold `Flow`
+  is the idiomatic equivalent and lets the consumer `catch` mid-collect
+  to distinguish cancellation from provider errors.
+
+### Step 4: JSONL session log + `--resume`
+
+**Approach.** A `SessionLog` class owns the `FileOutputStream` (opened in append mode) + in-memory `SessionMeta`. `Entry` is a kotlinx-serialization sealed class with polymorphic discriminator on `type`; subtypes `SessionStart`, `Message`, `ToolUse`, `ToolResult`, `DelegateStart`, `DelegateEnd`. Step 4 only emits the first two — the rest are pre-placed to avoid a schema refactor at steps 5/7. `Ulid.kt` is a ~50-line Crockford base32 ULID generator (timestamp-prefixed, no deps).
+
+**LOC delta.** 875 → 1146 (+271 Kotlin) across two new files (`Session.kt` 517, `Ulid.kt` 50) plus `Main.kt` wiring.
+
+**Meta cadence.** Written on clean exit + every 20 entries. JSONL itself is flushed after every append so conversation content survives a hard kill; only the aggregated meta (tokens, entry_count) can lag by ≤19 entries.
+
+**Resume shape.** `--resume last` scans `~/.tinyagent/sessions/*.jsonl` by mtime; `--resume <id>` resolves a specific file. The reader deserializes each line with `Json.decodeFromString<Entry>(line)`, pushes user + assistant messages onto a replay list, then opens the live TUI. Replay happens after `Terminal.enterRawMode()` — a `--smoke`-compatible resume path for non-TTY smoke testing is deferred.
+
+**Verification.**
+
+```sh
+$ java -jar build/libs/tinyagent-kotlin.jar --stream-prompt "say OK"
+[user] say OK
+OK
+[usage] input=9 output=4
+
+$ jq -c 'select(.type=="message")' ~/.tinyagent/sessions/01KPHV5B8VHJ9270WW1W55CWJW.jsonl
+{"type":"message","id":"01KPHV5BADG97VS9SRMB62EFWP","ts":"2026-04-19T03:04:49.229810Z","role":"user",...}
+{"type":"message","id":"01KPHV5C6PA7SDSQV594T23EAA","ts":"2026-04-19T03:04:50.134905Z","role":"assistant",...,"usage":{"in":9,"out":4,"cache_read":0},"stop_reason":"end_turn"}
+
+$ cat ~/.tinyagent/sessions/01KPHV5B8VHJ9270WW1W55CWJW.meta.json
+# entry_count: 3, tokens.in: 9, tokens.out: 4
+```
+
+`expect`-driven PTY resume test: both `> say OK` and `[coder] OK` appear in the replay before the TUI opens for new input.
+
+**Traps.** None novel. The JVM ISO8601 timestamp format (`Instant.toString()`) uses microsecond precision, not millisecond — fine, still ISO-compliant.
+
+**Deferred.** Tool entries (step 5+), delegate entries (step 7), resume path that renders into `--smoke` for CI.
+
+### Step 5: Tools — `read` / `write` / `bash` / `grep`
+
+**Approach.** Sealed `Tool` ADT + `when`-dispatched `suspend fun runTool(name, args): ToolResult`, plus a `--tool-test <name> <json-args>` flag that parses JSON args, invokes the tool, pretty-prints the `ToolResult` to stdout. No session log touched, no TUI — step 5 is just the function surface; step 6 wires `tool_use` → `runTool` → `tool_result` into the agent loop.
+
+Schema builders live on each tool object (`Tool.Read.schema()` etc.) and fold into `Tool.catalogJson()` for the Messages API `tools` field later. Keeping the schemas next to the implementations means adding a fifth tool won't spread across files.
+
+**Files.**
+
+- `src/main/kotlin/Tool.kt` (new, 193 LOC) — sealed ADT, `ToolResult`, per-tool JSON schemas, `Tool.catalogJson()`.
+- `src/main/kotlin/ToolRunner.kt` (new, 302 LOC) — `runTool` dispatcher + the four implementations.
+- `src/main/kotlin/Main.kt` — added `--tool-test` flag + `runToolTest` (578 → 625 LOC).
+- `README.md` + `JOURNAL.md` updates.
+
+**LOC delta.** Kotlin 1674 → 2216 (+542). Build config unchanged (54). Fat jar unchanged at ~7.0 MB — no new deps.
+
+**Tool-test output.**
+
+```
+$ java -jar build/libs/tinyagent-kotlin.jar --tool-test bash '{"command":"ls"}' | head -20
+{
+    "content": "build\nbuild.gradle.kts\nJOURNAL.md\nJustfile\nprompts\nREADME.md\nsettings.gradle.kts\nSPEC.md\nsrc\n",
+    "is_error": false,
+    "truncated": false,
+    "original_bytes": 93
+}
+
+$ java -jar build/libs/tinyagent-kotlin.jar --tool-test read '{"path":"README.md","limit":5}'
+{
+    "content": "# tinyagent-kotlin\n\nKotlin 2.1 / JVM implementation of tinyagent — a minimal AI coding agent.\n\nSee `../SPECIFICATION.md` for the shared architecture.",
+    "is_error": false,
+    "truncated": true,
+    "original_bytes": 4413
+}
+
+$ java -jar build/libs/tinyagent-kotlin.jar --tool-test write '{"path":"/tmp/tinyagent-kotlin-step5.txt","content":"hi"}'
+{
+    "content": "{\"bytes_written\":2}",
+    "is_error": false,
+    "truncated": false,
+    "original_bytes": 2
+}
+
+$ java -jar build/libs/tinyagent-kotlin.jar --tool-test grep '{"pattern":"tinyagent","path":"."}' | head -20
+{
+    "content": "./Justfile:3:bin_name := \"tinyagent-kotlin\"\n...",
+    ...
+}
+```
+
+**Binary-file rejection.** `--tool-test read '{"path":"build/libs/tinyagent-kotlin.jar"}'` yields `{"content":"binary file: build/libs/tinyagent-kotlin.jar (7112930 bytes)","is_error":true,...}`. The `MalformedInputException` path triggers under `Files.readString` when UTF-8 decoding fails.
+
+**Timeout test.**
+
+```
+$ /usr/bin/time -p java -jar build/libs/tinyagent-kotlin.jar --tool-test bash '{"command":"sleep 5","timeout_s":1}'
+{
+    "content": "\n[bash: timed out after 1s — killed]",
+    "is_error": true,
+    ...
+}
+real 1.14
+```
+
+Dead at **~1.14 s** (spec bound: "within ~2s") — `waitFor(timeout, SECONDS)` returns false, we walk `process.descendants()` with `destroy()`, wait 500 ms, then `destroyForcibly()` on the tree. JVM startup is the lion's share of the 1.14 s; the kill itself is sub-50 ms.
+
+**`rg` vs `grep` fallback.** `rg` is the happy path (on this box: `/opt/homebrew/bin/rg` v15.1.0). `ProcessBuilder` throws `java.io.IOException` when the binary isn't on `PATH` — the `runSearchProcess` helper catches that, returns `null`, and the top-level `runGrep` falls through to `grep -rn ...`. `.gitignore` is respected automatically via `rg`'s defaults; no `--no-ignore` flag is plumbed (agent can pass arbitrary patterns but not flip that switch yet). Exit codes 0 (matches) and 1 (no matches) both count as success; exit ≥2 flips `is_error`.
+
+**Output cap.** 100 KB / 2000 lines for both `bash` and the `grep` subprocess path. Tracked with a char-level byte counter + newline counter; once the cap is hit we stop appending to the output `StringBuilder` but keep draining the pipe (otherwise the subprocess would block on a full stdout buffer and we'd never get `waitFor` to return). `truncated=true` flag + a `[truncated at 100KB/2000 lines]` suffix tell the agent what happened.
+
+**`--stream-prompt "say OK"` regression check.** Runs clean:
+
+```
+[user] say OK
+OK
+[usage] input=9 output=4
+```
+
+exit 0. `--smoke` also unchanged (welcome line now shows "step 5" — only intentional change).
+
+**Traps hit.**
+
+- **`JsonArrayBuilder.add(String)` extension.** `buildJsonArray { add("path") }` needs the `kotlinx.serialization.json.add` extension imported — without it, the only `add` in scope is the `JsonElement`-typed `MutableList.add` and Kotlin yells "actual type is String, but JsonElement was expected". One-line import fix.
+- **Process tree kill.** `Process.destroy()` alone leaves grandchildren alive (`bash -c "sleep 5"` spawns `sleep` as a child of `bash`); walked `process.descendants()` to `destroy()` + fall through to `destroyForcibly()` after a 500 ms grace. Wrapped in try/catch because `ProcessHandle` can be unavailable on stripped-down JDKs.
+- **Closing stdin.** Commands that try to read (e.g. `cat` with no args) would park forever without closing `process.outputStream` — done unconditionally at spawn.
+- **Background pump thread.** The output reader is a `Thread` rather than a coroutine on `Dispatchers.IO` because we want `join(2000)` semantics when the process is killed and don't want to hold a coroutine slot during the drain. Daemonized so it can't keep the JVM alive on its own.
+- **UTF-8 byte counting.** `originalBytes` for `bash` is an approximation over a `CharArray` read (ASCII chars count as 1 byte, non-ASCII round-trips through `toString().toByteArray`). Accurate enough for the UI status "produced X KB before truncation" signal; not a forensic audit.
+- **`MalformedInputException` vs generic `CharacterCodingException`.** Caught both — the JDK's default UTF-8 decoder throws the former for invalid byte sequences, but `java.nio.charset.CharacterCodingException` is the declared type on `Files.readString`. Belt + suspenders.
+
+**Deferred.** Wiring `runTool` into the `streamInTui` loop (step 6). Any `tool_use` / `tool_result` entry shape in `Session.kt` is already modeled from step 4; step 6 just adds the emitters and the tool-execution branch in the streaming collector.
+
+### Step 6: Agent loop (tool_use → execute → continue)
+
+_tbd_
+
+### Step 7: Second agent (Groq explorer) + `delegate`
+
+_tbd_
+
+### Step 8: read_history + safe buffer + planner
+
+_tbd_
