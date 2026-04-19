@@ -63,17 +63,49 @@ Every language has its own favoured shapes: discriminated unions, actor mailboxe
 
 ---
 
-## Design contract
+## Architecture
 
-*What every implementation is required to do. The long version lives in [`SPEC.md`](SPEC.md); these are the non-negotiables.*
+*The shared mental model every implementation follows. The full contract — tool schemas, wire format, prompt templates, step-by-step build order — lives in [`SPEC.md`](SPEC.md).*
 
-1. **Three specialised agents, not modes** — `explorer` (fast recon), `planner` (design), `coder` (implement and verify).
-2. **No permission overlay** — agent behaviour is shaped by the system prompt, not by tool filtering.
-3. **No context compaction** — the conversation is append-only JSONL; older entries become random-access through a `read_history` tool backed by a **30%-of-context safe buffer**.
-4. **Inline TUI** — a fixed four-line footer driven by `DECSTBM`; the terminal's own scrollback holds the transcript. **No alternate-screen buffer.**
-5. **JSONL as the system of record** — one append-only file per session at `~/.tinyagent/sessions/<ulid>.jsonl`, with a sibling `<ulid>.meta.json`.
-6. **Single-binary distribution** — no runtime prerequisites beyond `~/.local/bin` on `PATH`.
-7. **Speed as a feature** — **cold start under 300 ms, first token under one second.**
+### Agent state and data model
+
+A session is an **append-only JSONL log** plus two small sibling files. One of three agents is active at a time; each agent is a bundle of (model, system prompt, tool subset). The conversation flows through a tool-use loop and streams every turn, tool call, and tool result into the log. Older turns stay addressable through `read_history`, so there is no compaction.
+
+```mermaid
+flowchart LR
+  U([User])
+  T["Inline TUI<br/>(fixed footer + terminal scrollback)"]
+  A{{"Active agent<br/>explorer · planner · coder"}}
+  X["Tools<br/>bash · grep · read · write<br/>read_history · task_* · delegate"]
+  L[("&lt;ulid&gt;.jsonl<br/>append-only session log")]
+  M[("&lt;ulid&gt;.meta.json<br/>rewritten on close")]
+  K[("&lt;ulid&gt;/tasks-*.json<br/>active task list")]
+
+  U <--> T
+  T <--> A
+  A -- tool_use --> X
+  X -- tool_result --> A
+  A -- append message --> L
+  X -- append tool_use / tool_result --> L
+  L -. safe buffer + read_history .-> A
+  A -. rewrite on close .-> M
+  X -. task_create / task_update .-> K
+  A -. delegate .-> A
+```
+
+Every entry in the JSONL log carries a `type` discriminator — `session_start`, `message`, `tool_use`, `tool_result`, `delegate_start`, `delegate_end` — and an `agent` tag so per-agent conversation views can be reconstructed without storing them separately. See [`SPEC.md` → Data model](SPEC.md#data-model) for the wire shape.
+
+### Axioms
+
+The seven invariants every track commits to. Details and rationale for each live in [`SPEC.md` → Design axioms](SPEC.md#design-axioms).
+
+1. **Three specialised agents, not modes** — `explorer` does fast read-only recon, `planner` produces a task list without touching files, `coder` implements and verifies. Switching agents changes the **LLM on the wire**; there is no UI-level mode or permission overlay.
+2. **No permission layer** — every agent sees the same `bash`. Agent-specific restraint is shaped **through the system prompt**, not through tool filtering.
+3. **No context compaction** — conversation is never summarised. A **30%-of-context safe buffer** holds recent entries; older entries become random-access through the `read_history` tool, which returns rendered summaries plus an `expand_index` for full retrieval.
+4. **Inline TUI, not alt-buffer** — a fixed four-line footer driven by `DECSTBM` (scroll region) keeps the transcript in the terminal's own scrollback. **Never enter the alternate screen buffer.**
+5. **JSONL as the system of record** — one append-only file at `~/.tinyagent/sessions/<ulid>.jsonl`, inspectable with `jq`, replayable, greppable. No SQLite, no binary formats.
+6. **Single-binary distribution** — one artifact per language. Prompts are embedded at build time; nothing is read off disk at runtime for the agent definitions themselves.
+7. **Speed as a feature** — **cold start under 300 ms, first token under one second** on a fast network. Every design choice is weighed against startup and interactive latency.
 
 ---
 
@@ -85,12 +117,27 @@ Every language has its own favoured shapes: discriminated unions, actor mailboxe
 tinyagent/
 ├── README.md              – this file
 ├── SPEC.md                – authoritative design contract
-└── tinyagent-<lang>/
-    ├── README.md          – language-specific build, status, deviations
-    ├── JOURNAL.md         – tradeoffs, surprises, LOC, what fought the implementer
-    ├── Justfile           – shared command surface (identical target set)
-    ├── prompts/           – explorer.md, planner.md, coder.md (identical content)
-    └── src/ … (or bin/ + lib/ — idiomatic to the language)
+├── Justfile               – top-level delegator (`just dev <lang>`)
+├── tui/                   – reference ANSI/DECSTBM prototypes for the footer pattern
+│
+├── tinyagent-ocaml/       – OCaml    · dune, stdlib-only
+├── tinyagent-fsharp/      – F#       · .NET 10
+├── tinyagent-nim/         – Nim      · stdlib-only
+├── tinyagent-haxe/        – Haxe     · hxcpp
+├── tinyagent-kotlin/      – Kotlin   · JVM + GraalVM native-image
+├── tinyagent-swift/       – Swift    · SwiftPM
+└── tinyagent-sema/        – Sema     · VM-hosted
+```
+
+Every `tinyagent-<lang>/` follows the same outer shape:
+
+```
+tinyagent-<lang>/
+├── README.md              – build, status, deviations from SPEC
+├── JOURNAL.md             – tradeoffs, LOC, what fought the implementer
+├── Justfile               – shared command surface (identical target set)
+├── prompts/               – explorer.md, planner.md, coder.md (identical content)
+└── src/ … (or bin/ + lib/ — idiomatic to the language)
 ```
 
 ---
@@ -113,20 +160,6 @@ Override the install location with **`LOCAL_BIN=/path/to/bin`**.
 
 ---
 
-## Providers and models
-
-*Which provider each of the three agents talks to out of the box.*
-
-| Agent    | Provider  | Model                                        |
-| -------- | --------- | -------------------------------------------- |
-| explorer | Groq      | `meta-llama/llama-4-scout-17b-16e-instruct`  |
-| planner  | Anthropic | `claude-opus-4-7`                            |
-| coder    | Anthropic | `claude-opus-4-7`                            |
-
-Credentials are read from **`ANTHROPIC_API_KEY`** and **`GROQ_API_KEY`**. Implementations fail fast on first use if either is missing.
-
----
-
 ## Adding a new language
 
 *The checklist for contributing an eighth track without breaking the contract.*
@@ -138,16 +171,33 @@ Credentials are read from **`ANTHROPIC_API_KEY`** and **`GROQ_API_KEY`**. Implem
 5. Follow [`SPEC.md` → Implementation sequence](SPEC.md) in order. **Do not copy another implementation's source layout** — let the language dictate the shape.
 6. Record findings in `JOURNAL.md` (LOC, build time, what was elegant, what fought back). Document deviations in `README.md` under a *Notable deviations from SPEC* heading.
 
----
+### Kicking one off with a coding agent
 
-## Findings
+The tracks themselves are small enough that Claude, Cursor, Codex — or your agent of choice — can bootstrap one with the right brief. Paste something like this into the agent and point it at a freshly copied `tinyagent-<lang>/` skeleton:
 
-*Cross-track comparison — filled in as each implementation reaches step 8.*
+```text
+You are implementing a new track of `tinyagents` in [LANGUAGE/FRAMEWORK].
 
-The authoritative version of each track's notes stays in its `JOURNAL.md`. This section surfaces the **standout comparisons** across tracks: LOC, cold start, binary size, what surprised each implementer.
+Start by reading the top-level SPEC.md in full — it is the authoritative contract. Then
+look at one reference implementation (for example tinyagent-ocaml/ or tinyagent-nim/)
+to see the shape of a finished track. Do NOT port that track's file layout — pick what
+is idiomatic to [LANGUAGE/FRAMEWORK].
 
----
+Work one step at a time, following SPEC.md → "Implementation sequence" (steps 1–8).
+Begin with step 1: a "Hello TUI" that renders the inline four-line footer with
+DECSTBM (scroll region) + cursor save/restore on raw stdin, with normal terminal
+scrollback above. Do not enter the alternate screen buffer.
 
-## License
+Ground rules:
+- Justfile target set must match the other tracks exactly.
+- Prompts in prompts/ are copied verbatim from another track.
+- Ship a single binary; embed the prompts at build time.
+- Favour [LANGUAGE/FRAMEWORK]'s native idioms for concurrency, IO, and data modelling
+  over porting patterns from another language.
+- Track LOC, build time, surprises, and deviations in JOURNAL.md as you go.
 
-**MIT** — see [`LICENSE`](LICENSE).
+When a step is done, verify with the criteria in SPEC.md → "Verification (per step)"
+before moving on. Stop and ask before relaxing any Design axiom.
+```
+
+Adjust the `[LANGUAGE/FRAMEWORK]` placeholder (e.g. `Rust`, `Go + Bubble Tea`, `Zig`, `Gleam`) and hand the agent the working directory of the new track.
