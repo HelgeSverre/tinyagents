@@ -1,8 +1,8 @@
 # tinyagents
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Implementations: 7](https://img.shields.io/badge/implementations-7-8A2BE2)](#implementations)
-[![Spec](https://img.shields.io/badge/spec-SPEC.md-EC6813)](SPEC.md)
+[![license](https://img.shields.io/badge/license-MIT-1a7f37?style=flat-square&labelColor=24292f)](LICENSE)
+[![implementations](https://img.shields.io/badge/implementations-7-8250df?style=flat-square&labelColor=24292f)](#implementations)
+[![spec](https://img.shields.io/badge/spec-SPEC.md-9a6700?style=flat-square&labelColor=24292f)](SPEC.md)
 
 A minimal AI coding agent with an inline-TUI — specified once, reimplemented in many languages to compare how each language expresses the same problem.
 
