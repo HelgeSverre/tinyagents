@@ -22,7 +22,7 @@ One authoritative specification ([`SPEC.md`](SPEC.md)). Many parallel implementa
 | Haxe   | [![Haxe](https://img.shields.io/badge/Haxe-EA8220?logo=haxe&logoColor=white)](tinyagent-haxe/)           | [`tinyagent-haxe/`](tinyagent-haxe/)       | **Haxe 4.3 + hxcpp**; `haxe.Http` on worker threads; hand-rolled SSE |
 | Kotlin | [![Kotlin](https://img.shields.io/badge/Kotlin-7F52FF?logo=kotlin&logoColor=white)](tinyagent-kotlin/)   | [`tinyagent-kotlin/`](tinyagent-kotlin/)   | **Kotlin 2.1 / JVM + GraalVM** native-image; Ktor SSE; Mordant |
 | Swift  | [![Swift](https://img.shields.io/badge/Swift-F05138?logo=swift&logoColor=white)](tinyagent-swift/)       | [`tinyagent-swift/`](tinyagent-swift/)     | **Swift 6.2 + SwiftPM**; `URLSession` streaming; `swift-subprocess` |
-| Sema   | [<img src="tinyagent-sema/assets/badge.svg" alt="Sema — Lisp" height="20">](tinyagent-sema/)             | [`tinyagent-sema/`](tinyagent-sema/)       | **Sema 1.13 VM** — a Lisp with first-class LLM primitives; native `llm/chat`, `deftool`, `defagent` |
+| Sema   | [<img src="tinyagent-sema/assets/badge.svg" alt="Sema" height="20">](tinyagent-sema/)                    | [`tinyagent-sema/`](tinyagent-sema/)       | **Sema 1.13 VM** — a Lisp with first-class LLM primitives; native `llm/chat`, `deftool`, `defagent` |
 
 Per-track detail — progress, build notes, deviations, tradeoffs — lives in each implementation's `README.md` and `JOURNAL.md`.
 

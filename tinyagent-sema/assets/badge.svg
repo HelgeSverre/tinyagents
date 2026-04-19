@@ -1,8 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="84" height="20" role="img" aria-label="Sema — Lisp">
-  <title>Sema — Lisp</title>
-  <rect width="84" height="20" rx="3" fill="#0c0c0c"/>
-  <g font-family="'Cormorant','Georgia',serif" font-size="13" font-weight="400" text-rendering="geometricPrecision">
-    <text x="22" y="15" text-anchor="middle" fill="#c8a855" letter-spacing="0.78">Sema</text>
-    <text x="62" y="15" text-anchor="middle" fill="#f0ebe0" letter-spacing="0.78">Lisp</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="68" height="20" role="img" aria-label="Sema">
+  <title>Sema</title>
+  <rect width="68" height="20" rx="3" fill="#0c0c0c"/>
+  <g transform="translate(2,2)">
+    <rect width="16" height="16" rx="3" fill="#1a1a1a"/>
+    <text x="8" y="13.5" text-anchor="middle" font-family="'Cormorant','Georgia','Times New Roman',serif" font-weight="600" font-size="14" fill="#c8a855">S</text>
   </g>
+  <text x="42" y="15" text-anchor="middle" font-family="'Cormorant','Georgia','Times New Roman',serif" font-size="13" font-weight="400" fill="#f0ebe0" letter-spacing="0.78">Sema</text>
 </svg>
