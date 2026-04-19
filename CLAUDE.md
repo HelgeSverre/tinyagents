@@ -1,0 +1,92 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this repo is
+
+`tinyagent` is an **experiment**: the same minimal AI coding agent, reimplemented in many languages, to compare how each language expresses the same problem. There is exactly **one** design contract (`SPECIFICATION.md`) and **N** independent implementations under `tinyagent-<lang>/`. Current tracks: OCaml, F#, Nim, Haxe, Kotlin, Swift, Sema.
+
+Read `SPECIFICATION.md` before making any architectural change. It's the authoritative source for JSONL entry shapes, tool signatures, agent definitions, the safe-buffer/`read_history` mechanism, the prompt template shape, and the implementation sequence (steps 1–8). Do not modify `SPECIFICATION.md` casually — drift across N implementations is the expensive thing this repo is designed to avoid.
+
+## Commands
+
+**Top-level** (from repo root):
+
+```sh
+just dev <lang>     # delegates into tinyagent-<lang>/Justfile — e.g. `just dev ocaml`
+just                # lists the top-level recipe
+```
+
+**Per-project** (inside any `tinyagent-<lang>/`):
+
+```sh
+just                 # lists recipes (default target; NEVER runs a build)
+just dev [path]      # build + run; optional [path] is the session's starting cwd
+just build           # debug build
+just build-release   # optimized build
+just clean           # remove build artifacts
+just install         # release build + copy binary to ~/.local/bin/tinyagent-<lang>
+just uninstall       # remove installed binary
+```
+
+These targets are a contract — every implementation exposes exactly this set. Override install location with `LOCAL_BIN=/path/to/bin`.
+
+## Architectural invariants (non-negotiable without a SPEC change)
+
+These bets define the project shape. Violating any of them almost certainly means you're building the wrong thing:
+
+1. **Three agents, not modes.** explorer (fast recon, read-only) / planner (design + tasks) / coder (implement + verify, default). Switching agents changes the LLM on the wire. There is no plan-mode or permission overlay.
+2. **YOLO by design.** No permission prompts, no denylists, no sandbox. Agent-specific behavior is shaped **through the system prompt**, not through tool-level filtering. The `bash` tool is uniform across all agents.
+3. **No context compaction.** The conversation is an append-only JSONL file. A 30%-of-context "safe buffer" holds recent messages; a `history_manifest` line in the system prompt points at older entries; the agent fetches them via the `read_history` tool (RLM pattern).
+4. **Inline TUI.** Fixed 4-line footer at the bottom; scrollback is the terminal's. **Never enter the alternate screen buffer.** The footer is drawn using `\x1b[<top>;<bot>r` (DECSTBM scroll region) + cursor-save/restore, with raw stdin.
+5. **JSONL for everything persistent.** One append-only file per session at `~/.tinyagent/sessions/<ulid>.jsonl`. Entry types: `session_start | message | tool_use | tool_result | delegate_start | delegate_end`. Metadata in a sibling `<ulid>.meta.json` (rewritten on close). Task list at `sessions/<ulid>/tasks-<uuid>.json`.
+6. **Single binary, minimal deps.** If you reach for a library, it should earn its place. All existing implementations ship zero-or-few third-party deps; several are stdlib-only (Nim) or avoid HTTP libraries entirely (OCaml shells out to `curl`).
+7. **Prompts embedded at build time.** Every implementation ships the binary with the `prompts/*.md` contents compiled in. No runtime disk reads for prompts.
+
+## Per-project structure (shared)
+
+Every `tinyagent-<lang>/` contains:
+
+- `Justfile` — the shared command surface above
+- `prompts/{explorer,planner,coder}.md` — **same content across all implementations**; if you change one, change all of them (and the root `SPECIFICATION.md` if the contract shifts)
+- `README.md` — build/run/deviations
+- `JOURNAL.md` — tradeoffs, surprises, LOC, startup times, what fought the implementer
+- `SPECIFICATION.md` — pointer to the root `SPECIFICATION.md` (authoritative)
+- source tree — language-native layout; each implementation picks what fits
+
+Most implementations organize modules along the same axes: `providers/` (Anthropic + Groq SSE clients), `tools/` (7 tools + registry), `session/` (JSONL log + meta), `agents/` (specs + loop), `tui` module, top-level runtime. The **layout should be idiomatic to the language** — don't port one implementation's structure into another.
+
+## Implementation spirit
+
+From `SPECIFICATION.md`: *"Don't port idioms across languages. Pick the patterns your language is best at — that's the whole point of this experiment. The spec tells you *what*, not *how*."*
+
+When extending an implementation or adding a new one, lean into what the language is best at: discriminated unions + exhaustive `match` where available, actor mailboxes where idiomatic, variant objects + compile-time `staticRead` in Nim, effect-typed rows where the language supports them, etc. Copying another implementation's file tree is an anti-pattern.
+
+## Adding a new language
+
+1. Copy an existing `tinyagent-<lang>/` as a skeleton.
+2. Replace the toolchain manifest and entrypoint stub.
+3. Keep the `Justfile` target set identical (tests are allowed to fail until later steps).
+4. Copy the `prompts/` directory verbatim (same contents as the other implementations).
+5. Follow `SPECIFICATION.md` §"Implementation sequence" steps 1–8 in order.
+6. Track findings in `JOURNAL.md`. Document deviations in `README.md` under a "Notable deviations from SPEC" heading.
+
+## Provider + model defaults
+
+- explorer → Groq `meta-llama/llama-4-scout-17b-16e-instruct`
+- planner + coder → Anthropic `claude-opus-4-7`
+
+Env: `ANTHROPIC_API_KEY`, `GROQ_API_KEY`. Fail fast at first use if unset.
+
+## Gotchas worth remembering across implementations
+
+- **Anthropic request invariant**: don't duplicate `tool_use` IDs in the messages array, and don't interleave sub-agent entries between a `tool_use` and its matching `tool_result` — both produce 400s. Filter JSONL entries by `agent` when building per-agent requests.
+- **Anthropic content-block codecs**: the wire format is `{"type":"text",...}` (adjacent-tag). Most idiomatic DU/ADT codecs default to a different encoding; expect to hand-roll or configure the tag encoding.
+- **`bash` subprocess streaming** is the most common place to blow an afternoon. Languages have traps — pick the stdlib primitives that give you line-by-line output without blocking on stderr back-pressure.
+- **SSE parsing**: frames are delimited by `\n\n`, lines by `\n`. Parse `event:` and `data:` lines; everything else is metadata or comment. A worker thread + channel beats over-engineered async for step-3.
+
+## Reference material
+
+`tui/` (at repo root) contains reference shell scripts and an HTML design guide for the footer/scrollback pattern — useful if the inline-TUI idea needs prototyping in a new terminal emulator.
+
+Past conversation / design plan: `/Users/helge/.claude/plans/i-wanna-try-to-greedy-seal.md`.

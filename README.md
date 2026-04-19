@@ -2,27 +2,27 @@
 
 [![license](https://img.shields.io/badge/license-MIT-1a7f37?style=flat-square&labelColor=24292f)](LICENSE)
 [![implementations](https://img.shields.io/badge/implementations-7-8250df?style=flat-square&labelColor=24292f)](#implementations)
-[![spec](https://img.shields.io/badge/spec-SPEC.md-9a6700?style=flat-square&labelColor=24292f)](SPEC.md)
+[![spec](https://img.shields.io/badge/spec-SPECIFICATION.md-9a6700?style=flat-square&labelColor=24292f)](SPECIFICATION.md)
 
 A minimal AI coding agent with an inline-TUI — specified once, reimplemented in many languages to compare how each language expresses the same problem.
 
-One authoritative specification ([`SPEC.md`](SPEC.md)). Many parallel implementations under `tinyagent-<lang>/`. Identical feature set, identical command surface, identical on-disk JSONL format. Different idioms, different tradeoffs, different shapes.
+One authoritative specification ([`SPECIFICATION.md`](SPECIFICATION.md)). Many parallel implementations under `tinyagent-<lang>/`. Identical feature set, identical command surface, identical on-disk JSONL format. Different idioms, different tradeoffs, different shapes.
 
 ---
 
 ## Implementations
 
-*The seven tracks. Each row links to the track directory; the toolchain column is a short fingerprint of what that implementation leans on.*
+_The seven tracks. Each row links to the track directory; the toolchain column is a short fingerprint of what that implementation leans on._
 
-| Language | Badge | Directory | Toolchain highlights |
-| --- | --- | --- | --- |
-| OCaml  | [![OCaml](https://img.shields.io/badge/OCaml-EC6813?logo=ocaml&logoColor=white)](tinyagent-ocaml/)       | [`tinyagent-ocaml/`](tinyagent-ocaml/)     | **dune**, stdlib-only; `curl` shell-out for HTTP; hand-rolled SSE |
-| F#     | [![F#](https://img.shields.io/badge/F%23-378BBA?logo=fsharp&logoColor=white)](tinyagent-fsharp/)         | [`tinyagent-fsharp/`](tinyagent-fsharp/)   | **.NET 10**, `MailboxProcessor`, Spectre.Console |
-| Nim    | [![Nim](https://img.shields.io/badge/Nim-FFE953?logo=nim&logoColor=black)](tinyagent-nim/)               | [`tinyagent-nim/`](tinyagent-nim/)         | **Nim 2.2**, stdlib-only; `staticRead` prompts; direct ANSI |
-| Haxe   | [![Haxe](https://img.shields.io/badge/Haxe-EA8220?logo=haxe&logoColor=white)](tinyagent-haxe/)           | [`tinyagent-haxe/`](tinyagent-haxe/)       | **Haxe 4.3 + hxcpp**; `haxe.Http` on worker threads; hand-rolled SSE |
-| Kotlin | [![Kotlin](https://img.shields.io/badge/Kotlin-7F52FF?logo=kotlin&logoColor=white)](tinyagent-kotlin/)   | [`tinyagent-kotlin/`](tinyagent-kotlin/)   | **Kotlin 2.1 / JVM + GraalVM** native-image; Ktor SSE; Mordant |
-| Swift  | [![Swift](https://img.shields.io/badge/Swift-F05138?logo=swift&logoColor=white)](tinyagent-swift/)       | [`tinyagent-swift/`](tinyagent-swift/)     | **Swift 6.2 + SwiftPM**; `URLSession` streaming; `swift-subprocess` |
-| Sema   | [<img src="tinyagent-sema/assets/badge.svg" alt="Sema" height="20">](tinyagent-sema/)                    | [`tinyagent-sema/`](tinyagent-sema/)       | **Sema 1.13 VM** — a Lisp with first-class LLM primitives; native `llm/chat`, `deftool`, `defagent` |
+| Language | Badge                                                                                                  | Directory                                | Toolchain highlights                                                                                |
+| -------- | ------------------------------------------------------------------------------------------------------ | ---------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| OCaml    | [![OCaml](https://img.shields.io/badge/OCaml-EC6813?logo=ocaml&logoColor=white)](tinyagent-ocaml/)     | [`tinyagent-ocaml/`](tinyagent-ocaml/)   | **dune**, stdlib-only; `curl` shell-out for HTTP; hand-rolled SSE                                   |
+| F#       | [![F#](https://img.shields.io/badge/F%23-378BBA?logo=fsharp&logoColor=white)](tinyagent-fsharp/)       | [`tinyagent-fsharp/`](tinyagent-fsharp/) | **.NET 10**, `MailboxProcessor`, Spectre.Console                                                    |
+| Nim      | [![Nim](https://img.shields.io/badge/Nim-FFE953?logo=nim&logoColor=black)](tinyagent-nim/)             | [`tinyagent-nim/`](tinyagent-nim/)       | **Nim 2.2**, stdlib-only; `staticRead` prompts; direct ANSI                                         |
+| Haxe     | [![Haxe](https://img.shields.io/badge/Haxe-EA8220?logo=haxe&logoColor=white)](tinyagent-haxe/)         | [`tinyagent-haxe/`](tinyagent-haxe/)     | **Haxe 4.3 + hxcpp**; `haxe.Http` on worker threads; hand-rolled SSE                                |
+| Kotlin   | [![Kotlin](https://img.shields.io/badge/Kotlin-7F52FF?logo=kotlin&logoColor=white)](tinyagent-kotlin/) | [`tinyagent-kotlin/`](tinyagent-kotlin/) | **Kotlin 2.1 / JVM + GraalVM** native-image; Ktor SSE; Mordant                                      |
+| Swift    | [![Swift](https://img.shields.io/badge/Swift-F05138?logo=swift&logoColor=white)](tinyagent-swift/)     | [`tinyagent-swift/`](tinyagent-swift/)   | **Swift 6.2 + SwiftPM**; `URLSession` streaming; `swift-subprocess`                                 |
+| Sema     | [<img src="tinyagent-sema/assets/badge.svg" alt="Sema" height="20">](tinyagent-sema/)                  | [`tinyagent-sema/`](tinyagent-sema/)     | **Sema 1.13 VM** — a Lisp with first-class LLM primitives; native `llm/chat`, `deftool`, `defagent` |
 
 Per-track detail — progress, build notes, deviations, tradeoffs — lives in each implementation's `README.md` and `JOURNAL.md`.
 
@@ -30,11 +30,11 @@ Per-track detail — progress, build notes, deviations, tradeoffs — lives in e
 
 ## Quick start
 
-*Pick any track and run it. The command surface is identical across all seven.*
+_Pick any track and run it. The command surface is identical across all seven._
 
 ```sh
-export ANTHROPIC_API_KEY=…
-export GROQ_API_KEY=…
+export ANTHROPIC_API_KEY=sk-replace-with-your-key
+export GROQ_API_KEY=gsk_replace_with_your_key
 
 cd tinyagent-ocaml          # or -fsharp, -nim, -haxe, -kotlin, -swift, -sema
 just                        # list recipes
@@ -47,7 +47,7 @@ just dev ~/code/my-project  # build and launch the agent in that directory
 
 ## The experiment
 
-*What we're actually comparing, and why a shared spec makes the comparison fair.*
+_What we're actually comparing, and why a shared spec makes the comparison fair._
 
 Modern AI coding agents — Claude Code, Cursor, Codex, and others — are full-featured products: permission systems, MCP servers, compaction strategies, IDE integrations, cloud indexing. `tinyagents` strips that down to a narrower question:
 
@@ -65,7 +65,7 @@ Every language has its own favoured shapes: discriminated unions, actor mailboxe
 
 ## Architecture
 
-*The shared mental model every implementation follows. The full contract — tool schemas, wire format, prompt templates, step-by-step build order — lives in [`SPEC.md`](SPEC.md).*
+_The shared mental model every implementation follows. The full contract — tool schemas, wire format, prompt templates, step-by-step build order — lives in [`SPECIFICATION.md`](SPECIFICATION.md)._
 
 ### Agent state and data model
 
@@ -93,11 +93,11 @@ flowchart LR
   A -. delegate .-> A
 ```
 
-Every entry in the JSONL log carries a `type` discriminator — `session_start`, `message`, `tool_use`, `tool_result`, `delegate_start`, `delegate_end` — and an `agent` tag so per-agent conversation views can be reconstructed without storing them separately. See [`SPEC.md` → Data model](SPEC.md#data-model) for the wire shape.
+Every entry in the JSONL log carries a `type` discriminator — `session_start`, `message`, `tool_use`, `tool_result`, `delegate_start`, `delegate_end` — and an `agent` tag so per-agent conversation views can be reconstructed without storing them separately. See [`SPECIFICATION.md` → Data model](SPECIFICATION.md#data-model) for the wire shape.
 
 ### Axioms
 
-The seven invariants every track commits to. Details and rationale for each live in [`SPEC.md` → Design axioms](SPEC.md#design-axioms).
+The seven invariants every track commits to. Details and rationale for each live in [`SPECIFICATION.md` → Design axioms](SPECIFICATION.md#design-axioms).
 
 1. **Three specialised agents, not modes** — `explorer` does fast read-only recon, `planner` produces a task list without touching files, `coder` implements and verifies. Switching agents changes the **LLM on the wire**; there is no UI-level mode or permission overlay.
 2. **No permission layer** — every agent sees the same `bash`. Agent-specific restraint is shaped **through the system prompt**, not through tool filtering.
@@ -111,12 +111,12 @@ The seven invariants every track commits to. Details and rationale for each live
 
 ## Repository layout
 
-*Where to look for what. Every `tinyagent-<lang>/` has the same shape on the outside.*
+_Where to look for what. Every `tinyagent-<lang>/` has the same shape on the outside._
 
 ```
 tinyagent/
 ├── README.md              – this file
-├── SPEC.md                – authoritative design contract
+├── SPECIFICATION.md                – authoritative design contract
 ├── Justfile               – top-level delegator (`just dev <lang>`)
 ├── tui/                   – reference ANSI/DECSTBM prototypes for the footer pattern
 │
@@ -144,17 +144,17 @@ tinyagent-<lang>/
 
 ## Command surface
 
-*The `Justfile` recipes every track exposes. Learn them once; they work everywhere.*
+_The `Justfile` recipes every track exposes. Learn them once; they work everywhere._
 
-| Recipe                | Purpose                                                                |
-| --------------------- | ---------------------------------------------------------------------- |
-| `just`                | List recipes (default target; **never builds**)                        |
-| `just dev [path]`     | Build a debug binary and run it; optional `[path]` is the starting cwd |
-| `just build`          | Debug build                                                            |
-| `just build-release`  | Optimised build                                                        |
-| `just clean`          | Remove build artefacts                                                 |
-| `just install`        | Release build, then copy to `~/.local/bin/tinyagent-<lang>`            |
-| `just uninstall`      | Remove the installed binary                                            |
+| Recipe               | Purpose                                                                |
+| -------------------- | ---------------------------------------------------------------------- |
+| `just`               | List recipes (default target; **never builds**)                        |
+| `just dev [path]`    | Build a debug binary and run it; optional `[path]` is the starting cwd |
+| `just build`         | Debug build                                                            |
+| `just build-release` | Optimised build                                                        |
+| `just clean`         | Remove build artefacts                                                 |
+| `just install`       | Release build, then copy to `~/.local/bin/tinyagent-<lang>`            |
+| `just uninstall`     | Remove the installed binary                                            |
 
 Override the install location with **`LOCAL_BIN=/path/to/bin`**.
 
@@ -162,14 +162,14 @@ Override the install location with **`LOCAL_BIN=/path/to/bin`**.
 
 ## Adding a new language
 
-*The checklist for contributing an eighth track without breaking the contract.*
+_The checklist for contributing an eighth track without breaking the contract._
 
 1. **Copy an existing `tinyagent-<lang>/`** as a skeleton.
 2. Replace the toolchain manifest and entrypoint stub.
 3. **Keep the `Justfile` target set identical** — tests may fail until later steps.
 4. Copy the `prompts/` directory **verbatim** — contents are identical across implementations.
-5. Follow [`SPEC.md` → Implementation sequence](SPEC.md) in order. **Do not copy another implementation's source layout** — let the language dictate the shape.
-6. Record findings in `JOURNAL.md` (LOC, build time, what was elegant, what fought back). Document deviations in `README.md` under a *Notable deviations from SPEC* heading.
+5. Follow [`SPECIFICATION.md` → Implementation sequence](SPECIFICATION.md) in order. **Do not copy another implementation's source layout** — let the language dictate the shape.
+6. Record findings in `JOURNAL.md` (LOC, build time, what was elegant, what fought back). Document deviations in `README.md` under a _Notable deviations from SPEC_ heading.
 
 ### Kicking one off with a coding agent
 
@@ -178,12 +178,12 @@ The tracks themselves are small enough that Claude, Cursor, Codex — or your ag
 ```text
 You are implementing a new track of `tinyagents` in [LANGUAGE/FRAMEWORK].
 
-Start by reading the top-level SPEC.md in full — it is the authoritative contract. Then
+Start by reading the top-level SPECIFICATION.md in full — it is the authoritative contract. Then
 look at one reference implementation (for example tinyagent-ocaml/ or tinyagent-nim/)
 to see the shape of a finished track. Do NOT port that track's file layout — pick what
 is idiomatic to [LANGUAGE/FRAMEWORK].
 
-Work one step at a time, following SPEC.md → "Implementation sequence" (steps 1–8).
+Work one step at a time, following SPECIFICATION.md → "Implementation sequence" (steps 1–8).
 Begin with step 1: a "Hello TUI" that renders the inline four-line footer with
 DECSTBM (scroll region) + cursor save/restore on raw stdin, with normal terminal
 scrollback above. Do not enter the alternate screen buffer.
@@ -196,7 +196,7 @@ Ground rules:
   over porting patterns from another language.
 - Track LOC, build time, surprises, and deviations in JOURNAL.md as you go.
 
-When a step is done, verify with the criteria in SPEC.md → "Verification (per step)"
+When a step is done, verify with the criteria in SPECIFICATION.md → "Verification (per step)"
 before moving on. Stop and ask before relaxing any Design axiom.
 ```
 
