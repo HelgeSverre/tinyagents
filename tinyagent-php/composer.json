@@ -1,0 +1,22 @@
+{
+  "name": "helgesverre/tinyagent-php",
+  "description": "A Tiny PHP AI agent.",
+  "license": "MIT",
+  "require": {
+    "php": "^8.5"
+  },
+  "autoload": {
+    "psr-4": {
+      "TinyAgent\\": "./src/"
+    }
+  },
+  "require-dev": {
+    "laravel/pint": "^1.29",
+    "phpstan/phpstan": "^2.2"
+  },
+  "scripts": {
+    "run": "php bin/run.php",
+    "lint": "pint --test",
+    "analyze": "phpstan analyse --level=7"
+  }
+}

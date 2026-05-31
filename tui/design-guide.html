@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>tinyagent Gemini TUI Reference</title>
+  <style>
+    :root {
+      --bg: #0d0f12;
+      --fg: #f2f5f7;
+      --muted: #8d969f;
+      --line: #27303a;
+      --panel: #14181d;
+      --panel-2: #101419;
+      --blue: #5fafff;
+      --cyan: #5fd7ff;
+      --green: #5fd787;
+      --amber: #ffd75f;
+      --rose: #ff5f87;
+      --violet: #af87ff;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--sans);
+      font-size: 16px;
+      line-height: 1.5;
+    }
+
+    main {
+      max-width: 1220px;
+      margin: 0 auto;
+      padding: 32px 20px 56px;
+    }
+
+    h1, h2, h3 {
+      margin: 0;
+      line-height: 1.15;
+      font-weight: 700;
+      letter-spacing: 0;
+    }
+
+    h1 { font-size: 36px; }
+    h2 { font-size: 24px; margin-top: 42px; }
+    h3 { font-size: 17px; margin-bottom: 10px; }
+    p { margin: 10px 0 0; color: #c9d0d6; max-width: 78ch; }
+    code, pre { font-family: var(--mono); }
+
+    .hero {
+      display: flex;
+      flex-direction: column;
+      gap: 22px;
+      padding-bottom: 28px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .terminal {
+      background: #080a0d;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      overflow: hidden;
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.45;
+      min-width: 0;
+    }
+
+    .terminal-head {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      padding: 8px 10px;
+      color: var(--muted);
+      background: var(--panel-2);
+      border-bottom: 1px solid var(--line);
+      white-space: nowrap;
+    }
+
+    .dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 2px;
+      background: var(--blue);
+    }
+
+    .dot.rose { background: var(--rose); }
+    .dot.amber { background: var(--amber); }
+    .dot.green { background: var(--green); }
+
+    .screen { padding: 14px; }
+    .screen.tall { min-height: 460px; display: flex; flex-direction: column; }
+    .scroll { flex: 1 1 auto; }
+    .footer {
+      margin-top: 12px;
+      padding-top: 8px;
+      border-top: 1px solid var(--line);
+      color: var(--muted);
+    }
+
+    .line { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .blank { height: 10px; }
+    .bold { font-weight: 700; }
+    .dim { color: var(--muted); }
+    .blue { color: var(--blue); }
+    .cyan { color: var(--cyan); }
+    .green { color: var(--green); }
+    .amber { color: var(--amber); }
+    .rose { color: var(--rose); }
+    .violet { color: var(--violet); }
+    .cursor {
+      display: inline-block;
+      width: 8px;
+      height: 1.1em;
+      vertical-align: -0.2em;
+      background: var(--fg);
+    }
+
+    .grid-2, .grid-3, .grid-4 {
+      display: grid;
+      gap: 14px;
+      margin-top: 16px;
+    }
+
+    .grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .grid-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+
+    .box {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 14px;
+      min-width: 0;
+    }
+
+    .box p { margin: 0; font-size: 14px; color: #bbc4cc; }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 16px;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      overflow: hidden;
+      font-family: var(--mono);
+      font-size: 13px;
+    }
+
+    th, td {
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--line);
+      text-align: left;
+      vertical-align: top;
+    }
+
+    th { background: var(--panel-2); color: var(--fg); }
+    tr:last-child td { border-bottom: 0; }
+
+    .swatch {
+      height: 18px;
+      border-radius: 4px;
+      border: 1px solid rgba(255,255,255,0.16);
+      margin-bottom: 10px;
+    }
+
+    .small { font-size: 13px; color: var(--muted); }
+
+    @media (max-width: 900px) {
+      main { padding: 24px 14px 44px; }
+      h1 { font-size: 30px; }
+      .grid-2, .grid-3, .grid-4 {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <section class="hero">
+      <div>
+        <h1>tinyagent Gemini TUI Reference</h1>
+        <p>A comprehensive visual contract for tinyagent's inline terminal UI. It covers message rendering, tool states, delegation, task state, markdown, collapsed transcripts, write previews, errors, long text, wrapping, and the fixed footer.</p>
+        <p><span class="blue">Principle:</span> normal stdout for the transcript, four redrawn footer rows for status and input. No alternate screen.</p>
+      </div>
+
+      <div class="terminal">
+        <div class="terminal-head"><span class="dot"></span><span class="dot rose"></span><span class="dot amber"></span> comprehensive snapshot</div>
+        <div class="screen tall">
+          <div class="scroll">
+            <div class="line"><span class="dim">›</span> Add resumable JSONL sessions and explain the risk.</div>
+            <div class="blank"></div>
+            <div class="line"><span class="blue">tiny</span> I'll inspect session persistence, delegate a quick map, then patch the smallest path.</div>
+            <div class="blank"></div>
+            <div class="line">  <span class="violet">◆ delegate</span> explorer <span class="dim">"map session files"</span></div>
+            <div class="line">  <span class="green">✓ explorer</span> writer, reader, CLI, and tests found</div>
+            <div class="line">  <span class="amber">◆ read</span> <span class="dim">src/session/writer.ts</span></div>
+            <div class="line">  <span class="green">✓ read</span> <span class="dim">212 lines</span></div>
+            <div class="line"><span class="dim">• Explored</span></div>
+            <div class="line">  <span class="dim">└ Read</span> README.md</div>
+            <div class="line">    <span class="dim">Search</span> session|history|TUI in SPECIFICATION.md</div>
+            <div class="line">  <span class="amber">◆ bash</span> <span class="dim">npm test -- session</span></div>
+            <div class="line">  <span class="rose">✕ bash</span> <span class="dim">expected 4 entries, received 3</span></div>
+            <div class="line"><span class="dim">• Edited</span> 2 files <span class="green">(+9 -4)</span></div>
+            <div class="line">  <span class="dim">└</span> src/session/resume.ts <span class="green">(+7 -2)</span></div>
+            <div class="line">    <span class="dim">041</span>   const entries = readJsonl(path);</div>
+            <div class="line">    <span class="rose">042 - return entries.slice(0, -1);</span></div>
+            <div class="line">    <span class="green">042 + return entries.filter(isCompleteEntry);</span></div>
+            <div class="line">  <span class="dim">… collapsed</span> 94 output lines hidden <span class="blue">[expand]</span></div>
+          </div>
+          <div class="footer">
+            <div class="line">~/code/tinyagent · tiny · gpt-5.4-codex · 42.8k/400k · <span class="cyan"><span class="js-spinner">⠋</span> working (2.4s • esc to interrupt)</span></div>
+            <div class="line"><span class="bold blue">›</span> summarize the risk and keep going<span class="cursor"></span></div>
+            <div class="line">Esc cancel · Ctrl-D exit · /agent /model /tasks · Ctrl-R expand transcript</div>
+            <div class="line"> </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <h2>Style Tokens</h2>
+    <div class="grid-4">
+      <div class="box"><div class="swatch" style="background: var(--blue)"></div><strong>Primary blue</strong><p>Assistant identity, active prompt, status identity. ANSI 75.</p></div>
+      <div class="box"><div class="swatch" style="background: var(--cyan)"></div><strong>Cyan</strong><p>Streaming and active informational state. ANSI 81.</p></div>
+      <div class="box"><div class="swatch" style="background: var(--green)"></div><strong>Green</strong><p>Successful tool calls and done tasks. ANSI 77.</p></div>
+      <div class="box"><div class="swatch" style="background: var(--amber)"></div><strong>Amber</strong><p>Running tools, active tasks, warnings. ANSI 221.</p></div>
+      <div class="box"><div class="swatch" style="background: var(--rose)"></div><strong>Rose</strong><p>Errors, cancellations, destructive states. ANSI 203.</p></div>
+      <div class="box"><div class="swatch" style="background: var(--violet)"></div><strong>Violet</strong><p>Delegation and sub-agent boundaries. ANSI 141.</p></div>
+      <div class="box"><div class="swatch" style="background: var(--muted)"></div><strong>Muted</strong><p>Metadata, hints, hidden output, timings. ANSI 245.</p></div>
+      <div class="box"><div class="swatch" style="background: var(--fg)"></div><strong>Foreground</strong><p>Normal prose and code. ANSI default plus bold.</p></div>
+    </div>
+
+    <h2>Symbols</h2>
+    <table>
+      <thead><tr><th>Symbol</th><th>Meaning</th><th>Example</th></tr></thead>
+      <tbody>
+        <tr><td><span class="dim">›</span></td><td>User prompt / input marker</td><td><code>› add resume support</code></td></tr>
+        <tr><td><span class="amber">◆</span></td><td>Tool call</td><td><code>◆ read path=README.md</code></td></tr>
+        <tr><td><span class="green">✓</span></td><td>Success</td><td><code>✓ bash 6 tests passed</code></td></tr>
+        <tr><td><span class="rose">✕</span></td><td>Error or cancelled state</td><td><code>✕ bash exit 1</code></td></tr>
+        <tr><td><span class="dim">↳</span></td><td>Tool output / child line</td><td><code>↳ src/session/resume.ts</code></td></tr>
+        <tr><td><span class="dim">…</span></td><td>Collapsed output</td><td><code>… 94 lines hidden</code></td></tr>
+        <tr><td><span class="dim">•</span></td><td>Grouped transcript block</td><td><code>• Edited 2 files (+9 -4)</code></td></tr>
+        <tr><td><span class="dim">└</span></td><td>Grouped child item</td><td><code>└ README.md (+2 -1)</code></td></tr>
+        <tr><td><span class="blue">+</span></td><td>Transcript/history entry</td><td><code>+ expanded [117]</code></td></tr>
+        <tr><td><span class="cyan js-spinner">⠋</span></td><td>Thinking / working spinner</td><td><code>⠋ thinking</code>, <code>⠹ streaming</code></td></tr>
+      </tbody>
+    </table>
+
+    <h2>Tool State Matrix</h2>
+    <div class="terminal">
+      <div class="terminal-head"><span class="dot amber"></span> every v1 output surface</div>
+      <div class="screen">
+        <div class="line"><span class="cyan">○ pending</span> <span class="amber">◆ bash</span> <span class="dim">command="npm test"</span></div>
+        <div class="line"><span class="cyan"><span class="js-spinner">⠋</span> thinking (0.8s • esc to interrupt)</span> <span class="dim">choosing next action before emitting text</span></div>
+        <div class="line"><span class="cyan"><span class="js-spinner">⠋</span> working (2.4s • esc to interrupt)</span> <span class="dim">tool call is queued or model is deciding</span></div>
+        <div class="line"><span class="amber">● running</span> <span class="amber">◆ bash</span> <span class="dim">npm test -- session 00:02</span></div>
+        <div class="line"><span class="green">✓ success</span> <span class="amber">◆ bash</span> <span class="dim">exit 0, 6 tests passed</span></div>
+        <div class="line"><span class="rose">✕ error</span> <span class="amber">◆ bash</span> <span class="dim">exit 1, see output</span></div>
+        <div class="line"><span class="dim">… collapsed</span> <span class="amber">◆ bash</span> <span class="dim">184 lines hidden, 18.2 KB</span></div>
+        <div class="line"><span class="blue">+ expanded</span> <span class="amber">◆ bash</span> <span class="dim">showing full output at current scroll position</span></div>
+        <div class="blank"></div>
+        <div class="line"><span class="amber">◆ read</span> <span class="dim">path="README.md" offset=40 limit=20</span>  <span class="green">✓ 20 lines</span></div>
+        <div class="line"><span class="amber">◆ write</span> <span class="dim">path="src/session/resume.ts" bytes=1432</span>  <span class="green">✓ created</span></div>
+        <div class="line"><span class="amber">◆ grep</span> <span class="dim">pattern="read_history" path="src"</span>  <span class="green">✓ 7 matches</span></div>
+        <div class="line"><span class="amber">◆ read_history</span> <span class="dim">query="resume" limit=5</span>  <span class="green">✓ summaries</span></div>
+        <div class="line"><span class="amber">◆ task_update</span> <span class="dim">t2 in_progress</span>  <span class="green">✓ updated</span></div>
+        <div class="line"><span class="violet">◆ delegate</span> <span class="dim">agent="explorer"</span>  <span class="green">✓ returned summary</span></div>
+      </div>
+    </div>
+
+    <h2>Markdown Kitchen Sink</h2>
+    <div class="terminal">
+      <div class="terminal-head"><span class="dot green"></span> assistant markdown rendering</div>
+      <div class="screen">
+        <div class="line"><span class="blue">tiny</span> <span class="bold">Patch summary</span></div>
+        <div class="blank"></div>
+        <div class="line">| file | change | risk |</div>
+        <div class="line">| ---- | ------ | ---- |</div>
+        <div class="line">| src/session/resume.ts | new resume hydrator | low |</div>
+        <div class="line">| src/cli.ts | wires --resume | medium |</div>
+        <div class="blank"></div>
+        <div class="line">- bullets wrap under the bullet body</div>
+        <div class="line">- <span class="bold">bold</span>, <span class="dim">dim</span>, <code>inline code</code>, and links stay quiet</div>
+        <div class="blank"></div>
+        <div class="line">    if (entry.type === "session_start") {</div>
+        <div class="line">      session.cwd = entry.cwd;</div>
+        <div class="line">    }</div>
+      </div>
+    </div>
+
+    <h2>Wrapping And Resize Rules</h2>
+    <div class="grid-3">
+      <div class="box"><h3>User Input</h3><p>Long prompts wrap under the text column after <code>›</code>. The prompt marker remains a stable one-cell gutter.</p></div>
+      <div class="box"><h3>Assistant Prose</h3><p>Assistant text wraps under the role body. Already-emitted scrollback is not reflowed after resize.</p></div>
+      <div class="box"><h3>Tool Output</h3><p>Tool metadata uses stable columns. Code and command output preserve whitespace unless collapsed.</p></div>
+      <div class="box"><h3>Footer</h3><p>Bottom rows: status, input, hints, and a quiet reserved row. No decorative rule line.</p></div>
+      <div class="box"><h3>Status Overflow</h3><p>Keep cwd, agent, model, context, activity. Shorten cwd from the middle, then elide activity.</p></div>
+      <div class="box"><h3>Resize</h3><p>On resize, read terminal size, reset scroll region, redraw footer, and let future text use the new width.</p></div>
+    </div>
+
+    <h2>ANSI Equivalents</h2>
+    <table>
+      <thead><tr><th>Name</th><th>ANSI</th><th>Use</th></tr></thead>
+      <tbody>
+        <tr><td>reset</td><td><code>\033[0m</code></td><td>End every styled span.</td></tr>
+        <tr><td>bold</td><td><code>\033[1m</code></td><td>Prompt marker, app name, current file/cwd.</td></tr>
+        <tr><td>dim</td><td><code>\033[2m</code></td><td>Hints and less important metadata.</td></tr>
+        <tr><td>blue</td><td><code>\033[38;5;75m</code></td><td>Primary identity and active prompt.</td></tr>
+        <tr><td>cyan</td><td><code>\033[38;5;81m</code></td><td>Streaming and active informational state.</td></tr>
+        <tr><td>green</td><td><code>\033[38;5;77m</code></td><td>Success.</td></tr>
+        <tr><td>amber</td><td><code>\033[38;5;221m</code></td><td>Running tools and warnings.</td></tr>
+        <tr><td>rose</td><td><code>\033[38;5;203m</code></td><td>Errors, cancellation, destructive states.</td></tr>
+        <tr><td>violet</td><td><code>\033[38;5;141m</code></td><td>Delegation and sub-agent blocks.</td></tr>
+        <tr><td>muted</td><td><code>\033[38;5;245m</code></td><td>Timings, paths, boundaries, collapsed text.</td></tr>
+        <tr><td>cursor</td><td><code>\033[7m \033[0m</code></td><td>Static reference cursor.</td></tr>
+      </tbody>
+    </table>
+
+    <h2>Reference Commands</h2>
+    <div class="terminal">
+      <div class="terminal-head"><span class="dot"></span> shell references</div>
+      <div class="screen">
+        <div class="line">tui/reference-gemini-comprehensive.sh</div>
+        <div class="line">tui/reference-gemini-states.sh</div>
+        <div class="line">tui/reference-gemini-wrapping.sh</div>
+        <div class="line">tui/reference-gemini-interactive.sh</div>
+        <div class="line">tui/playback-claude-initial.sh</div>
+      </div>
+    </div>
+  </main>
+  <script>
+    const frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+    let frameIndex = 0;
+    window.setInterval(() => {
+      frameIndex = (frameIndex + 1) % frames.length;
+      document.querySelectorAll(".js-spinner").forEach((el) => {
+        el.textContent = frames[frameIndex];
+      });
+    }, 120);
+  </script>
+</body>
+</html>

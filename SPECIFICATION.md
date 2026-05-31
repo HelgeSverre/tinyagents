@@ -13,8 +13,8 @@ These bets define the shape of the tool. Don't relax them without a deliberate r
 1. **Three specialized agents, not modes.** explorer / planner / coder — each is a distinct bundle of model + system prompt + toolset. The active LLM on the wire changes when you switch agents. There are no UI "modes" (no plan-mode toggle, no permission levels).
 2. **YOLO by design.** No permission prompts. No allowlists. No sandboxing. If you can't trust the agent, don't run it.
 3. **No context compaction.** Older conversation is never summarized or compressed. A fixed "safe buffer" holds recent messages; everything older becomes random-access via a `read_history` tool — the conversation is a file you can read chunks of.
-4. **Inline TUI, not alt-buffer.** Terminal scrollback remains the source of truth for the conversation. Only a fixed footer (status + input + hints) is redrawn.
-5. **JSONL for everything persistent.** One append-only file per session — inspectable with `jq`, replayable, grepable. No SQLite, no binary formats in v1.
+4. **Plain line-based REPL.** No alternate screen buffer, no raw mode, no cursor gymnastics. Read a line, stream the reply to stdout, print tool calls inline. The terminal's own scrollback is the transcript. Anything fancier (a redrawn status footer, collapsible tool output) is optional polish, not part of the contract.
+5. **JSONL for everything persistent.** One append-only file per session — inspectable with `jq`, replayable, grepable. No SQLite, no binary formats, no sidecar state files in v1.
 6. **Single binary distribution.** Whatever language you pick, you ship one artifact. No runtime, no PATH setup beyond `~/.local/bin`.
 7. **Speed is a feature.** Cold start under 300ms, first token under 1s on a fast network. Every design decision is weighed against startup + interactive latency.
 
@@ -70,7 +70,12 @@ Seven tools, MCP-shaped by convention (JSON Schema input, structured output), bu
 
 **Tool access is uniform.** `bash` is the same tool for every agent. No denylists, no sandboxes, no tool-level allowlists (YAGNI + YOLO). Agent-specific behavior — e.g. explorer not modifying files, coder being careful with destructive operations — is shaped entirely through the **system prompt**. The model has the judgment; the tool just runs commands.
 
-Tool output streams inline as it's produced, then collapses to head+tail in scrollback once complete. A keybind re-expands a specific tool call.
+Tool output streams inline to stdout as it's produced. Collapsing long output to head+tail, or a keybind to re-expand, is optional polish — not required.
+
+**Wiring tools — two sanctioned approaches.** Both are valid; pick whichever your language expresses cleanly:
+
+1. **Language-idiomatic registry (preferred).** A `Tool` interface/trait/record (`name`, `description`, `input_schema`, `run`) with one value per tool, collected in a registry. Each agent's toolset is a subset. The request's tool schemas are generated from the registry — derive them from function signatures via macros/reflection where the language supports it. This keeps tools modular and pluggable.
+2. **Hardcoded JSON blob.** Inline a static JSON array of tool schemas directly in the request payload, and `match`/`switch` on the tool name when a `tool_use` comes back. Less modular, but legitimate for a minimal implementation — the seven tools are fixed in v1.
 
 ---
 
@@ -92,23 +97,14 @@ Append-only. One entry per line. Every entry carries `type`, `id`, `ts`.
 {"type":"delegate_end","id":"...","ts":"...","parent_call_id":"...","summary":"..."}
 ```
 
-### Session metadata — `sessions/<ulid>.meta.json`
+### Session metadata — derived, not stored
 
-Sibling file, rewritten on close. Don't thrash the JSONL for mutable state.
+There is no sibling `.meta.json` in v1. Everything a session-list UI needs is already in the JSONL:
 
-```json
-{
-  "id": "...",
-  "created_at": "...",
-  "updated_at": "...",
-  "pwd": "/path/to/project",
-  "git_branch": "main",
-  "last_agent": "coder",
-  "last_model": "<coder-model>",
-  "entry_count": 142,
-  "tokens": { "in": 84000, "out": 12400, "cache_read": 380000 }
-}
-```
+- static facts (`cwd`, `git_branch`, initial `agent`/`model`) live in the `session_start` line — read the first line.
+- mutable facts (entry count, last agent/model, token totals) are **derived by scanning the file** — `tail -1` for the latest state, a one-pass fold for token sums.
+
+If a future implementation finds the scan too slow for a long session list, a `<ulid>.meta.json` cache is a permitted optimization — but it must be reconstructable from the log alone and is never the source of truth.
 
 ### Tasks — `sessions/<ulid>/tasks-<uuid>.json`
 
@@ -151,11 +147,16 @@ No compaction, ever. The message list sent to the provider is:
 
 ## Architecture
 
-Single process, three logical loops wired by typed messages:
+Single process, one read-eval-print loop. No concurrent render/input/agent loops are required — a synchronous loop is enough:
 
-1. **Input loop** — reads keyboard events, emits `Event` (Submit, Cancel, Exit, Resize).
-2. **Agent loop** — on Submit, builds the request (system prompt + safe buffer + manifest), streams from provider, executes tool calls, appends JSONL entries.
-3. **Render loop** — owns the footer region. Emits inline content above the footer as tokens and tool results arrive.
+```
+loop:
+  print prompt → read a line of input (blocking)
+  → run the agent step (below), streaming output to stdout
+  → repeat
+```
+
+The only concurrency you may need is cancelling an in-flight stream (Ctrl-C / Esc). A second thread or a select on a cancel channel covers it; nothing more elaborate is in the contract.
 
 ### Agent step
 
@@ -179,7 +180,7 @@ user submit
 ### Configuration
 
 - `ANTHROPIC_API_KEY`, `GROQ_API_KEY` (or your provider's equivalents) from env. Fail fast at first use if missing.
-- Optional `~/.tinyagent/config.toml`: default agent, safe-buffer-ratio, model overrides, footer colors.
+- Optional `~/.tinyagent/config.toml`: default agent, safe-buffer-ratio, model overrides.
 - Optional per-project `.tinyagent.toml` (future).
 
 ---
@@ -189,18 +190,13 @@ user submit
 Language-agnostic type/shape sketches. Every implementation should line these up:
 
 ```
-# Events on the channels/mailboxes between loops
+# Provider stream deltas drive the loop directly; a synchronous
+# implementation needs no Event type at all. If you do model events
+# (e.g. to support cancel), these are the only ones that matter:
 Event =
   | Submit(text: string)
   | Cancel
   | Exit
-  | Resize(rows: int, cols: int)
-  | StreamChunk(text: string)
-  | ToolStart(name: string, input: JSON)
-  | ToolEnd(call_id: string, result: ToolResult)
-  | DelegateStart(to: AgentKind, brief: string)
-  | DelegateEnd(summary: string)
-  | StopReason("end_turn" | "tool_use" | "max_tokens" | "stop_sequence")
 
 # Tool contract
 Tool {
@@ -235,46 +231,28 @@ AgentSpec {
 
 ---
 
-## TUI pattern
+## Terminal interaction
 
-Fixed footer + inline scrollback. No alternate buffer.
+A plain line-based REPL. No alternate screen buffer, no raw mode, no cursor repositioning, no footer.
 
 ```
-┌─ inline scrollback (terminal's own, not redrawn) ───────────────┐
-│  > help me add OAuth login                                      │
-│  [coder] I'll start by exploring the auth surface...            │
-│    ∘ delegate(explorer, "map auth-related files")               │
-│    ...                                                          │
-└─────────────────────────────────────────────────────────────────┘
-┌─ fixed footer (redrawn on state change, 4 lines) ───────────────┐
-│  ~/code/foo · coder · <model> · 12.3k/1M · running: bash(…)      │
-│  > _                                                             │
-│  Esc cancel · Ctrl-D exit · / commands                           │
-└─────────────────────────────────────────────────────────────────┘
-
-The status line (footer line 1) must show, left to right: **current working directory** (shortened with `~` for `$HOME`), active agent, active model, context-window usage (`<used>/<budget>`), and current activity (idle / streaming / `<tool>(...)`). Truncate from the middle or elide the activity when the line overflows.
+~/code/foo · coder · <model> · 12.3k/1M
+> help me add OAuth login
+[coder] I'll start by exploring the auth surface...
+  ∘ delegate(explorer, "map auth-related files")
+  ⊙ bash(rg -l oauth) → 4 files
+[coder] Here's the plan...
+>
 ```
 
-### Implementation recipe
+Required:
 
-On start, query terminal size; reserve N=4 bottom lines for footer.
+- A **prompt line** for input — read with the language's ordinary line-reading (readline/`fgets`/`stdin.lines`). History/editing via a small readline lib is allowed but optional.
+- A **status line** printed once per turn (before the prompt, or as the prompt's prefix) showing, left to right: working directory (`~` for `$HOME`), active agent, active model, and context-window usage (`<used>/<budget>`). It's a normal printed line — not a redrawn region.
+- **Streaming**: write assistant tokens and tool output straight to stdout as they arrive. The terminal scrolls; you do nothing.
+- **Cancel**: Ctrl-C (or Esc) aborts the in-flight stream and returns to the prompt without exiting. Ctrl-D / `/exit` exits cleanly.
 
-For **scrollback**: plain stdout writes with ANSI. Let the terminal handle scrolling.
-
-For **footer**:
-
-1. Save cursor position.
-2. Move cursor to `(rows - footer_height, 0)`.
-3. For each footer line: clear line (`\x1b[2K`), write content, newline.
-4. Restore cursor position.
-
-Streaming tokens: write to stdout; periodically redraw footer (e.g. 50ms tick). Key events via raw-mode stdin. Kitty protocol off by default.
-
-Resize: re-query terminal size, redraw footer. Don't reflow scrollback — trust the terminal.
-
-Collapsed tool output can be re-expanded by moving the cursor up to the tool-entry's starting row, clearing, and re-printing — only if the user hasn't scrolled past. Otherwise re-emit the expanded form at the current position.
-
-**Risk:** terminal emulator variance on the cursor-reposition pattern. Budget a short spike per implementation to validate before building on top.
+Optional polish (not in the contract): a redrawn status footer, collapsing long tool output to head+tail, color, spinners. Implementations may add these, but no implementation is judged on them and none should depend on terminal-emulator-specific escape sequences to be correct.
 
 ---
 
@@ -352,7 +330,7 @@ Anti-patterns:
 
 Eight steps, each independently verifiable. Ship after step 8 for v1.
 
-1. **Hello TUI** — single-binary build + footer-and-scrollback prototype, hardcoded status, key handling.
+1. **Hello REPL** — single-binary build + a read-line/print loop with a hardcoded status line. Ctrl-D exits cleanly.
 2. **Provider client** — non-streaming message create with tool use; dump raw JSON responses.
 3. **Streaming** — SSE parser; render tokens inline as they arrive.
 4. **JSONL session log** — append-only writer + reader.
@@ -365,7 +343,7 @@ Eight steps, each independently verifiable. Ship after step 8 for v1.
 
 ## Verification (per step)
 
-- **Step 1:** footer visible with fake status; typing in input works; Ctrl-D exits cleanly; terminal not left in bad state.
+- **Step 1:** status line prints with fake values; typing at the prompt echoes and submits; Ctrl-D exits cleanly; terminal not left in a bad state.
 - **Step 2:** `tinyagent --debug-prompt "hello"` prints raw provider response to stderr and exits 0.
 - **Step 3:** tokens appear character-by-character for 5-second prompts; Esc cancels the stream without crashing.
 - **Step 4:** after a session, `jq -c 'select(.type=="message")' <file>.jsonl` lists every turn; `--resume` replays into the scrollback.
