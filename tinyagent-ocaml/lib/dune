@@ -1,6 +1,9 @@
 (library
  (name tinyagent_lib)
- (libraries unix yojson str))
+ (libraries unix yojson str)
+ (foreign_stubs
+  (language c)
+  (names term_stubs)))
 
 (rule
  (targets prompts.ml)

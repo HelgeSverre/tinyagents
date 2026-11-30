@@ -99,7 +99,7 @@ let error_message ?(provider = Config.Openai) (r : Http.response) : string optio
     Some (Printf.sprintf "transport error (curl exit %d): %s" r.curl_exit r.curl_error)
   else if r.status >= 400 then
     Some (match from_body () with
-          | Some m -> Printf.sprintf "HTTP %d: %s" r.status m
+          | Some m -> m
           | None -> Printf.sprintf "HTTP %d: %s" r.status
                       (Util.truncate_preview ~max_bytes:500 r.body))
   else None

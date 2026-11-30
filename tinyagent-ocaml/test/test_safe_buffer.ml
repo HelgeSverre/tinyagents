@@ -57,7 +57,7 @@ let test_safe_buffer_and_history () =
                             to fetch them. Entries %d..%d follow." k (k + 1) last);
   assert (Runtime.build_manifest ~last:7 [] = "History: entries 0..7 are all in context.");
   let ctx : Tool.run_ctx = {
-    session; agent = Coder; run_delegate = None; on_stream = ignore; cancel = ref false;
+    session; agent = Coder; run_delegate = None; cancel = ref false;
   } in
   let r = Tool_read_history.run ctx (`Assoc [
     "offset", `Int 0; "limit", `Int 5;

@@ -6,8 +6,6 @@ type run_ctx = {
   (* Callback invoked when a tool *within* a turn triggers a delegate.
      For `delegate`, this is set by Runtime. Other tools leave it alone. *)
   run_delegate : (Config.agent_kind -> string -> Types.tool_result) option;
-  (* Tool output as it is produced (bash streams through this). *)
-  on_stream : (string -> unit);
   (* Set by the SIGINT handler: abort and kill the process group. *)
   cancel : bool ref;
 }

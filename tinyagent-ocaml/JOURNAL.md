@@ -364,3 +364,40 @@ Source LOC (lib + bin) 2481 → 2534.
 - smoke.sh full: 25 passed, 0 failed.
 
 Source LOC (lib + bin) 2534 → 2608.
+
+## 2026-11-30 — Prompt line editor and cell-exact rendering
+
+- **Line editor** (`lib/line_editor.ml`, ~345 lines). Raw mode only inside
+  `Line_editor.read`; bytes are read one at a time with `Unix.read` on fd 0,
+  a pushback list for the byte that ends a malformed UTF-8 or CSI sequence,
+  and `Unix.select` for the 50 ms lone-`ESC` window. Keys decode into a
+  variant (`Insert of int list | Backspace | … | Ignored`) and one `apply`
+  matches over it exhaustively; the buffer is an `int array` of codepoints.
+  Paste reads until `ESC[201~` and maps CR/LF/Tab to spaces.
+- **What `Unix` lacks.** `Unix.terminal_io` has no `IEXTEN` or `ECHOCTL`
+  field, and `Unix.tcsetattr` only writes the fields it knows (it does a
+  tcgetattr first), so those flags survive a "restore" untouched. There is no
+  ioctl either, so no `TIOCGWINSZ`. `lib/term_stubs.c` (~30 lines, dune
+  `foreign_stubs`) adds both; the alternative (`stty size` per keystroke) is
+  a fork per key.
+- **Mode lifecycle.** The user's settings are captured once, on the first
+  raw entry. Before a turn: saved settings with `ECHOCTL` cleared (spec, as
+  of b1497bd — otherwise the kernel echoes the cancelling Ctrl-C as `^C`
+  into the streamed text). On exit: `at_exit` restores exactly, and
+  SIGTERM/SIGHUP handlers restore and re-raise with the default disposition.
+  Checked in a pty: both signals while editing leave ICANON/ECHO/ISIG/IEXTEN/
+  ECHOCTL/ICRNL/IXON as they were and emit `ESC[?2004l`.
+- **Rendering.** Colors per SPEC → Colors (status 90, bold prompt, agent
+  prefixes, 33/90/31/35 tool lines). The status line now prints at startup and
+  after each turn only, not before every prompt. `bash` output is no longer
+  streamed to the screen (the `on_stream`/`on_tool_output` plumbing is gone).
+  `read` and `bash` line counts use the spec's `\n` rule (the old `read`
+  count was off by one for files ending in a newline). Provider errors print
+  the body's `error.message` without the `HTTP <n>:` prefix. `human` uses
+  integer tenths, so `1250 → 1.3k` without float rounding surprises.
+  `--resume` replays the log through the same callbacks the live turn uses.
+- **Harness.** The first run had 13/15: pyte names SGR 33 "brown", which the
+  harness didn't map to `y`. That was fixed upstream (b1497bd).
+  `scripts/tui-test`: 15 passed, 0 failed. smoke.sh full: 25 passed, 0 failed.
+
+Source LOC (lib + bin, incl. the C stub) 2608 → 3048.

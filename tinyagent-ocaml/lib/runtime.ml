@@ -10,7 +10,6 @@ type callbacks = {
   on_round_start : Config.agent_kind -> unit;       (* a model round-trip begins *)
   on_text : string -> unit;                         (* assistant text tokens *)
   on_tool_start : string -> Yojson.Safe.t -> unit;
-  on_tool_output : string -> unit;                  (* streamed tool output *)
   on_tool_end : string -> Yojson.Safe.t -> Types.tool_result -> unit;
   on_delegate_start : unit -> unit;                 (* a sub-agent actually starts *)
   cancel : bool ref;                                (* set by SIGINT *)
@@ -163,7 +162,6 @@ let execute_tool_uses (spec : Agent.spec) (session : Session.t)
           session;
           agent = spec.kind;
           run_delegate = Some (run_delegate ~parent_call_id:call_id);
-          on_stream = cb.on_tool_output;
           cancel = cb.cancel;
         } in
         let r =

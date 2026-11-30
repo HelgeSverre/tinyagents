@@ -4,8 +4,8 @@
    - the child calls setsid() before exec, so it leads its own process group
      and the terminal's Ctrl-C reaches only us; on timeout or cancel we kill
      the whole group: SIGTERM, then SIGKILL after 2 s;
-   - output is streamed through [ctx.on_stream] and captured up to
-     100 KB / 2000 lines. *)
+   - output is captured up to 100 KB / 2000 lines; it is not echoed to the
+     terminal (SPEC → Session shape), only summarised. *)
 
 let schema : Yojson.Safe.t = `Assoc [
   "type", `String "object";
@@ -84,7 +84,6 @@ let run (ctx : Tool.run_ctx) (input : Yojson.Safe.t) : Types.tool_result =
       let buf = Buffer.create 4096 and chunk = Bytes.create 8192 in
       let seen = ref 0 and lines = ref 0 and truncated = ref false in
       let capture piece =
-        ctx.on_stream piece;
         seen := !seen + String.length piece;
         String.iter (fun c ->
           if !truncated then ()
@@ -135,7 +134,7 @@ let run (ctx : Tool.run_ctx) (input : Yojson.Safe.t) : Types.tool_result =
 
 let tool : Tool.t = {
   name = "bash";
-  description = "Run a shell command via `bash -c`. Streams stdout+stderr, truncates at 100KB/2000 lines, reports exit=<n>.";
+  description = "Run a shell command via `bash -c`. Captures stdout+stderr, truncates at 100KB/2000 lines, reports exit=<n>.";
   input_schema = schema;
   run;
 }

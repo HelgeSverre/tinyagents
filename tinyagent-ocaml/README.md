@@ -9,11 +9,11 @@ See `../SPECIFICATION.md` for the shared architecture.
 Steps 1–8 of the spec implemented, on the two-wire-format provider contract
 (`openai` default, `anthropic`). `just build` is green. Cold start ~4 ms.
 
-- Step 1 — Plain line REPL: the status line is the first line printed (no banner) and repeats before each prompt; `input_line` prompt; `/help`, `/exit`, `/quit` (any other `/…` prints `unknown command: …  (try /help)` and sends nothing); Ctrl-D, `/exit` and idle Ctrl-C exit 0
+- Step 1 — REPL with the spec's prompt line editor (`lib/line_editor.ml`) when stdin and stdout are TTYs, plain `input_line` otherwise; the status line is the first line printed (no banner) and repeats after every turn that reached a provider; `/help` prints `/help`, `/exit`, `/quit`; any other `/…` prints `unknown command: …  (try /help)` and sends nothing; Ctrl-D on an empty line, `/exit` and `/quit` exit 0, Ctrl-C at the prompt discards the line
 - Step 2 — `--debug-prompt` dumps the coder's raw provider JSON (default `gpt-6-luna`) to stderr
 - Step 3 — SSE streaming, tokens inline; Ctrl-C (SIGINT) cancels the in-flight request or tool and returns to the prompt
 - Step 4 — Append-only JSONL, no sidecar; `session_start` carries `git_branch` (`null` outside git); `--resume <id>` and `--resume last` work from the `.jsonl` alone; every request is rebuilt from the log
-- Step 5 — `read`, `write`, `bash` (streamed), `grep` (rg with grep fallback)
+- Step 5 — `read`, `write`, `bash` (output captured, not echoed), `grep` (rg with grep fallback)
 - Step 6 — Agent loop: stream → tool_use → execute → append → resume
 - Step 7 — `anthropic` wire format, per-agent provider/model resolution, explorer, `delegate(agent, brief)` (never to yourself; a sub-agent sees its briefs plus its own earlier entries)
 - Step 8 — `read_history` (previews + `expand_index`), safe buffer at 30% (`ceil(bytes/4)` per JSONL entry, newest first), manifest with exact log indices, planner + `task_*`
@@ -73,13 +73,23 @@ from `session_start` when it still exists (otherwise it warns and stays).
 
 The transcript follows SPEC → Transcript format in both modes: `[<agent>] …`
 opens each assistant text block, `  ⊙ <tool>(<args>)` / `    → <result>` for
-tools (streamed `bash` output indented four spaces), `  ∘ delegate(<agent>,
+tools (tool output itself is never echoed), `  ∘ delegate(<agent>,
 "<brief>")` / `  ∘ delegate → <n> chars` around a sub-agent, `[cancelled]`,
-`error: <message>`. In `--prompt` mode SIGINT cancels the turn, kills the
+`error: <message>`. `--resume` replays the earlier turns in the same format
+after the status line. In `--prompt` mode SIGINT cancels the turn, kills the
 tool's process group and exits 1.
 
-Output is colored (dim tool lines) only when stdout is a TTY and `NO_COLOR` is
-unset or empty; piped output contains no escape sequences.
+Colors follow SPEC → Colors (status line 90, prompt bold, agent prefixes,
+tool/result/delegate/error/cancel lines) only when stdout is a TTY and
+`NO_COLOR` is unset or empty; piped output contains no escape sequences.
+
+The line editor implements the spec's key table, horizontal scroll, display
+width table, bracketed paste and session history. Raw mode is entered only
+inside `Line_editor.read`; before a turn runs the saved cooked settings come
+back with `ECHOCTL` cleared (so a cancelling Ctrl-C is not echoed as `^C`),
+and they are restored exactly on every exit path (at_exit, SIGTERM, SIGHUP, which
+then re-raise). `lib/term_stubs.c` (~30 lines of C) supplies what OCaml's
+`Unix` lacks: `TIOCGWINSZ` and the `IEXTEN` / `ECHOCTL` flags.
 
 ## Env
 
@@ -122,7 +132,9 @@ lib/
   agent.ml             Agent spec (model / prompt / toolset) + prompt render
   prompts.ml           Auto-generated from prompts/*.md (see gen/)
   runtime.ml           Agent loop: safe buffer, stream dispatch, tools, delegate, 50-round cap
-  repl.ml              Plain line REPL, inline rendering (shared with --prompt), SIGINT
+  line_editor.ml       Prompt line editor: raw mode, keys, UTF-8, scroll, history
+  term_stubs.c         TIOCGWINSZ + IEXTEN/ECHOCTL (not in OCaml's Unix)
+  repl.ml              REPL loop, transcript rendering + colors (shared with --prompt), replay, SIGINT
   app.ml               CLI parsing, exit codes: --debug-prompt / --prompt / REPL dispatch
 
 gen/gen_prompts.ml     Build-time: prompts/*.md → lib/prompts.ml string literals
@@ -135,6 +147,9 @@ test/test_safe_buffer.ml  Non-LLM assertions: eviction, read_history, repair rul
 - The stream idle timeout is measured by the program (time since curl last wrote a byte, checked every 50 ms), not with curl's `--speed-limit 1 --speed-time N`: curl averages speed over a sliding window, so it only approximates "no bytes for N s". The connect timeout is curl's `--connect-timeout 30`. Non-streaming `--debug-prompt` requests have no idle timeout.
 - A sub-agent's provider error prints `  ∘ delegate → error: <msg>` and then ends the whole turn with `error: <msg>` (the spec's provider-error rule), so the message appears twice. A sub-agent that hits the loop cap returns an error result to its caller (`∘ delegate → error: stopped after 50 model round-trips`) and the caller continues.
 - A SIGINT that arrives in the few milliseconds before the handler is installed (process startup) gets the default disposition, exit 130.
+- An escape sequence whose next byte takes more than 100 ms to arrive is dropped (the spec only fixes the 50 ms lone-`ESC` window).
+- A provider error without a JSON `error.message` prints `error: HTTP <status>: <body preview>`; with one, just the message.
+- SIGTERM / SIGHUP restore the terminal and then re-raise the signal with the default disposition, so the exit status is "killed by signal", not a number.
 
 ## Development
 
