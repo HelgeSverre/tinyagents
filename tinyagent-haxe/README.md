@@ -119,7 +119,7 @@ An empty `TINYAGENT_*` variable counts as unset. OpenAI requests send `max_compl
 
 ## Notable deviations from SPEC
 
-- **The delegate brief is not logged as a separate user message.** The sub-agent's request takes its user turn from the `delegate_start` entry's `brief` (as OCaml does). Older sessions that also logged the brief as a user message are de-duplicated when the request is built.
+- **The delegate brief is logged twice**, per SPEC: as `delegate_start.brief` and, right after it, as a `message` with `role: user` tagged with the sub-agent, which is the sub-agent's user turn. Older Haxe sessions without that message fall back to the `delegate_start` brief.
 - **A delegate's `→ <n> chars` and the 60/80-char clips count UTF-16 code units** (hxcpp strings), so astral-plane characters count twice.
 - **`bash` output is not streamed to stdout while the command runs** (the SPEC makes streamed tool output optional): the transcript shows `  ⊙ bash(…)` and, when it finishes, `    → exit=<n> · <k> lines`. The full output goes to the model and the log.
 - **Stream idle timeout is a watchdog thread, not curl's low-speed abort.** curl's `speed-limit`/`speed-time` averages over a ~5 s window, so with `TINYAGENT_IDLE_TIMEOUT=3` it fired after ~9 s. A thread SIGTERMs curl when no SSE line has arrived for the window (measured: 3.3 s). The curl options stay in the stdin config as a backstop, and exit 28 "too slow" maps to the same `error: no data from <provider> for <n>s` line. Bytes are counted per line, not per byte; SSE servers send whole lines.

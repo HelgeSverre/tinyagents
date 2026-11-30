@@ -581,6 +581,8 @@ The old REPL read the prompt in the kernel's cooked mode. Backspace over `ø` le
 
 **Delegate brief.** The brief is no longer logged as a second user message. `History.build` turns a `delegate_start` addressed to the agent into that agent's user turn, and skips an identical user message right after it in older logs.
 
+**Delegate brief, again (SPEC fd782c5).** The brief is now also logged as the sub-agent's tagged user message right after `delegate_start`, and requests use that message; `delegate_start` is the user turn only in older Haxe sessions with no such message after it.
+
 **Results.**
 
 | Check | Result |

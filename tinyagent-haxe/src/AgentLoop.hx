@@ -65,7 +65,7 @@ class AgentLoop {
     public static inline var CANCELLED = "[cancelled by user]";
 
     // Runs one agent loop to completion. The caller has appended the user
-    // message (or, for a delegate, the brief) to `session` and checked the
+    // message (for a delegate, the brief as the sub-agent's user message) to `session` and checked the
     // provider keys. A delegated sub-agent is a nested call of this function
     // on the same session, with its own 50-round-trip cap.
     public static function run(spec:ModelSpec, session:SessionLog, sink:AgentSink, cancel:Cancel):AgentRunResult {
@@ -212,8 +212,11 @@ class AgentLoop {
             type: "delegate_start", id: Ulid.generate(), ts: Clock.nowIso(),
             from: caller.agent, to: target, parent_call_id: c.id, brief: brief
         });
-        // The brief is the sub-agent's user turn: History.build reads it from
-        // this delegate_start entry (no separate user message is logged).
+        // The brief is logged a second time as the sub-agent's user turn.
+        session.append({
+            type: "message", id: Ulid.generate(), ts: Clock.nowIso(),
+            role: "user", agent: target, content: [{ type: "text", text: brief }]
+        });
         var outcome:DelegateOutcome = try {
             var r = run(Providers.resolve(target), session, sink.forAgent(target), cancel);
             switch (r.stopReason) {
@@ -290,6 +293,13 @@ class AgentLoop {
 class History {
     public static inline var INTERRUPTED = "[tool call interrupted: no result recorded]";
 
+    // Whether a user message for `agent` follows the delegate_start at `i`.
+    static function briefFollows(log:LogLines, i:Int, agent:String):Bool {
+        if (i + 1 >= log.entries.length) return false;
+        var n:Dynamic = log.entries[i + 1];
+        return n.type == "message" && n.role == "user" && (n.agent == null || n.agent == agent);
+    }
+
     // `dropped`: entries 0..dropped-1 of the log are outside the safe buffer
     // (0 when nothing was cut).
     public static function build(log:LogLines, agent:String, budget:Int):{ messages:Array<Dynamic>, dropped:Int } {
@@ -310,9 +320,11 @@ class History {
                 delegateDepth = 1;
                 continue;
             }
-            // A delegation to this agent: its brief is this agent's user turn.
+            // A delegation to this agent: the user message logged right after
+            // it is the agent's user turn. Haxe sessions from before that
+            // message was written fall back to delegate_start's brief.
             if (type == "delegate_start" && e.to == agent) {
-                mine.push(i);
+                if (!briefFollows(log, i, agent)) mine.push(i);
                 continue;
             }
             // Standalone tool_use entries are for jq and read_history; calls
@@ -372,24 +384,17 @@ class History {
             lateText = [];
         }
 
-        var lastBrief:Null<String> = null;
         for (e in entries) {
             var type:String = e.type;
             var content:Array<Dynamic> = Std.isOfType(e.content, Array) ? e.content : [];
-            var brief = lastBrief;
-            lastBrief = null;
 
             switch (type) {
-                case "delegate_start":
+                case "delegate_start": // fallback only, see pass 1
                     var text:String = e.brief != null ? Std.string(e.brief) : "";
-                    lastBrief = text;
                     var texts:Array<Dynamic> = text != "" ? [{ type: "text", text: text }] : [];
                     if (pending.length > 0) lateText = lateText.concat(texts) else push("user", texts);
                 case "message" if (e.role == "user"):
                     var texts = [for (b in content) if (b.type == "text" && b.text != null && b.text != "") b];
-                    // Sessions written before 2026-11-30 also logged the brief
-                    // as a user message right after delegate_start.
-                    if (brief != null && texts.length == 1 && texts[0].text == brief) continue;
                     if (pending.length > 0) lateText = lateText.concat(texts) else push("user", texts);
                 case "message" if (e.role == "assistant"):
                     closeTurn();
