@@ -103,7 +103,7 @@ Append-only. One entry per line. Every entry carries `type`, `id`, `ts`.
 - Entries are written in order: assistant `message` (with its `tool_use` blocks in `content`) → one standalone `tool_use` entry per call → the matching `tool_result`. The standalone `tool_use` entries exist for `jq` and `read_history`; the request builder takes tool calls from the assistant message's `content` and **skips** standalone `tool_use` entries, so calls are never sent twice.
   With several calls in one turn, the standalone entries interleave per call: `tool_use₁, tool_result₁, tool_use₂, tool_result₂` (tools run sequentially, in the order the model emitted them).
 - `git_branch` is `null` outside a git repository; `{{git_branch}}` then renders as `no git branch`.
-- A cancelled turn (SIGINT) keeps non-empty partial assistant text with `stop_reason: "cancelled"` and no `usage`; a cancelled tool gets `is_error: true`, content `"[cancelled by user]"`. Nothing is logged for a turn cancelled before its first token.
+- A cancelled turn (SIGINT) keeps non-empty partial assistant text with `stop_reason: "cancelled"` and no `usage`; a cancelled tool gets `is_error: true`, content `"[cancelled by user]"`. A turn cancelled before its first token logs no assistant message (the user message is already logged). After a cancelled turn the status line keeps its previous `<used>` value.
 - A provider error never writes an assistant `message`. An empty assistant message in the log makes every later request fail.
 
 ### Rebuilding a request from the log
@@ -365,7 +365,7 @@ A plain line-based REPL. No alternate screen buffer, no raw mode, no cursor repo
 >
 ```
 
-The first line a session prints is the status line — no banner, no session path (the path goes to stderr as `session: <path>` in `--prompt` mode only).
+The first line a session prints is the status line — no banner, no session path (the path goes to stderr as `session: <path>` in `--prompt` mode only). A resumed interactive session prints the status line, then may replay the earlier turns in this same format.
 
 ### Transcript format
 
@@ -379,6 +379,7 @@ This is the contract for every interactive and `--prompt` transcript, so tracks 
 | Tool result | four spaces, `→ <result summary>` |
 | Delegate start | two spaces, `∘ delegate(<agent>, "<brief, first 60 chars>")` |
 | Delegate end | two spaces, `∘ delegate → <n> chars` (length of the summary returned to the caller) |
+| Delegate refused (self-delegation, unknown agent) | the start line, then four spaces, `→ error: <message>` — no sub-agent output, no delegate entries |
 | Cancel | `[cancelled]` |
 | Provider error | `error: <message>` |
 
