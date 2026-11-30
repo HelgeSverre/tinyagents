@@ -17,14 +17,14 @@ _Each row links to the track directory. Status counts the eight steps of [`SPECI
 
 | Language | Badge                                                                                                  | Directory                                | Status                                                     | Toolchain highlights                                                                                |
 | -------- | ------------------------------------------------------------------------------------------------------ | ---------------------------------------- | ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| OCaml    | [![OCaml](https://img.shields.io/badge/OCaml-EC6813?logo=ocaml&logoColor=white)](tinyagent-ocaml/)     | [`tinyagent-ocaml/`](tinyagent-ocaml/)   | ✅ Complete (1–8) — reference | **dune**, stdlib-only; `curl` shell-out for HTTP; hand-rolled SSE                                   |
-| F#       | [![F#](https://img.shields.io/badge/F%23-378BBA?logo=fsharp&logoColor=white)](tinyagent-fsharp/)       | [`tinyagent-fsharp/`](tinyagent-fsharp/) | ✅ Complete (1–8) | **.NET 10**, `MailboxProcessor`, Spectre.Console                                                    |
-| Nim      | [![Nim](https://img.shields.io/badge/Nim-FFE953?logo=nim&logoColor=black)](tinyagent-nim/)             | [`tinyagent-nim/`](tinyagent-nim/)       | ✅ Complete (1–8) — reference | **Nim 2.2**, stdlib-only; `staticRead` prompts; direct ANSI                                         |
-| Dart     | [![Dart](https://img.shields.io/badge/Dart-0175C2?logo=dart&logoColor=white)](tinyagent-dart/)         | [`tinyagent-dart/`](tinyagent-dart/)     | ✅ Complete (1–8) | **Dart 3.11**, stdlib-only; `dart compile exe` AOT; evented TUI on raw stdin                        |
-| Sema     | [<img src="tinyagent-sema/assets/badge.svg" alt="Sema" height="20">](tinyagent-sema/)                  | [`tinyagent-sema/`](tinyagent-sema/)     | ✅ Complete (1–8) | **Sema 1.13 VM** — a Lisp with first-class LLM primitives; native `llm/chat`, `deftool`, `defagent` |
-| Kotlin   | [![Kotlin](https://img.shields.io/badge/Kotlin-7F52FF?logo=kotlin&logoColor=white)](tinyagent-kotlin/) | [`tinyagent-kotlin/`](tinyagent-kotlin/) | ✅ Complete (1–8) | **Kotlin 2.1 / JVM + GraalVM** native-image; Ktor SSE; Mordant                                      |
-| Haxe     | [![Haxe](https://img.shields.io/badge/Haxe-EA8220?logo=haxe&logoColor=white)](tinyagent-haxe/)         | [`tinyagent-haxe/`](tinyagent-haxe/)     | ✅ Complete (1–8) | **Haxe 4.3 + hxcpp**; `haxe.Http` on worker threads; hand-rolled SSE                                |
-| Swift    | [![Swift](https://img.shields.io/badge/Swift-F05138?logo=swift&logoColor=white)](tinyagent-swift/)     | [`tinyagent-swift/`](tinyagent-swift/)   | ✅ Complete (1–8) | **Swift 6.2 + SwiftPM**; `URLSession` streaming; `swift-subprocess`                                 |
+| OCaml    | [![OCaml](https://img.shields.io/badge/OCaml-EC6813?logo=ocaml&logoColor=white)](tinyagent-ocaml/)     | [`tinyagent-ocaml/`](tinyagent-ocaml/)   | ✅ Complete (1–8) — reference | **dune**; one dep (`yojson`); `curl` subprocess with key on stdin; hand-rolled SSE |
+| F#       | [![F#](https://img.shields.io/badge/F%23-378BBA?logo=fsharp&logoColor=white)](tinyagent-fsharp/)       | [`tinyagent-fsharp/`](tinyagent-fsharp/) | ✅ Complete (1–8) | **.NET 10**, zero NuGet deps; `HttpClient` streaming; raw-fd line REPL |
+| Nim      | [![Nim](https://img.shields.io/badge/Nim-FFE953?logo=nim&logoColor=black)](tinyagent-nim/)             | [`tinyagent-nim/`](tinyagent-nim/)       | ✅ Complete (1–8) — reference | **Nim 2.2**, stdlib-only; `AsyncHttpClient` on a worker thread; `posix_spawn`; `staticRead` prompts |
+| Dart     | [![Dart](https://img.shields.io/badge/Dart-0175C2?logo=dart&logoColor=white)](tinyagent-dart/)         | [`tinyagent-dart/`](tinyagent-dart/)     | ✅ Complete (1–8) | **Dart 3.11**, stdlib-only; `dart compile exe` AOT; `set -m` bash wrapper for process groups |
+| Sema     | [<img src="tinyagent-sema/assets/badge.svg" alt="Sema" height="20">](tinyagent-sema/)                  | [`tinyagent-sema/`](tinyagent-sema/)     | ✅ Complete (1–8) | **Sema 2.0 VM** — a Lisp; `curl -N` subprocess for streaming; prompts bundled with `sema build --include` |
+| Kotlin   | [![Kotlin](https://img.shields.io/badge/Kotlin-7F52FF?logo=kotlin&logoColor=white)](tinyagent-kotlin/) | [`tinyagent-kotlin/`](tinyagent-kotlin/) | ✅ Complete (1–8) | **Kotlin 2.1 / JVM** (GraalVM native-image not wired yet); Ktor CIO + kotlinx.serialization |
+| Haxe     | [![Haxe](https://img.shields.io/badge/Haxe-EA8220?logo=haxe&logoColor=white)](tinyagent-haxe/)         | [`tinyagent-haxe/`](tinyagent-haxe/)     | ✅ Complete (1–8) | **Haxe 4.3 + hxcpp**; `curl -K -` subprocess; small inline-C++ POSIX shim |
+| Swift    | [![Swift](https://img.shields.io/badge/Swift-F05138?logo=swift&logoColor=white)](tinyagent-swift/)     | [`tinyagent-swift/`](tinyagent-swift/)   | ✅ Complete (1–8) | **Swift 6.2 + SwiftPM**; `URLSession` streaming; `posix_spawn` process groups; build plugin embeds prompts |
 
 Per-track detail — progress, build notes, deviations, tradeoffs — lives in each implementation's `README.md` and `JOURNAL.md`.
 
@@ -156,7 +156,7 @@ tinyagent/
 ├── tinyagent-fsharp/      – F#       · .NET 10
 ├── tinyagent-nim/         – Nim      · stdlib-only
 ├── tinyagent-dart/        – Dart     · stdlib-only, AOT
-├── tinyagent-haxe/        – Haxe     · hxcpp
+├── tinyagent-haxe/        – Haxe     · hxcpp + curl
 ├── tinyagent-kotlin/      – Kotlin   · JVM + GraalVM native-image
 ├── tinyagent-swift/       – Swift    · SwiftPM
 └── tinyagent-sema/        – Sema     · VM-hosted

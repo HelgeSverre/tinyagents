@@ -71,7 +71,7 @@ Seven tools, MCP-shaped by convention (JSON Schema input, structured output), bu
 
 **Tool semantics that tracks must agree on:**
 
-- `read_history`: entries are JSONL lines, 0-based (`session_start` is entry 0). `offset` is the **entry index** where the scan starts (default 0); `types` / `role` / `query` (case-insensitive substring of the rendered entry) filter from there; `limit` caps the number of entries returned. Each returned line is `[<index>] <ts> <type> <agent/role/name>: <preview, 200 chars>`. `expand_index` ignores the other arguments and returns that one entry's full JSON.
+- `read_history`: entries are JSONL lines, 0-based (`session_start` is entry 0). `offset` is the **entry index** where the scan starts (default 0); `types` / `role` / `query` (case-insensitive substring of the rendered entry) filter from there; `limit` caps the number of entries returned. Each returned line is `[<index>] <ts> <type> <who>: <preview, 200 chars>`, where `<who>` is `<agent>/<role>` for messages, `<agent>/<tool name>` for tool entries, `<from>→<to>` for delegate entries, and `-` for `session_start`. `expand_index` ignores the other arguments and returns that one entry's full JSON.
 - `task_list` returns the active list as markdown (`- [x] t1 text`, `- [ ] t2 text`, `- [~] t3 text` for in_progress, `- [-] t4 text` for skipped), or `no active task list`. `task_get_active` returns the active task file's JSON verbatim, or `null`.
 - `bash`: a non-zero exit is **not** an error — `is_error: false`, content ends `exit=<n>`. `is_error: true` is reserved for timeout, cancel, and failure to spawn.
 **Tool access is uniform.** `bash` is the same tool for every agent. No denylists, no sandboxes, no tool-level allowlists (YAGNI + YOLO). Agent-specific behavior — e.g. explorer not modifying files, coder being careful with destructive operations — is shaped entirely through the **system prompt**. The model has the judgment; the tool just runs commands.
@@ -168,7 +168,7 @@ No compaction, ever. The message list sent to the provider is:
 
 - `safe_buffer_budget` = 30% of the model's context window (configurable). For a 1M-token model, that's 300k — almost never hit in practice.
 - Token count per entry (no tokenizer dependency): `ceil(utf8_bytes(entry JSON line) / 4)`. Walk from the newest entry backwards, adding entries while the running total stays within the budget; stop at the first entry that doesn't fit (never skip it to fit an older one). The newest user turn is always kept, even if it alone exceeds the budget — an empty request is a 400.
-- The manifest is one line in the system prompt. Nothing dropped: `History: entries 0..<N> are all in context.` Something dropped: `History: entries 0..<K> are not in context; call read_history to fetch them. Entries <K+1>..<N> follow.` Don't invite a `read_history` call when nothing was dropped — models will make a useless one every turn.
+- The manifest is one line in the system prompt. Nothing dropped: `History: entries 0..<N> are all in context.` Something dropped: `History: entries 0..<K> are not in context; call read_history to fetch them. Entries <K+1>..<N> follow.` Don't invite a `read_history` call when nothing was dropped — models will make a useless one every turn. "Dropped" means the budget left out some of the **active agent's own** request entries; entry 0 and other agents' entries are never in its request and don't count.
 - The budget counts only the entries that go into the active agent's request (its own tagged entries after repair), not the whole log.
 - `read_history` returns **rendered summaries** of older entries (~200-char previews per entry, metadata included). `expand_index` fetches a single full entry.
 - Indexing is **message-index based**, not token or byte. JSONL line numbers map 1:1 to entry indices, stable across the session.
@@ -234,7 +234,7 @@ Two wire formats. Nothing else is provider-specific: any server that speaks one 
 
 Strip one trailing `/` from a base URL before appending the path.
 
-**Timeouts (both wire formats).** Connect timeout `30 s`. While streaming, an **idle timeout of `120 s`** with no bytes received aborts the request: close the connection, print `error: no data from <provider> for 120s`, log no assistant message, and end the turn (`--prompt` exit 1). Servers do stall mid-stream with the TCP connection still open; without an idle timeout the agent hangs forever (observed: a Nim run blocked 85 minutes on an `ESTABLISHED` socket). `TINYAGENT_IDLE_TIMEOUT` (seconds) overrides `120`. No overall request timeout — long tool-heavy turns are legitimate.
+**Timeouts (both wire formats).** Connect timeout `30 s`. While streaming, an **idle timeout of `120 s`** with no bytes received aborts the request: close the connection, print `error: no data from <provider> for 120s`, log no assistant message, and end the turn (`--prompt` exit 1). Servers do stall mid-stream with the TCP connection still open; without an idle timeout the agent hangs forever (observed: a Nim run blocked 85 minutes on an `ESTABLISHED` socket). `TINYAGENT_IDLE_TIMEOUT` (seconds) overrides `120`. Measure it as the gap between received chunks, not a throughput average — curl's `--speed-limit/--speed-time` averages over ~5 s and fires late, so curl-based tracks time the gap themselves and keep curl's option as a backstop. `<provider>` in the message is the wire-format name (`openai` / `anthropic`). Runtimes whose HTTP client can't time the connect step separately may let the idle timeout cover connecting; document it. No overall request timeout — long tool-heavy turns are legitimate.
 
 ### Resolution
 
@@ -388,7 +388,7 @@ This is the contract for every interactive and `--prompt` transcript, so tracks 
 | Tool result | four spaces, `→ <result summary>` |
 | Delegate start | two spaces, `∘ delegate(<agent>, "<brief, first 60 chars>")` |
 | Delegate end | two spaces, `∘ delegate → <n> chars` (length of the summary returned to the caller) |
-| Delegate ended by cancel or error | two spaces, `∘ delegate → cancelled` / `∘ delegate → error: <message>` |
+| Delegate ended by cancel or error | two spaces, `∘ delegate → cancelled` / `∘ delegate → error: <message>`. A sub-agent's provider error or cancel ends the caller's turn too (print the error once, in this line); a sub-agent hitting the loop cap returns an error result and the caller continues. |
 | Loop cap hit | `error: stopped after 50 model round-trips` |
 | Delegate refused (self-delegation, unknown agent) | the start line, then four spaces, `→ error: <message>` — no sub-agent output, no delegate entries |
 | Cancel | `[cancelled]` |
