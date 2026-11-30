@@ -23,24 +23,34 @@ just dev             # build + run ./bin/Main
 
 ## Status
 
-Steps 1–6 build and run (`just build` on Haxe 4.3.7 + hxcpp 4.3.2, macOS 26 SDK). Step 6 (agent loop) is finished for both wire formats and exposed as the SPEC's headless `--prompt`. Steps 7–8 (`delegate`, `read_history`, safe buffer, `task_*`) are not started; explorer/planner resolve their own provider/model already, but nothing switches to them yet except `--agent`.
-
-Conforms to the 2026-11-30 SPEC tightening for steps 1–6 (plain REPL, SIGINT cancel, process-group kill, request repair, no `.meta.json`, `agent` on every entry). Verified against the real APIs on `openai`/`gpt-6-luna` and `anthropic`/`claude-haiku-5-5` — see JOURNAL.
+**Complete (steps 1–8, v1).** `just build` on Haxe 4.3.7 + hxcpp 4.3.2, macOS 26 SDK. Both wire formats, per-agent provider/model, `delegate` (explorer/planner as in-process sub-agents), the safe buffer + history manifest, `read_history`, the planner and the `task_*` tools. `scripts/smoke.sh bin/Main full` passes 23/23 against the real `openai`/`gpt-6-luna` and `anthropic`/`claude-haiku-5-5` APIs (2026-11-30) — see JOURNAL.
 
 ## Flags
 
-- No flag → interactive REPL. Prints a status line (`<cwd> · <agent> · <model> · <used>/<budget>`) and a `> ` prompt, reads one line, streams the turn to stdout (`[coder] …` text, `  ⊙ tool(args) → summary` per tool call). Ctrl-D (EOF) or `/exit` exits. Ctrl-C (SIGINT) during a turn cancels the request or kills the running tool's process group and returns to the prompt; at the idle prompt it exits. The session file is created on the first submit, after the key check.
+- No flag → interactive REPL. The first line is the status line (`<cwd> · <agent> · <model> · <used>/<budget>`, `<used>` = `in + out` of the agent's latest reply), then a `> ` prompt; reads one line and streams the turn to stdout in the SPEC transcript format (`[coder] …`, `  ⊙ tool(args)` / `    → summary`, `  ∘ delegate(explorer, "…")` … `  ∘ delegate → <n> chars`, `[cancelled]`, `error: …`). Commands: `/help`, `/exit`, `/quit`; any other `/…` prints `unknown command: /…  (try /help)`. Ctrl-D (EOF), `/exit` or `/quit` exits 0. Ctrl-C (SIGINT) during a turn cancels the request or kills the running tool's process group and returns to the prompt; at the idle prompt it exits. The session file is created on the first submit, after the key check.
 - `--prompt "<text>"` — SPEC headless turn. One user turn through the full agent loop; assistant text and tool markers on stdout (never colored), `session: <path>` then a final `[usage] … stop=<reason>` on stderr. Exit 0 on `end_turn`, 1 on anything else (provider/transport error, `max_tokens`, `cancelled`, `loop_cap`), 2 on a missing key — checked for every provider any agent resolves to, before the session file is created. Works with stdin not a TTY.
-- `--resume <id>|last` — appends to `~/.tinyagent/sessions/<id>.jsonl` (bare `--resume` means `last`). Interactive: replays prior messages and tool calls into scrollback (prefixed `~`), then continues. With `--prompt`: one headless turn appended to that session, on whichever provider the agent now resolves to. Either way the session's `cwd` comes from its `session_start` line, and the process changes into it if it still exists. Exit 2 if no session matches. Needs no key until the first submit.
-- `--agent <explorer|planner|coder>` — which agent's provider/model/prompt/toolset to use (default `coder`). Toolsets are the SPEC's, minus the tools this track hasn't built yet.
+- `--resume <id>|last` — appends to `~/.tinyagent/sessions/<id>.jsonl` (bare `--resume` means `last`), continuing with the session's original agent; `--agent` naming a different one exits 2. Interactive: status line, then prior messages and tool calls replayed into scrollback (prefixed `~`), then the prompt. With `--prompt`: one headless turn appended to that session, on whichever provider the agent now resolves to. Either way the session's `cwd` comes from its `session_start` line, and the process changes into it if it still exists. Exit 2 if no session matches. Needs no key until the first submit.
+- `--agent <explorer|planner|coder>` — the session's agent for its whole life (default `coder`); toolsets as in the SPEC. The others are reached only through `delegate`.
 - `--debug-prompt "<text>"` — one non-streaming request (coder system prompt + coder tools, `max_tokens` 1024) to the coder's resolved provider/model; raw response JSON to stderr. Writes no session file. Exit 0 / 1 (transport or HTTP error) / 2 (missing key).
 - `--stream-prompt "<text>"` — debugging aid: streaming without tools or system prompt, `[user] <text>` then tokens on stdout, `[usage] input=<n> output=<m>` on stderr. No session file. Honours `--agent`.
-- `--tool-test <name> <json-args>` — debugging aid: runs one of `read`, `write`, `bash`, `grep` and prints the `ToolResult` as one JSON line. Exit 0 when `is_error=false`, 1 otherwise, 2 on unknown tool or invalid JSON. No session, no provider config.
+- `--tool-test <name> <json-args>` — debugging aid: runs one tool (`read`, `write`, `bash`, `grep`; the session-bound `read_history` / `task_*` and `delegate` return an error without a session) and prints the `ToolResult` as one JSON line. Exit 0 when `is_error=false`, 1 otherwise, 2 on unknown tool or invalid JSON. No session, no provider config.
   ```sh
   ./bin/Main --tool-test bash '{"command":"sleep 30","timeout_s":2}'   # → "killed after 2s timeout"
   ./bin/Main --tool-test grep '{"pattern":"typedef","path":"src"}'
   ```
 - `-h` / `--help`. Any other flag or a stray argument → usage on stderr, exit 2.
+
+## Verifying steps 7–8
+
+```sh
+../scripts/smoke.sh "$PWD/bin/Main" full          # real APIs, temp HOME
+./bin/Main --prompt "Use the delegate tool to ask the explorer what is in src/, then summarize."
+TINYAGENT_EXPLORER_PROVIDER=anthropic ./bin/Main --prompt "Delegate to the explorer: list the files here."
+./bin/Main --agent planner --prompt "Plan adding a --version flag to a CLI in 3 tasks using task_create"
+ls ~/.tinyagent/sessions/<ulid>/            # tasks-<uuid>.json, archive/
+# safe buffer: a tiny window pushes old turns out; the agent recalls them with read_history
+TINYAGENT_CONTEXT_WINDOW=4000 ./bin/Main --resume last --prompt "What did I ask you first?"
+```
 
 ## Verifying step 6
 
@@ -85,7 +95,8 @@ All configuration is environment variables; `just` loads the repo-root `.env` (`
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | one trailing `/` stripped; any Chat Completions server works |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | one trailing `/` stripped |
 | `OPENAI_REASONING_EFFORT` | `none` | sent as `reasoning_effort`; set to empty to omit the field |
-| `TINYAGENT_CONTEXT_WINDOW` | `1000000` | the status line's budget |
+| `TINYAGENT_CONTEXT_WINDOW` | `1000000` | sizes the safe buffer and the status line's budget |
+| `TINYAGENT_SAFE_BUFFER_RATIO` | `0.3` | track extra: share of the context window the safe buffer may use (SPEC: "configurable"; this track has no `config.toml`) |
 | `NO_COLOR` | — | non-empty disables color in the REPL |
 
 An empty `TINYAGENT_*` variable counts as unset. OpenAI requests send `max_completion_tokens` (never `max_tokens`) and `stream_options.include_usage: true`; agent turns use a 32000-token output cap, `--debug-prompt` 1024.
@@ -95,7 +106,7 @@ An empty `TINYAGENT_*` variable counts as unset. OpenAI requests send `max_compl
 - **`sys.io.Process.kill()` does nothing on macOS or Linux (hxcpp 4.3.2).** `_hx_std_process_kill` only calls `kill(2)` under `#elif defined(APPLETV)`; on every other POSIX target the body is empty. The old Esc-cancel and the old `bash` watchdog both relied on it and never killed anything. All kills now go through `Posix.sendSignal(pid, …)`.
 - **hxcpp process reads treat `EINTR` as end of file** (`read() <= 0` → 0 bytes). The SIGINT handler is installed with `SA_RESTART`, or a Ctrl-C would look like curl closing its stream.
 - **No pre-exec hook, so no process group from `sys.io.Process`.** The `bash` tool re-executes this binary in a hidden wrapper mode (`--internal-bash-in-own-group <cmd>`), which calls `setpgid(0, 0)`, opens `/dev/null` as stdin and `execlp`s `bash -c`. The parent also calls `setpgid(pid, pid)`, so the group exists whichever side runs first. Timeout or cancel → `kill(-pgid, SIGTERM)`, then `SIGKILL` 2 s later if output has not reached EOF. No `setsid` binary involved.
-- **Top-level class names become header files — and macOS is case-insensitive.** hxcpp writes `bin/include/<Class>.h` and puts `bin/include` on the include path, so a class named `Time` produced `Time.h`, which the SDK's `#include <time.h>` picked up instead of the system header. Renamed `Time` → `Clock` and `Paths` → `SessionPaths`. Re-checked every class against the SDK's top-level headers on 2026-11-30: no collisions (`Clock`, `History`, `Session` only match headers in subdirectories — `mach/clock.h`, `readline/history.h`, `xpc/session.h` — which an `#include <dir/x.h>` never resolves to `bin/include`). Avoid `Term`, `Spawn`, `Signal`.
+- **Top-level class names become header files — and macOS is case-insensitive.** hxcpp writes `bin/include/<Class>.h` and puts `bin/include` on the include path, so a class named `Time` produced `Time.h`, which the SDK's `#include <time.h>` picked up instead of the system header. Renamed `Time` → `Clock` and `Paths` → `SessionPaths`. Re-checked every class (including the step-8 `Recall` and `TaskBoard`) against the SDK's top-level headers on 2026-11-30: no collisions (`Clock`, `History`, `Session` only match headers in subdirectories — `mach/clock.h`, `readline/history.h`, `xpc/session.h` — which an `#include <dir/x.h>` never resolves to `bin/include`). Avoid `Term`, `Spawn`, `Signal`.
 - **C macros leak into Haxe member names.** `public static inline var SIGTERM = 15` generates `static int SIGTERM;`, which `<signal.h>`'s `#define SIGTERM 15` turns into a syntax error. The constants are `Posix.TERM` / `Posix.KILL`.
 - **`-D static_link` builds a library, not a program.** On hxcpp it emits `bin/libMain.a`. Removed: the default build already links the hxcpp runtime statically.
 - **`Math.floor` returns a 32-bit `Int`.** Epoch milliseconds overflow it; the ULID timestamp was garbage (`0008…`) until switched to `Math.ffloor`.
@@ -106,8 +117,11 @@ An empty `TINYAGENT_*` variable counts as unset. OpenAI requests send `max_compl
 
 ## Notable deviations from SPEC
 
-- **`bash` output is not streamed to stdout while the command runs**: the REPL prints `⊙ bash(…)` and a one-line summary (`→ 4 lines, exit=0`) when it finishes. The full output goes to the model and the log.
-- **Entry order within a multi-call turn** is `tool_use₁ → tool_result₁ → tool_use₂ → tool_result₂` (each `tool_use` is logged just before its call runs, so a crash mid-tool leaves a `tool_use` the request builder repairs).
-- **`{{task}}` renders as `none`** and `{{observations}}` as empty until step 8.
+- **`bash` output is not streamed to stdout while the command runs** (the SPEC makes streamed tool output optional): the transcript shows `  ⊙ bash(…)` and, when it finishes, `    → exit=<n> · <k> lines`. The full output goes to the model and the log.
+- **No `~/.tinyagent/config.toml`** (optional in the SPEC); everything is environment variables.
+- **Archived task lists go to `sessions/<ulid>/archive/`.** The SPEC says "archives the prior to `tasks/archive/`" without saying what that is relative to; this matches the OCaml and F# tracks.
+- **SIGINT handling ignores an inherited `SIG_IGN`**: the handler is installed with `sigaction` regardless, so a background launch can still be cancelled; no startup warning is needed or printed.
+- **Hitting the 50-round-trip cap** prints `[stopped: 50 model round-trips]` (not a SPEC transcript line) and logs nothing extra; `--prompt` exits 1.
 - **`read`**: binary detection via NUL-byte sniff on the first 8 KiB (same rule `git` uses).
 - **`grep`**: exit 1 from `rg`/`grep` (no match) is an empty result, not an error; ≥2 is an error. On the `grep -R` fallback, `glob` maps to `--include=<glob>`.
+- **`bash`**: a non-zero exit is an ordinary result (the model reads `exit=<n>`); only a timeout or a cancel sets `is_error`.

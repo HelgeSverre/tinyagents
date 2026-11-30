@@ -1,6 +1,8 @@
-// Tool catalog (SPEC §Tool catalog): read, write, bash, grep — the step-5
-// subset. Each tool is a `Tool` record (name, description, JSON Schema,
-// run); the registry is a map, and an agent's toolset is a list of names.
+// Tool catalog (SPEC §Tool catalog): read, write, bash, grep here;
+// read_history in Recall.hx, task_* in TaskBoard.hx, delegate's schema here
+// (its run lives in AgentLoop, which owns the sub-agent loop). Each tool is a
+// `Tool` record (name, description, JSON Schema, run); the registry is a map,
+// and an agent's toolset is a list of names.
 //
 // Inputs arrive as decoded JSON (`Dynamic`); each tool pulls its fields
 // through `Args`, which normalises hxcpp's Float-for-every-number decoding.
@@ -31,6 +33,9 @@ typedef ToolResult = {
     var isError       : Bool;
     var truncated     : Bool;
     var originalBytes : Int;
+    // The transcript's `→ <result summary>` (SPEC §Transcript format); the
+    // printer falls back to `error: <first line>` for errors without one.
+    @:optional var summary : String;
 };
 
 // Tool contract. `inputSchema` is a JSON-Schema-shaped tree (anon object
@@ -73,17 +78,11 @@ class Registry {
         return a;
     }
 
-    // Construct the four tools. Kept in a single function so the
-    // insertion order is obvious. Re-ordering here reorders `names()`
-    // output.
     static function build():Map<String, Tool> {
         var m:Map<String, Tool> = new Map();
-
-        m.set("read",  ReadTool.spec());
-        m.set("write", WriteTool.spec());
-        m.set("bash",  BashTool.spec());
-        m.set("grep",  GrepTool.spec());
-
+        for (t in [ReadTool.spec(), WriteTool.spec(), BashTool.spec(), GrepTool.spec(),
+                   Recall.spec(), DelegateTool.spec()].concat(TaskBoard.specs()))
+            m.set(t.name, t);
         return m;
     }
 
@@ -102,7 +101,7 @@ class Registry {
 
 // Build a {type, description} property entry. Dynamic because nested
 // schemas vary (some properties have `default`, some `enum`, etc.).
-private class Schema {
+class Schema {
     // Property with description.
     public static function prop(type:String, description:String):DynamicAccess<Dynamic> {
         var p = new DynamicAccess<Dynamic>();
@@ -115,6 +114,18 @@ private class Schema {
     public static function propWithDefault(type:String, description:String, def:Dynamic):DynamicAccess<Dynamic> {
         var p = prop(type, description);
         p.set("default", def);
+        return p;
+    }
+
+    public static function stringEnum(description:String, values:Array<String>):DynamicAccess<Dynamic> {
+        var p = prop("string", description);
+        p.set("enum", values);
+        return p;
+    }
+
+    public static function stringArray(description:String):DynamicAccess<Dynamic> {
+        var p = prop("array", description);
+        p.set("items", { type: "string" });
         return p;
     }
 
@@ -134,7 +145,7 @@ private class Schema {
 
 // Tiny ToolResult constructors — keeps call sites readable without a
 // helper class per variant.
-private class Results {
+class Results {
     public static inline function ok(content:String, truncated:Bool = false, originalBytes:Int = 0):ToolResult {
         if (originalBytes == 0) originalBytes = content.length;
         return { content: content, isError: false, truncated: truncated, originalBytes: originalBytes };
@@ -147,7 +158,7 @@ private class Results {
 
 // Optional-int extractor. `input.offset` etc. may be absent / null / a
 // float (Json.parse yields Float for any number on hxcpp). Normalize.
-private class Args {
+class Args {
     public static function getString(input:Dynamic, name:String, required:Bool = false):Null<String> {
         if (input == null) {
             if (required) throw "missing field: " + name;
@@ -171,6 +182,13 @@ private class Args {
         if (Std.isOfType(v, Int)) return cast v;
         if (Std.isOfType(v, Float)) return Std.int(cast v);
         throw "field " + name + " must be an integer";
+    }
+
+    public static function getStringArray(input:Dynamic, name:String):Null<Array<String>> {
+        var v:Dynamic = input == null ? null : Reflect.field(input, name);
+        if (v == null) return null;
+        if (!Std.isOfType(v, Array)) throw "field " + name + " must be an array of strings";
+        return [for (x in (v : Array<Dynamic>)) Std.string(x)];
     }
 
     public static function getBool(input:Dynamic, name:String, defaultValue:Bool = false):Bool {
@@ -266,7 +284,8 @@ class ReadTool {
                 content: "",
                 isError: false,
                 truncated: false,
-                originalBytes: originalBytes
+                originalBytes: originalBytes,
+                summary: "0 lines"
             };
         }
 
@@ -284,7 +303,8 @@ class ReadTool {
             content: content,
             isError: false,
             truncated: truncated,
-            originalBytes: originalBytes
+            originalBytes: originalBytes,
+            summary: slice.length + " lines"
         };
     }
 
@@ -376,7 +396,8 @@ class WriteTool {
             content: Json.stringify(result),
             isError: false,
             truncated: false,
-            originalBytes: bytesWritten
+            originalBytes: bytesWritten,
+            summary: bytesWritten + " bytes"
         };
     }
 
@@ -477,16 +498,20 @@ class BashTool {
         try p.close() catch (_:Dynamic) {}
         state.finish();
 
+        // A non-zero exit is an ordinary result (the model reads `exit=<n>`);
+        // only a timeout or a cancel is an error. The agent loop replaces a
+        // cancelled result with the SPEC's fixed `[cancelled by user]`.
         var trailer = switch (state.reason) {
             case TimedOut: "killed after " + timeoutS + "s timeout";
-            case Cancelled: "cancelled: process group killed";
+            case Cancelled: "[cancelled by user]";
             case Running: "exit=" + code;
         };
         return {
             content: state.snapshot() + trailer,
-            isError: state.reason != Running || code != 0,
+            isError: state.reason != Running,
             truncated: state.truncated,
-            originalBytes: state.originalBytes
+            originalBytes: state.originalBytes,
+            summary: state.reason == Running ? trailer + " · " + state.lineCount() + " lines" : trailer
         };
     }
 
@@ -526,6 +551,7 @@ private class BashState {
         lock.acquire();
         var lineBytes = Bytes.ofString(line).length + 1;
         originalBytes += lineBytes;
+        seen++;
         if (!truncated) {
             if (lines >= BashTool.MAX_LINES || bytes + lineBytes > BashTool.MAX_BYTES) {
                 truncated = true;
@@ -537,6 +563,16 @@ private class BashState {
             }
         }
         lock.release();
+    }
+
+    // Lines of output seen (including any past the truncation cap).
+    var seen = 0;
+
+    public function lineCount():Int {
+        lock.acquire();
+        var n = seen;
+        lock.release();
+        return n;
     }
 
     public function snapshot():String {
@@ -710,7 +746,27 @@ class GrepTool {
             content: content,
             isError: false,
             truncated: truncated,
-            originalBytes: originalBytes
+            originalBytes: originalBytes,
+            summary: lineCount == 0 ? "no matches" : lineCount + " matches"
+        };
+    }
+}
+
+// `delegate(agent, brief)`: the schema only. Running a sub-agent needs the
+// caller's loop state (session, transcript, cancel, the call id), so
+// AgentLoop intercepts the call before it reaches `run`.
+class DelegateTool {
+    public static final TARGETS = ["explorer", "planner"];
+
+    public static function spec():Tool {
+        var props = new DynamicAccess<Dynamic>();
+        props.set("agent", Schema.stringEnum("The sub-agent to run. An agent cannot delegate to itself.", TARGETS));
+        props.set("brief", Schema.prop("string", "What the sub-agent should do and report back."));
+        return {
+            name: "delegate",
+            description: "Run a sub-agent (explorer: fast read-only reconnaissance; planner: design + task list) on a brief. It sees only the brief and its own earlier work in this session; its final reply comes back as this tool's result.",
+            inputSchema: Schema.obj("Input for the delegate tool.", props, ["agent", "brief"]),
+            run: function(_) return Results.error("delegate: only available inside an agent turn")
         };
     }
 }

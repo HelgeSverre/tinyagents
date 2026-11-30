@@ -12,7 +12,7 @@ Clean debug build ~23 s wall (82 s CPU) on an M2; Haxe → C++ itself takes unde
 
 ## LOC
 
-`wc -l src/*.hx` after step 6 (2026-11-30): 3265. After the SPEC-conformance pass the same day: 2426.
+`wc -l src/*.hx` after step 6 (2026-11-30): 3265. After the SPEC-conformance pass the same day: 2426. After steps 7–8 (v1 complete, same day): 2995.
 
 ## Startup
 
@@ -524,4 +524,31 @@ Request bodies were also checked offline (dummy key, `nc -l` listener): `reasoni
 | unknown flag / stray arg / bad provider / no session | exit 2 |
 
 **LOC delta** (`wc -l src/*.hx`): 3265 → 2426 (−839). `Tui.hx` −347, `Session.hx` 568 → 196, `Main.hx` 607 → 401; `Posix.hx` +154.
+
+## 2026-11-30 — Steps 7 and 8: delegate, safe buffer, read_history, planner + tasks
+
+The track is now v1-complete. `scripts/smoke.sh bin/Main full` passes 23/23 on the first run against the real APIs (A–U, N1–N6, T1–T6, C, D, F).
+
+**Delegation is one recursive call.** `AgentLoop.run` already rebuilt its request from the log every round-trip, so a sub-agent needed no new machinery: when the model calls `delegate`, the loop writes `delegate_start` (with `parent_call_id` = the caller's `call_id`) and the brief as a user message tagged with the target, calls `run` again with the target's `ModelSpec` on the same `SessionLog`, then writes `delegate_end` and returns the sub-agent's last non-empty text as the tool result. The sub-agent gets its own 50-round-trip cap because it is its own call. Cancel needs nothing extra either. The SIGINT flag and the bash watchdog are process-wide (`Interrupt.shared`), so a Ctrl-C during a delegated explorer's `bash` kills that process group. The explorer then stops `cancelled`, the delegate returns `[cancelled by user]`, and the caller stops on its next check. Self-delegation and unknown targets are refused before anything is logged, so T6 sees an `is_error` result and no `delegate_start`. The explorer may run on another provider than its caller (smoke F: coder on openai, explorer on anthropic, `toolu_` ids inside the span). This worked unchanged because the log is provider-neutral and each loop converts its own request.
+
+**The transcript is the sink's job.** `AgentSink` grew `onDelegateStart` / `onDelegateEnd` and `forAgent(agent)`, which hands the sub-agent a sink that prints `[explorer]` for its text blocks. Tool results now carry an optional `summary` (`exit=0 · 4 lines`, `2 bytes`, `no matches`, `3 entries`, `ok`), so each tool states its own SPEC summary line instead of `Output` guessing from content. A cancelled result always prints `cancelled`, and an error without a summary prints `error: <first line>`. The call and its result are now on separate lines (`  ⊙ write(hello.txt)` / `    → 2 bytes`); they used to share one. `bash` no longer marks a non-zero exit as an error, which matches Nim and keeps `exit=1 · 3 lines` from becoming an `error:` line.
+
+**Safe buffer.** `History.build` now makes two passes. Pass 1 picks the agent's entries: messages and tool results with its tag, minus the delegate spans it started (rule 1). Pass 2 walks those from newest to oldest, adding `ceil(line bytes / 4)` until the next entry doesn't fit, and always keeps the newest. Rule 0 then trims the front to a user turn. The byte counts come from the raw JSONL lines (`SessionLog.readLog` returns `{entries, bytes}`), not from re-stringifying. hxcpp's `Json.stringify` reorders keys, so re-stringifying would not reproduce the line's length. An unparseable line becomes an `unreadable` placeholder, so the entry index always equals the line number. The manifest goes at the end of the system prompt. It either says all of this agent's history is in the request, or `Entries 0..K-1 exist but are outside the safe buffer`. Checked with `TINYAGENT_CONTEXT_WINDOW=4000` (1200-token buffer): a secret word in turn 1, three ~2 KB filler turns, then "what did I tell you first?" The coder called `read_history(0+10)` and answered `PELICAN-7`.
+
+**Tasks.** `TaskBoard.hx` keeps one `tasks-<uuid>.json` in `sessions/<ulid>/`. `task_create` moves any existing one into `sessions/<ulid>/archive/` first, so the active list is just the single `tasks-*.json` in the directory, with no pointer file. Directories are created 0700 and files 0600. `{{task}}` renders the active list as markdown (`- [x] t1 (done): …`) on every round-trip, so a list created mid-turn is in the next request's system prompt. The planner smoke (`--agent planner --prompt "Plan adding a --version flag to a CLI in 3 tasks using task_create"`) wrote three pending items. A resumed turn quoted them from its system prompt verbatim. `task_update t1 in_progress` and then a second `task_create` archived the first file.
+
+**Re-audit fixes in the same pass.** `--resume` without `--agent` continues with the session's own agent; naming a different one exits 2. The status line's `<used>` is the active agent's latest reply, found by scanning, so an explorer turn inside a delegate doesn't inflate it. On resume the status line comes first, then the replay. `/quit` and `/help` exist, and any other `/…` prints `unknown command: /…  (try /help)`. Provider errors print `error: <message>` in the transcript (stdout). `git_branch` is `null` outside a repository, and `{{git_branch}}` then renders `no git branch`. `~/.tinyagent/` is 0700, and session files are chmodded 0600 when created; `File.append` creates them with the umask's 0644. The bash tool's cancelled content is the SPEC's `[cancelled by user]`.
+
+**Results.**
+
+| Check | Result |
+| --- | --- |
+| `scripts/smoke.sh bin/Main full` | 23 passed, 0 failed |
+| planner `--prompt` with `task_create` | `tasks-<uuid>.json`, 3 pending items, 0600 in a 0700 dir |
+| second `task_create` | first list moved to `archive/` |
+| SIGINT (fifo REPL, `perl` reset) during a delegated explorer's `sleep 4128` | the sleep's own group gone within 1 s; `→ cancelled`, `∘ delegate → cancelled`, `[cancelled]`; the next prompt answered `pong`, exit 0 at EOF |
+| SIGINT at the idle prompt with SIGINT inherited as ignored | exit 0 (`sigaction` replaces `SIG_IGN`) |
+| safe buffer with a 4000-token window | old turn dropped from the request, recovered with `read_history` |
+
+**Class names.** The new modules are `Recall` (read_history, budget, manifest) and `TaskBoard`. Both were checked against the SDK's top-level headers, since hxcpp writes `include/Recall.h` and `include/TaskBoard.h` on a case-insensitive filesystem.
 

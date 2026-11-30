@@ -1,4 +1,4 @@
-// Agent loop (SPEC §Agent step).
+// Agent loop (SPEC §Agent step), delegation, and the request builder.
 //
 // Each model round-trip rebuilds the request from the session JSONL
 // (History.build), streams the reply, logs the assistant message, then runs
@@ -14,18 +14,25 @@ import Provider.ModelSpec;
 import Provider.Providers;
 import Provider.Usage;
 import Session.SessionLog;
+import Session.LogLines;
+import Session.Entries;
 import Session.Clock;
 import Session.Git;
 import Session.Ulid;
 import Tool.ToolResult;
 import Tool.Registry;
+import Tool.DelegateTool;
 
+// Where a loop's transcript goes (Main.Output implements it). `forAgent`
+// gives a delegated sub-agent its own `[<agent>]` prefix.
 typedef AgentSink = {
-    var onText       : (text:String) -> Void;
-    var onToolCall   : (name:String, input:String) -> Void;
-    var onToolResult : (name:String, result:ToolResult) -> Void;
-    var onTurnStart  : (turnIndex:Int) -> Void;
-    var onError      : (msg:String) -> Void;
+    var onText          : (text:String) -> Void;
+    var onToolCall      : (name:String, input:Dynamic) -> Void;
+    var onToolResult    : (name:String, result:ToolResult) -> Void;
+    var onDelegateStart : (agent:String, brief:String) -> Void;
+    var onDelegateEnd   : (result:ToolResult) -> Void;
+    var onError         : (msg:String) -> Void;
+    var forAgent        : (agent:String) -> AgentSink;
 };
 
 typedef AgentRunResult = {
@@ -35,6 +42,7 @@ typedef AgentRunResult = {
     var tokensIn   : Int;
     var tokensOut  : Int;
     var context    : Int;     // in + out of the last round-trip
+    var finalText  : String;  // the last non-empty assistant text
 };
 
 typedef ToolCall = { id:String, name:String, input:Dynamic };
@@ -47,17 +55,21 @@ typedef Cancel = {
 
 class AgentLoop {
     public static inline var MAX_ROUND_TRIPS = 50;
+    public static inline var CANCELLED = "[cancelled by user]";
 
-    // Runs one user turn; the caller has appended the user message to
-    // `session` and checked the provider keys.
+    // Runs one agent loop to completion. The caller has appended the user
+    // message (or, for a delegate, the brief) to `session` and checked the
+    // provider keys. A delegated sub-agent is a nested call of this function
+    // on the same session, with its own 50-round-trip cap.
     public static function run(spec:ModelSpec, session:SessionLog, sink:AgentSink, cancel:Cancel):AgentRunResult {
         var key = Providers.apiKey(spec.wire);
         var agent = spec.agent;
         var tools = toolsFor(agent);
-        var system = Prompts.render(agent, spec.model, tools, session.cwd);
+        var branch = Git.currentBranch();
+        var budget = Recall.budget();
         var result:AgentRunResult = {
             stopReason: "end_turn", turns: 0, toolCalls: 0,
-            tokensIn: 0, tokensOut: 0, context: 0
+            tokensIn: 0, tokensOut: 0, context: 0, finalText: ""
         };
 
         while (true) {
@@ -69,8 +81,12 @@ class AgentLoop {
                 result.stopReason = "loop_cap";
                 break;
             }
-            var messages = History.build(session.entries(), agent);
-            sink.onTurnStart(result.turns);
+            // Rebuilt from the log every round-trip: the safe buffer, the
+            // manifest and the task snapshot all follow what was just written.
+            var log = session.load();
+            var req = History.build(log, agent, budget);
+            var system = Prompts.render(agent, spec.model, tools, session.cwd, branch, TaskBoard.render(session))
+                + "\n\n" + Recall.manifest(req.dropped, log.entries.length);
             result.turns++;
 
             var text = new StringBuf();
@@ -79,7 +95,7 @@ class AgentLoop {
             var stopReason:Null<String> = null;
             var usage:Usage = { inTok: 0, outTok: 0, cacheRead: 0 };
 
-            Provider.stream(spec, key, system, messages, tools, Provider.MAX_TOKENS, {
+            Provider.stream(spec, key, system, req.messages, tools, Provider.MAX_TOKENS, {
                 onChunk: function(t) {
                     text.add(t);
                     sink.onText(t);
@@ -102,6 +118,7 @@ class AgentLoop {
 
             result.tokensIn += usage.inTok;
             result.tokensOut += usage.outTok;
+            if (text.length > 0) result.finalText = text.toString();
 
             if (cancel.get()) {
                 // Keep the partial text; the unfinished tool calls never ran.
@@ -132,18 +149,67 @@ class AgentLoop {
                     type: "tool_use", id: Ulid.generate(), ts: Clock.nowIso(),
                     agent: agent, call_id: c.id, name: c.name, input: c.input
                 });
-                sink.onToolCall(c.name, Json.stringify(c.input));
-                var tr = cancel.get() ? fail("cancelled before execution") : execute(c);
+                var tr:ToolResult;
+                if (c.name == "delegate") {
+                    tr = cancel.get() ? cancelled() : delegate(spec, session, sink, cancel, c);
+                } else {
+                    sink.onToolCall(c.name, c.input);
+                    tr = cancel.get() ? cancelled() : execute(c);
+                    if (cancel.get()) tr = cancelled();
+                    sink.onToolResult(c.name, tr);
+                }
                 result.toolCalls++;
                 session.append({
                     type: "tool_result", id: Ulid.generate(), ts: Clock.nowIso(),
                     agent: agent, call_id: c.id, is_error: tr.isError, content: tr.content,
                     truncated: tr.truncated, original_bytes: tr.originalBytes
                 });
-                sink.onToolResult(c.name, tr);
             }
         }
         return result;
+    }
+
+    // `delegate(agent, brief)`: pause this loop, run the target agent's loop
+    // in-process on the same session (its entries tagged with its name,
+    // bracketed by delegate_start / delegate_end), and hand its final text
+    // back as the tool result.
+    static function delegate(caller:ModelSpec, session:SessionLog, sink:AgentSink, cancel:Cancel, c:ToolCall):ToolResult {
+        var target:String = c.input != null && Std.isOfType(c.input.agent, String) ? c.input.agent : "";
+        var brief:String = c.input != null && Std.isOfType(c.input.brief, String) ? c.input.brief : "";
+        sink.onDelegateStart(target, brief);
+        var refusal = if (target == caller.agent) 'delegate: the $target cannot delegate to itself'
+            else if (DelegateTool.TARGETS.indexOf(target) < 0) 'delegate: unknown agent "$target" (expected explorer or planner)'
+            else if (StringTools.trim(brief) == "") "delegate: brief is empty"
+            else null;
+        if (refusal != null) {
+            var tr = fail(refusal);
+            sink.onDelegateEnd(tr);
+            return tr;
+        }
+
+        session.append({
+            type: "delegate_start", id: Ulid.generate(), ts: Clock.nowIso(),
+            from: caller.agent, to: target, parent_call_id: c.id, brief: brief
+        });
+        session.append(Entries.userMessage(target, brief));
+        var tr:ToolResult = try {
+            var r = run(Providers.resolve(target), session, sink.forAgent(target), cancel);
+            switch (r.stopReason) {
+                case _ if (cancel.get()): cancelled();
+                case "end_turn":
+                    { content: r.finalText, isError: false, truncated: false, originalBytes: r.finalText.length };
+                default:
+                    fail('delegate: the $target stopped with ${r.stopReason}' + (r.finalText != "" ? ": " + r.finalText : ""));
+            }
+        } catch (e:Dynamic) {
+            fail('delegate: the $target failed: ' + Std.string(e));
+        };
+        session.append({
+            type: "delegate_end", id: Ulid.generate(), ts: Clock.nowIso(),
+            from: caller.agent, to: target, parent_call_id: c.id, summary: tr.content
+        });
+        sink.onDelegateEnd(tr);
+        return tr;
     }
 
     static function assistant(agent:String, content:Array<Dynamic>, usage:Null<Usage>, stopReason:String):Dynamic {
@@ -165,13 +231,16 @@ class AgentLoop {
     static function fail(msg:String):ToolResult
         return { content: msg, isError: true, truncated: false, originalBytes: 0 };
 
-    // SPEC §Agents toolsets, restricted to the tools this track implements
-    // (read_history / task_* / delegate arrive in steps 7–8).
+    static function cancelled():ToolResult
+        return { content: CANCELLED, isError: true, truncated: false, originalBytes: 0, summary: "cancelled" };
+
+    // SPEC §Agents toolsets.
     public static function toolNames(agent:String):Array<String> {
+        var tasks = ["task_create", "task_update", "task_list", "task_get_active"];
         return switch (agent) {
-            case "explorer": ["bash", "grep", "read"];
-            case "planner": ["grep", "read"];
-            default: ["bash", "grep", "read", "write"];
+            case "explorer": ["bash", "grep", "read", "read_history"];
+            case "planner": ["grep", "read", "read_history"].concat(tasks).concat(["delegate"]);
+            default: ["bash", "grep", "read", "write", "read_history"].concat(tasks).concat(["delegate"]);
         };
     }
 
@@ -192,7 +261,47 @@ class AgentLoop {
 class History {
     public static inline var INTERRUPTED = "[tool call interrupted: no result recorded]";
 
-    public static function build(entries:Array<Dynamic>, agent:String):Array<Dynamic> {
+    // `dropped`: entries 0..dropped-1 of the log are outside the safe buffer
+    // (0 when nothing was cut).
+    public static function build(log:LogLines, agent:String, budget:Int):{ messages:Array<Dynamic>, dropped:Int } {
+        // Pass 1: the entries that belong in this agent's request. Rule 1: a
+        // delegate span it started belongs to the sub-agent. Entries without
+        // an `agent` tag predate the requirement and count for everyone.
+        var mine:Array<Int> = [];
+        var delegateDepth = 0;
+        for (i in 0...log.entries.length) {
+            var e:Dynamic = log.entries[i];
+            var type:String = e.type;
+            if (delegateDepth > 0) {
+                if (type == "delegate_start") delegateDepth++;
+                else if (type == "delegate_end") delegateDepth--;
+                continue;
+            }
+            if (type == "delegate_start" && e.from == agent) {
+                delegateDepth = 1;
+                continue;
+            }
+            // Standalone tool_use entries are for jq and read_history; calls
+            // come from the assistant message's content.
+            if (type != "message" && type != "tool_result") continue;
+            if (e.agent != null && e.agent != agent) continue;
+            mine.push(i);
+        }
+
+        // Safe buffer: newest first while the estimate fits the budget; stop
+        // at the first entry that does not (never skip one to fit an older).
+        // The newest entry is always kept.
+        var start = mine.length;
+        var used = 0;
+        while (start > 0) {
+            var t = Recall.tokens(log.bytes[mine[start - 1]]);
+            if (used + t > budget && start < mine.length) break;
+            used += t;
+            start--;
+        }
+        var dropped = start > 0 && start < mine.length ? mine[start] : 0;
+        var entries = [for (k in start...mine.length) log.entries[mine[k]]];
+
         var out:Array<Dynamic> = [];
         function push(role:String, blocks:Array<Dynamic>) {
             if (blocks.length == 0) return;
@@ -218,21 +327,8 @@ class History {
             lateText = [];
         }
 
-        var delegateDepth = 0;
         for (e in entries) {
             var type:String = e.type;
-            // Rule 1: a delegate's span belongs to the sub-agent.
-            if (delegateDepth > 0) {
-                if (type == "delegate_start") delegateDepth++;
-                else if (type == "delegate_end") delegateDepth--;
-                continue;
-            }
-            if (type == "delegate_start" && e.from == agent) {
-                delegateDepth = 1;
-                continue;
-            }
-            // Entries without a tag predate the `agent` requirement.
-            if (e.agent != null && e.agent != agent) continue;
             var content:Array<Dynamic> = Std.isOfType(e.content, Array) ? e.content : [];
 
             switch (type) {
@@ -264,8 +360,9 @@ class History {
         }
         closeTurn();
 
-        // Providers want a user turn first. Dropping a leading assistant turn
-        // orphans its results, so strip those too.
+        // Rule 0: providers want a user turn first (the safe-buffer cut can
+        // start mid-exchange). Dropping a leading assistant turn orphans its
+        // results, so strip those too.
         while (out.length > 0 && out[0].role != "user") {
             out.shift();
             if (out.length > 0) {
@@ -273,24 +370,23 @@ class History {
                 if ((out[0].content : Array<Dynamic>).length == 0) out.shift();
             }
         }
-        return out;
+        return { messages: out, dropped: dropped };
     }
 }
 
 // prompts/*.md, embedded at compile time via `-resource` in build.hxml.
 class Prompts {
-    public static function render(agent:String, model:String, tools:Array<Dynamic>, pwd:String):String {
+    public static function render(agent:String, model:String, tools:Array<Dynamic>, pwd:String, branch:Null<String>, task:String):String {
         var tpl = haxe.Resource.getString(agent);
         if (tpl == null) tpl = haxe.Resource.getString("coder");
-        var branch = Git.currentBranch();
         var toolList = [for (t in tools) "- `" + t.name + "` — " + firstLine(t.description)].join("\n");
         var vars = [
             "pwd" => pwd,
-            "git_branch" => branch == "" ? "no git" : branch,
+            "git_branch" => branch == null ? "no git branch" : branch,
             "date" => DateTools.format(Date.now(), "%Y-%m-%d"),
             "model" => model,
             "tools" => toolList,
-            "task" => "none",
+            "task" => task,
             "observations" => ""
         ];
         for (k => v in vars) tpl = StringTools.replace(tpl, "{{" + k + "}}", v);

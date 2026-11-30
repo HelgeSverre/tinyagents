@@ -19,24 +19,33 @@ import sys.thread.Mutex;
 class SessionLog {
     public var id(default, null):String;
     public var path(default, null):String;
-    // Working directory recorded in `session_start`.
+    // Working directory and agent recorded in `session_start`.
     public var cwd(default, null):String;
+    public var agent(default, null):Null<String>;
+
+    // The session this process is working in (one per process); the
+    // session-bound tools (read_history, task_*) act on it.
+    public static var active(default, null):Null<SessionLog> = null;
 
     var out:FileOutput;
     var lock = new Mutex();
 
-    function new(id:String, cwd:String) {
+    function new(id:String, cwd:String, agent:Null<String>) {
         this.id = id;
         this.cwd = cwd;
+        this.agent = agent;
         this.path = SessionPaths.file(id);
+        var fresh = !FileSystem.exists(path);
         this.out = File.append(path, true);
+        if (fresh) Posix.setMode(path, 384); // 0600: sessions hold tool output
+        active = this;
     }
 
     // A fresh session; writes its `session_start` line.
     public static function create(agent:String, model:String):SessionLog {
         SessionPaths.ensureSessionsDir();
         var cwd = Main.cwd();
-        var log = new SessionLog(Ulid.generate(), cwd);
+        var log = new SessionLog(Ulid.generate(), cwd, agent);
         log.append({
             type: "session_start", id: log.id, ts: Clock.nowIso(),
             cwd: cwd, git_branch: Git.currentBranch(), agent: agent, model: model
@@ -46,13 +55,24 @@ class SessionLog {
 
     // Reopen an existing session for appending; cwd from its first line.
     public static function open(id:String):SessionLog {
+        var first = startOf(id);
+        var cwd:String = first != null && first.cwd != null ? first.cwd : Main.cwd();
+        return new SessionLog(id, cwd, first != null ? first.agent : null);
+    }
+
+    // The `session_start` line, or null.
+    public static function startOf(id:String):Dynamic {
         var entries = readAllEntries(id);
         var first:Dynamic = entries.length > 0 ? entries[0] : null;
-        var cwd:String = first != null && first.type == "session_start" && first.cwd != null ? first.cwd : Main.cwd();
-        return new SessionLog(id, cwd);
+        return first != null && first.type == "session_start" ? first : null;
     }
 
     public function entries():Array<Dynamic> return readAllEntries(id);
+
+    public function load():LogLines return readLog(id);
+
+    // The directory holding this session's task files.
+    public function taskDir():String return SessionPaths.sessionsDir() + "/" + id;
 
     // One line per entry, flushed immediately. Throws on I/O failure.
     public function append(entry:Dynamic):Void {
@@ -73,17 +93,23 @@ class SessionLog {
         lock.release();
     }
 
-    // Every parseable line; a half-written last line is skipped.
-    public static function readAllEntries(id:String):Array<Dynamic> {
+    public static function readAllEntries(id:String):Array<Dynamic> return readLog(id).entries;
+
+    // One entry per line, so an entry's index is its line number (what
+    // read_history and the history manifest address). A line that does not
+    // parse (a half-written tail) keeps its index as an `unreadable` entry.
+    // `bytes` is each line's UTF-8 length, for the safe-buffer token estimate.
+    public static function readLog(id:String):LogLines {
         var path = SessionPaths.file(id);
-        var out:Array<Dynamic> = [];
-        if (!FileSystem.exists(path)) return out;
+        var log:LogLines = { entries: [], bytes: [] };
+        if (!FileSystem.exists(path)) return log;
         for (line in File.getContent(path).split("\n")) {
             if (StringTools.endsWith(line, "\r")) line = line.substr(0, line.length - 1);
             if (line.length == 0) continue;
-            try out.push(Json.parse(line)) catch (_:Dynamic) {}
+            log.entries.push(try Json.parse(line) catch (_:Dynamic) { type: "unreadable" });
+            log.bytes.push(haxe.io.Bytes.ofString(line).length);
         }
-        return out;
+        return log;
     }
 
     // `last` → most recently modified `.jsonl`; otherwise the id must exist.
@@ -104,13 +130,13 @@ class SessionLog {
         return best;
     }
 
-    // Context used by the latest assistant turn (`in + out`), for the status
-    // line — a scan, not a stored counter.
-    public static function lastContext(entries:Array<Dynamic>):Int {
+    // Context used by the agent's latest assistant reply (`in + out`), for
+    // the status line — a scan, not a stored counter.
+    public static function lastContext(entries:Array<Dynamic>, agent:String):Int {
         var i = entries.length;
         while (--i >= 0) {
             var e:Dynamic = entries[i];
-            if (e.type == "message" && e.usage != null) {
+            if (e.type == "message" && e.role == "assistant" && e.agent == agent && e.usage != null) {
                 var inTok:Dynamic = Reflect.field(e.usage, "in");
                 return Std.int(inTok != null ? inTok : 0) + Std.int(e.usage.out != null ? e.usage.out : 0);
             }
@@ -118,6 +144,8 @@ class SessionLog {
         return 0;
     }
 }
+
+typedef LogLines = { entries:Array<Dynamic>, bytes:Array<Int> };
 
 class Entries {
     public static function userMessage(agent:String, text:String):Dynamic {
@@ -167,13 +195,20 @@ class SessionPaths {
         return (h == null || h == "") ? "." : h;
     }
 
-    public static function sessionsDir():String return home() + "/.tinyagent/sessions";
+    public static function rootDir():String return home() + "/.tinyagent";
+
+    public static function sessionsDir():String return rootDir() + "/sessions";
 
     public static function file(id:String):String return sessionsDir() + "/" + id + ".jsonl";
 
-    // Sessions hold tool output: the directory is created 0700.
+    // Sessions hold tool output: `~/.tinyagent/` and everything under it
+    // that we create is 0700.
     public static function ensureSessionsDir():Void {
-        var dir = sessionsDir();
+        privateDir(rootDir());
+        privateDir(sessionsDir());
+    }
+
+    public static function privateDir(dir:String):Void {
         if (FileSystem.isDirectory(dir)) return;
         FileSystem.createDirectory(dir);
         Posix.setMode(dir, 448); // 0700
@@ -181,16 +216,18 @@ class SessionPaths {
 }
 
 class Git {
-    public static function currentBranch():String {
+    // null outside a git repository.
+    public static function currentBranch():Null<String> {
         try {
             var p = new Process("git", ["rev-parse", "--abbrev-ref", "HEAD"]);
             var out = try p.stdout.readAll().toString() catch (_:Dynamic) "";
             try p.stderr.readAll() catch (_:Dynamic) {}
             var code = p.exitCode();
             p.close();
-            return code == 0 ? StringTools.trim(out) : "";
+            var branch = StringTools.trim(out);
+            return code == 0 && branch != "" ? branch : null;
         } catch (_:Dynamic) {
-            return "";
+            return null;
         }
     }
 }
