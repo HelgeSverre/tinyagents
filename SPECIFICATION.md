@@ -234,6 +234,8 @@ Two wire formats. Nothing else is provider-specific: any server that speaks one 
 
 Strip one trailing `/` from a base URL before appending the path.
 
+**Timeouts (both wire formats).** Connect timeout `30 s`. While streaming, an **idle timeout of `120 s`** with no bytes received aborts the request: close the connection, print `error: no data from <provider> for 120s`, log no assistant message, and end the turn (`--prompt` exit 1). Servers do stall mid-stream with the TCP connection still open; without an idle timeout the agent hangs forever (observed: a Nim run blocked 85 minutes on an `ESTABLISHED` socket). `TINYAGENT_IDLE_TIMEOUT` (seconds) overrides `120`. No overall request timeout — long tool-heavy turns are legitimate.
+
 ### Resolution
 
 For each agent (`EXPLORER`, `PLANNER`, `CODER`), first match wins:
