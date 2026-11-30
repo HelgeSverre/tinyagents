@@ -25,8 +25,9 @@ export HOME="$work/home"
 mkdir -p "$HOME"
 pass=0 fail=0
 
-ok()   { printf '  \033[32mpass\033[0m  %s\n' "$1"; pass=$((pass + 1)); }
-bad()  { printf '  \033[31mFAIL\033[0m  %s — %s\n' "$1" "$2"; fail=$((fail + 1)); }
+if [[ -t 1 && -z ${NO_COLOR:-} ]]; then g=$'\033[32m' r=$'\033[31m' n=$'\033[0m'; else g='' r='' n=''; fi
+ok()   { printf '  %spass%s  %s\n' "$g" "$n" "$1"; pass=$((pass + 1)); }
+bad()  { printf '  %sFAIL%s  %s — %s\n' "$r" "$n" "$1" "$2"; fail=$((fail + 1)); }
 case_dir() { local d="$work/$1"; mkdir -p "$d"; printf '%s' "$d"; }
 session_of() { sed -n 's/^session: //p' "$1" | tail -1; }
 sessions_count() { find "$HOME/.tinyagent/sessions" -name '*.jsonl' 2>/dev/null | wc -l | tr -d ' '; }
