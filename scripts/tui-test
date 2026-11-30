@@ -40,8 +40,20 @@ class Stub:
 
             def log_message(self, *a): ...
 
+            def drain_body(self) -> None:
+                # Read the whole request body. Closing a socket with unread data makes the
+                # kernel send RST, and the client then loses the tail of our response.
+                if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+                    while True:
+                        size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
+                        self.rfile.read(size + 2)
+                        if size == 0:
+                            break
+                else:
+                    self.rfile.read(int(self.headers.get("Content-Length", 0)))
+
             def do_POST(self):
-                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self.drain_body()
                 stub.calls += 1
                 reply = stub.queue.pop(0) if stub.queue else ("text", "(stub: no reply queued)")
                 kind = reply[0]

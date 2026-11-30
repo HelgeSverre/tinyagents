@@ -190,7 +190,14 @@ sealed class Provider {
       request.headers.set('accept', 'text/event-stream');
     }
     request.headers.contentType = ContentType.json;
-    request.add(utf8.encode(jsonEncode(payload)));
+    // A known Content-Length instead of dart:io's default chunked body: a
+    // server that reads only Content-Length bytes leaves a chunked body
+    // unread, and closing a socket with unread input sends RST, which makes
+    // the kernel drop response bytes not yet read: the stream's tail
+    // (finish_reason, usage, [DONE]) vanishes under load.
+    final bytes = utf8.encode(jsonEncode(payload));
+    request.contentLength = bytes.length;
+    request.add(bytes);
     return request.close();
   }
 
