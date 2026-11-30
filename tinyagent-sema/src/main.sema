@@ -1,68 +1,37 @@
-;; tinyagent-sema — Steps 1 + 2 + 3 + 4 + 5
+;; tinyagent-sema — spec steps 1–6, two wire formats (openai + anthropic)
 ;;
-;; Step 1 (Hello TUI, degraded line-buffered mode): sema 1.13 has no
-;; raw-stdin / read-char builtin, so per-keystroke TUI isn't possible. We
-;; ship a line-mode scaffold: on each Enter we echo the submitted line into
-;; scrollback and redraw the fixed footer. Ctrl-D at the shell closes stdin
-;; → we see empty + EOF and exit 0 cleanly.
+;; One file, read top to bottom:
 ;;
-;; Step 2 (Provider client, non-streaming): `--debug-prompt "<text>"` POSTs
-;; one message to Anthropic Messages API and dumps the raw JSON response to
-;; stderr. Exits 0 on success, 1 on non-2xx, 2 on missing API key. Absence
-;; of the flag falls through to the step-1 TUI.
+;;   ANSI + status line + line-buffered REPL (step 1, degraded: sema has no
+;;     raw-stdin, so input is `io/read-line` and Esc-cancel is impossible).
+;;   Session log (step 4): append-only `~/.tinyagent/sessions/<ulid>.jsonl`,
+;;     plain maps dispatched on `:type`, `--resume <id>|last` replays it.
+;;   Tools (step 5): read / write / bash / grep, each returning
+;;     `{:content :is_error :truncated :original_bytes}`.
+;;   Providers + agent loop (steps 2, 3, 6 and the provider half of 7):
+;;     per-agent provider/model resolution from the environment, request
+;;     builders for the OpenAI Chat Completions and Anthropic Messages wire
+;;     formats, one SSE walker per format, and a loop that rebuilds the
+;;     request from the session log on every turn.
 ;;
-;; Step 3 (Streaming): two facilities wired, one per use case.
+;; Why raw `http/post` and not sema's native `llm/chat`: the native client
+;; picks `max_tokens` vs `max_completion_tokens` and `reasoning_effort` by
+;; sniffing the base URL (non-official URLs get `max_tokens`), and runs its
+;; own tool loop over its own message shape. The spec wants exact control of
+;; the wire body and a provider-neutral JSONL log, so we encode the bodies
+;; ourselves. See JOURNAL §2026-11-30.
 ;;
-;;   `--stream-prompt "<text>"` is the headless verification path. POSTs to
-;;   Anthropic with `"stream": true`, runs an SSE parser over the response
-;;   body, and emits each text-delta inline. On `message_stop` it prints
-;;   `\n[usage] input=N output=M` to stderr and exits 0.
+;; `http/post` buffers the whole response body (true in sema 1.13 and 2.0),
+;; so SSE is parsed after the request returns: the parser and the per-delta
+;; render path are real, network-level streaming is not.
 ;;
-;;   **Caveat (degraded):** sema 1.13's `http/post` buffers the full response
-;;   body before returning — `http/stream` exists as a primitive but neither
-;;   `http/post` nor `http/request` actually wires a chunk callback through.
-;;   So in `--stream-prompt` the wire bytes are fully buffered, then the SSE
-;;   parser walks them and emits deltas with a small `(sleep 20)` between
-;;   chunks to demonstrate the per-delta render path. This is NOT real
-;;   network streaming. The SSE parse logic is real; the streaming-render
-;;   loop is real; only the network side is buffered. See JOURNAL §Step 3.
-;;
-;;   The TUI path uses `llm/stream` — sema's native streaming LLM primitive,
-;;   which *does* deliver real incremental chunks via a callback. Trade-off:
-;;   `llm/stream` returns only the final text, with no `usage` / `stop_reason`
-;;   envelope, so we can't surface an accurate `[usage]` line there. The
-;;   footer's token counter therefore stays approximate in interactive mode.
-;;
-;; Esc-cancel is still blocked on upstream raw-stdin (filed in issue #35) —
-;; in interactive mode the user has to wait for the stream to finish.
-;;
-;; Step 4 (JSONL session log + `--resume`): append-only JSONL at
-;; `~/.tinyagent/sessions/<ulid>.jsonl` with a sibling `<ulid>.meta.json`
-;; rewritten on clean exit + every 20 entries.  Entries are plain maps keyed
-;; by `:type` — `session_start` / `message` / (and placeholders for future
-;; `tool_use`, `tool_result`, `delegate_*`). `(render-entry e)` dispatches on
-;; `:type` for replay.  ULIDs are generated entirely in sema (Crockford
-;; base32, lowercase-safe uppercase table).  `--resume <id>|last` reads the
-;; target JSONL, replays each entry into scrollback via `render-entry`, then
-;; opens the live TUI appending to the SAME file.
-;;
-;; Sema file-I/O findings (see JOURNAL §Step 4 for the full probe log):
-;;   - `file/write path s` — writes (no parent-dir creation), returns nil.
-;;   - `file/append path s` — appends; creates file if missing; no parent
-;;     dir creation either.  Returns nil.
-;;   - `file/read path`, `file/read-lines path` — straightforward.
-;;   - `file/exists? path` — works on both files and directories.
-;;   - `file/mkdir path` — *recursive by default* (no `-p` variant exists
-;;     and none needed).  Returns nil.
-;;   - `file/glob pattern` — returns a list sorted alphabetically.  Because
-;;     ULIDs are time-sortable, alphabetic sort == mtime sort in practice.
-;;   - `time/now` — returns epoch seconds as a float.  No ISO8601 formatter
-;;     exists; we shell out to `date -u +"%Y-%m-%dT%H:%M:%SZ"` once per
-;;     entry.  (Cheap — a few hundred µs.)
-;;   - `math/random` — returns `[0, 1)` float.  Used for the ULID random
-;;     portion.  No `rand-int`.
-;;   - No stat / mtime builtin — we rely on ULID ordering to resolve
-;;     `--resume last` without shelling out to `ls -t`.
+;; Sema findings worth keeping close to the code:
+;;   - `file/mkdir` is recursive; `file/append` creates the file.
+;;   - `json/encode` sorts keys alphabetically and keeps keyword dashes, so
+;;     every wire/JSONL key is an underscore keyword (`:is_error`).
+;;   - `json/decode` returns keyword-keyed maps and lists for arrays; it
+;;     raises on bad input, so every decode of foreign text sits in `try`.
+;;   - `\xHH;` keeps its semicolon in output; use `\u00HH` for ESC.
 
 ;; ----------------------------------------------------------------------------
 ;; ANSI helpers. sema's \xHH; escape keeps the semicolon as output, so we use
@@ -101,32 +70,46 @@
 ;; ----------------------------------------------------------------------------
 ;; Status model.
 ;; ----------------------------------------------------------------------------
-(def INITIAL-STATUS
-  {:agent "coder"
-   :model "claude-opus-4-7"
-   :tokens-used 0
-   :tokens-budget 1000000
-   :activity "idle"})
+(defn context-window ()
+  (let ((v (env-set "TINYAGENT_CONTEXT_WINDOW")))
+    (if (= v nil) 1000000 (string/to-number v))))
 
-(defn fmt-tokens (used budget)
-  ;; "0/1M" style.
-  (let ((m (/ budget 1000000)))
-    (str used "/" m "M")))
+(defn current-status ()
+  ;; Derived on every redraw: the agent's resolved provider/model and the
+  ;; session's running token total against the context window.
+  (let ((spec (agent-spec SESSION-LAST-AGENT)))
+    {:cwd (tilde-path (sys/cwd))
+     :agent SESSION-LAST-AGENT
+     :model (get spec :model)
+     :tokens-used (+ SESSION-TOKENS-IN SESSION-TOKENS-OUT)
+     :tokens-budget (context-window)}))
+
+(defn tilde-path (p)
+  (let ((home (sys/home-dir)))
+    (if (string/starts-with? p home)
+        (str "~" (string/slice p (string/length home)))
+        p)))
+
+(defn fmt-count (n)
+  (cond ((>= n 1000000) (str (/ (round (/ n 100000)) 10) "M"))
+        ((>= n 1000) (str (/ (round (/ n 100)) 10) "k"))
+        (else (str n))))
 
 (defn status-line (status)
-  (str (get status :agent)
+  (str (get status :cwd)
+       " \u00b7 " (get status :agent)
        " \u00b7 " (get status :model)
-       " \u00b7 " (fmt-tokens (get status :tokens-used)
-                               (get status :tokens-budget))
-       " \u00b7 " (get status :activity)))
+       " \u00b7 " (fmt-count (get status :tokens-used))
+       "/" (fmt-count (get status :tokens-budget))))
 
 ;; ----------------------------------------------------------------------------
 ;; Footer: 3 content lines framed by a separator. We re-emit it after every
 ;; submit so it stays near the cursor. A true fixed-bottom footer needs raw
 ;; mode; see JOURNAL for the upstream gap.
 ;; ----------------------------------------------------------------------------
-(defn draw-footer (status buffer cols)
-  (let ((sep (string/repeat "\u2500" (min 60 (max 10 (- cols 2))))))
+(defn draw-footer (buffer cols)
+  (let ((status (current-status))
+        (sep (string/repeat "\u2500" (min 60 (max 10 (- cols 2))))))
     (display (gray sep)) (newline)
     (display (cyan (status-line status))) (newline)
     (display (bold "> ")) (display buffer) (newline)
@@ -142,7 +125,7 @@
   (display text)
   (newline))
 
-(defn handle-command (cmd status cols)
+(defn handle-command (cmd cols)
   (cond
     ((= cmd "/exit") :exit)
     ((= cmd "/quit") :exit)
@@ -156,297 +139,48 @@
 ;; ----------------------------------------------------------------------------
 ;; Main loop.
 ;; ----------------------------------------------------------------------------
-(defn read-submit-loop (status interactive?)
+(defn read-submit-loop (interactive?)
   (let ((line (io/read-line)))
     (cond
-      ;; Empty line from piped input ≈ EOF. On interactive, also treat
+      ;; sema 2.0 returns nil on EOF (1.13 returned ""). On interactive, also treat
       ;; empty as "nothing to do"; real Ctrl-D closes stdin which also
       ;; yields empty, so in practice empty = exit in both modes. We trade
       ;; "can't send an empty message" for a clean Ctrl-D path — acceptable
       ;; for step 1.
-      ((= line "")
+      ((or (= line nil) (= line ""))
        (display (dim "  (eof) bye.")) (newline)
        :exit)
 
       ((string/starts-with? line "/")
        (let ((size (parse-size)))
          (let ((cols (nth size 0)))
-           (let ((res (handle-command line status cols)))
+           (let ((res (handle-command line cols)))
              (if (= res :exit)
                  :exit
                  (begin
-                   (draw-footer status "" cols)
-                   (read-submit-loop status interactive?)))))))
+                   (draw-footer "" cols)
+                   (read-submit-loop interactive?)))))))
 
       (else
        (user-line line)
-       ;; Step 6: run the full agent loop on every Enter. Tokens render as
-       ;; text-deltas are parsed out of each turn's HTTP-buffered SSE body.
+       ;; Run the full agent loop on every Enter. Tokens render as text
+       ;; deltas are parsed out of each turn's HTTP-buffered SSE body.
        (log-user-message line SESSION-LAST-AGENT)
-       (display (green "[coder] "))
+       (display (green (str "[" SESSION-LAST-AGENT "] ")))
        (tui-run-agent line)
        (let ((size (parse-size)))
          (let ((cols (nth size 0)))
-           (draw-footer status "" cols)
-           (read-submit-loop status interactive?)))))))
+           (draw-footer "" cols)
+           (read-submit-loop interactive?)))))))
 
-(defn welcome (status cols)
-  (display (green "[coder] tinyagent-sema \u00b7 claude-opus-4-7 \u00b7 step 1 scaffold"))
+(defn welcome (cols)
+  (let ((spec (agent-spec SESSION-LAST-AGENT)))
+    (display (green (str "[" SESSION-LAST-AGENT "] tinyagent-sema \u00b7 "
+                         (get spec :provider) "/" (get spec :model))))
+    (newline))
+  (display (dim "  line-buffered input (sema exposes no raw stdin)"))
   (newline)
-  (display (dim "  line-buffered input (raw-stdin not exposed in sema 1.13)"))
-  (newline)
-  (draw-footer status "" cols))
-
-;; ----------------------------------------------------------------------------
-;; Step 2 — Provider client (Anthropic, non-streaming).
-;;
-;; Exposed surface: `(debug-prompt prompt-text)` — POSTs one message, prints
-;; the raw response body to stderr, and exits with the appropriate code.
-;; ----------------------------------------------------------------------------
-
-(def ANTHROPIC-URL "https://api.anthropic.com/v1/messages")
-(def ANTHROPIC-VERSION "2023-06-01")
-(def DEBUG-MODEL "claude-opus-4-5")
-(def DEBUG-MAX-TOKENS 256)
-
-(defn anthropic-headers (api-key)
-  {"x-api-key" api-key
-   "anthropic-version" ANTHROPIC-VERSION
-   "content-type" "application/json"})
-
-(defn anthropic-body (prompt)
-  ;; Encode to a JSON string ourselves so we control the wire shape exactly.
-  ;; sema's `http/post` will otherwise re-encode a map and double-escape.
-  (json/encode {:model DEBUG-MODEL
-                :max_tokens DEBUG-MAX-TOKENS
-                :messages [{:role "user" :content prompt}]}))
-
-(defn debug-prompt (prompt)
-  (let ((api-key (env "ANTHROPIC_API_KEY")))
-    (if (or (= api-key nil) (= api-key ""))
-        (begin
-          (io/println-error "error: ANTHROPIC_API_KEY not set")
-          (exit 2))
-        (begin
-          (open-new-session "coder" DEBUG-MODEL)
-          (log-user-message prompt "coder")
-          (let ((resp (http/post ANTHROPIC-URL
-                                 (anthropic-body prompt)
-                                 {:headers (anthropic-headers api-key)})))
-            (let ((status (get resp :status))
-                  (body   (get resp :body)))
-              (cond
-                ((and (>= status 200) (< status 300))
-                 (let ((parsed (try (json/decode body) (catch e nil))))
-                   (log-assistant-message
-                     (debug-response-text parsed)
-                     "coder"
-                     DEBUG-MODEL
-                     (debug-response-usage parsed)
-                     (or (get parsed :stop_reason) "end_turn"))
-                   (close-session))
-                 (io/println-error body)
-                 (exit 0))
-                (else
-                 (close-session)
-                 (io/println-error (str "error: HTTP " status))
-                 (io/println-error body)
-                 (exit 1)))))))))
-
-(defn debug-response-text (resp)
-  (if (= resp nil) ""
-      (let ((content (get resp :content)))
-        (if (= content nil) "" (message-text content)))))
-
-(defn debug-response-usage (resp)
-  (if (= resp nil) nil
-      (let ((u (get resp :usage)))
-        (if (= u nil) nil
-            {:in (or (get u :input_tokens) 0)
-             :out (or (get u :output_tokens) 0)
-             :cache_read (or (get u :cache_read_input_tokens) 0)}))))
-
-;; ----------------------------------------------------------------------------
-;; Step 3 — SSE parser + streaming-prompt flag.
-;;
-;; Anthropic SSE events we care about:
-;;   event: content_block_delta
-;;   data:  {"type":"content_block_delta","delta":{"type":"text_delta","text":"…"}}
-;;   event: message_delta
-;;   data:  {... "usage": {"output_tokens": N} ...}
-;;   event: message_stop
-;;   data:  {"type":"message_stop"}
-;;
-;; An SSE event is 1+ `<field>: <value>` lines followed by a blank line. We
-;; split the body on "\n\n" to get event records and parse each independently.
-;; The input_tokens come from message_start; output_tokens come from
-;; message_delta (the final one is authoritative).
-;; ----------------------------------------------------------------------------
-
-(def STREAM-MODEL "claude-opus-4-5")
-(def STREAM-MAX-TOKENS 1024)
-(def STREAM-RENDER-DELAY 20)  ;; ms between text-deltas in the degraded render.
-
-(defn sse-event-data (event-block)
-  ;; Extract the `data: ...` line from a multi-line SSE event record.
-  ;; Returns the string after "data: " (joined if multi-line), or nil.
-  (let ((lines (string/split event-block "\n")))
-    (sse-collect-data lines "")))
-
-(defn sse-collect-data (lines acc)
-  (cond
-    ((= (length lines) 0)
-     (if (= acc "") nil acc))
-    (else
-     (let ((line (nth lines 0)))
-       (if (string/starts-with? line "data: ")
-           (let ((payload (string/slice line 6)))
-             (sse-collect-data (rest lines)
-                               (if (= acc "") payload (str acc "\n" payload))))
-           (sse-collect-data (rest lines) acc))))))
-
-(defn parse-sse-events (body)
-  ;; Split on the blank-line delimiter. sema's string/split on "\n\n" gives us
-  ;; the event records directly; empty records (trailing newline) are filtered.
-  (let ((raw (string/split body "\n\n")))
-    (keep-non-empty raw)))
-
-(defn keep-non-empty (xs)
-  (cond
-    ((= (length xs) 0) (list))
-    ((= (string/trim (nth xs 0)) "")
-     (keep-non-empty (rest xs)))
-    (else
-     (cons (nth xs 0) (keep-non-empty (rest xs))))))
-
-;; Folding state for an SSE walk: map with :text (accumulated), :input-tokens,
-;; :output-tokens, :stopped.
-(def INITIAL-STREAM-STATE
-  {:text "" :input-tokens 0 :output-tokens 0 :stopped false})
-
-(defn handle-sse-event (state payload)
-  ;; payload is the JSON-string value of the `data:` line. Decode, dispatch by
-  ;; :type, emit text-deltas inline, update usage counters.
-  (let ((evt (json/decode payload)))
-    (if (= evt nil)
-        state
-        (let ((etype (get evt :type)))
-          (cond
-            ((= etype "message_start")
-             (let ((msg (get evt :message)))
-               (if (= msg nil)
-                   state
-                   (let ((usage (get msg :usage)))
-                     (if (= usage nil)
-                         state
-                         (assoc state :input-tokens (or (get usage :input_tokens) 0)))))))
-
-            ((= etype "content_block_delta")
-             (let ((delta (get evt :delta)))
-               (if (= delta nil)
-                   state
-                   (if (= (get delta :type) "text_delta")
-                       (let ((text (or (get delta :text) "")))
-                         (display text)
-                         (when (> STREAM-RENDER-DELAY 0) (sleep STREAM-RENDER-DELAY))
-                         (assoc state :text (str (get state :text) text)))
-                       state))))
-
-            ((= etype "message_delta")
-             (let ((usage (get evt :usage)))
-               (if (= usage nil)
-                   state
-                   (let ((out (get usage :output_tokens)))
-                     (if (= out nil) state (assoc state :output-tokens out))))))
-
-            ((= etype "message_stop")
-             (assoc state :stopped true))
-
-            (else state))))))
-
-(defn walk-sse (events state)
-  (cond
-    ((= (length events) 0) state)
-    (else
-     (let ((event-block (nth events 0))
-           (rest-events (rest events)))
-       (let ((payload (sse-event-data event-block)))
-         (if (= payload nil)
-             (walk-sse rest-events state)
-             (walk-sse rest-events (handle-sse-event state payload))))))))
-
-(defn anthropic-stream-body (prompt)
-  (json/encode {:model STREAM-MODEL
-                :max_tokens STREAM-MAX-TOKENS
-                :stream true
-                :messages [{:role "user" :content prompt}]}))
-
-(defn do-stream-http (prompt api-key)
-  ;; Fires the HTTP request, returns {:status :body}. Kept separate so the
-  ;; TUI and headless paths share it (TUI currently uses llm/stream instead,
-  ;; but this stays available for a future switch).
-  (http/post ANTHROPIC-URL
-             (anthropic-stream-body prompt)
-             {:headers (anthropic-headers api-key)}))
-
-(defn stream-prompt (prompt)
-  (let ((api-key (env "ANTHROPIC_API_KEY")))
-    (if (or (= api-key nil) (= api-key ""))
-        (begin
-          (io/println-error "error: ANTHROPIC_API_KEY not set")
-          (exit 2))
-        (begin
-          ;; Step 4: open a session + log the user turn, then stream and log
-          ;; the assistant turn (with usage extracted from the SSE envelope).
-          (open-new-session "coder" STREAM-MODEL)
-          (log-user-message prompt "coder")
-          ;; Echo the user line first so transcripts are self-describing.
-          (display (bold "[user] "))
-          (display prompt)
-          (newline)
-          (let ((resp (do-stream-http prompt api-key)))
-            (let ((status (get resp :status))
-                  (body   (get resp :body)))
-              (cond
-                ((and (>= status 200) (< status 300))
-                 (let ((events (parse-sse-events body)))
-                   (let ((final-state (walk-sse events INITIAL-STREAM-STATE)))
-                     (newline)
-                     (log-assistant-message
-                       (get final-state :text)
-                       "coder"
-                       STREAM-MODEL
-                       {:in (get final-state :input-tokens)
-                        :out (get final-state :output-tokens)
-                        :cache_read 0}
-                       "end_turn")
-                     (close-session)
-                     (io/println-error (str "[usage] input="
-                                            (get final-state :input-tokens)
-                                            " output="
-                                            (get final-state :output-tokens)))
-                     (exit 0))))
-                (else
-                 (close-session)
-                 (io/println-error (str "error: HTTP " status))
-                 (io/println-error body)
-                 (exit 1)))))))))
-
-;; ----------------------------------------------------------------------------
-;; TUI streaming — uses sema's native `llm/stream` for genuine real-time
-;; chunking. Tradeoff: no usage/stop_reason surfaced by the primitive, so the
-;; footer token counter stays at 0 here. For step 3 that's acceptable — the
-;; exhibit is "a user types a prompt, tokens appear as they arrive".
-;; ----------------------------------------------------------------------------
-
-(defn tui-stream-response-simple (prompt)
-  ;; Step-3 path (no session logging). Retained for reference; the step-4
-  ;; TUI uses `tui-stream-response` below which accumulates text so we can
-  ;; log the assistant turn on completion.
-  (llm/stream prompt
-              {:model STREAM-MODEL}
-              (fn (chunk) (display chunk)))
-  (newline))
+  (draw-footer "" cols))
 
 ;; ----------------------------------------------------------------------------
 ;; Step 4 — session log (JSONL) + meta + resume.
@@ -463,7 +197,7 @@
 (def SESSION-TOKENS-OUT 0)
 (def SESSION-TOKENS-CACHE-READ 0)
 (def SESSION-LAST-AGENT "coder")
-(def SESSION-LAST-MODEL STREAM-MODEL)
+(def SESSION-LAST-MODEL nil)
 (def META-FLUSH-EVERY 20)
 
 (defn sessions-dir ()
@@ -694,30 +428,6 @@
            (when (not (= entry nil))
              (render-entry entry))))
        (replay-lines (rest lines))))))
-
-;; ----------------------------------------------------------------------------
-;; TUI streaming, step-4 version: log the user turn up front, accumulate the
-;; stream text, then log the assistant turn on completion. `llm/stream` still
-;; doesn't surface usage, so the assistant entry records `stop_reason:"ok"`
-;; with no `:usage` key. That's an honest limitation; the headless
-;; `--stream-prompt` path (below) captures usage via the SSE parser.
-;; ----------------------------------------------------------------------------
-
-(def TUI-STREAM-BUFFER "")
-
-(defn tui-stream-response (prompt)
-  (set! TUI-STREAM-BUFFER "")
-  (llm/stream prompt
-              {:model STREAM-MODEL}
-              (fn (chunk)
-                (display chunk)
-                (set! TUI-STREAM-BUFFER (str TUI-STREAM-BUFFER chunk))))
-  (newline)
-  (log-assistant-message TUI-STREAM-BUFFER
-                         SESSION-LAST-AGENT
-                         SESSION-LAST-MODEL
-                         nil
-                         "end_turn"))
 
 ;; ----------------------------------------------------------------------------
 ;; Step 5 — Tools (read / write / bash / grep).
@@ -1039,31 +749,440 @@
             (exit 0))))))))
 
 ;; ----------------------------------------------------------------------------
-;; Step 6 — Agent loop.
+;; Providers — two wire formats, resolved per agent from the environment.
 ;;
-;; Shape: POST with tools → parse SSE into content blocks keyed by index →
-;; if stop_reason == "tool_use", execute each tool_use block, append a user
-;; message of tool_result blocks, re-POST. Loop until end_turn or 10 turns.
+;; A provider is a row of data, not a module: everything that differs between
+;; `openai` and `anthropic` is either in this table or in the two request
+;; builders / SSE walkers below. Both walkers fold their stream into the same
+;; provider-neutral "turn" record:
 ;;
-;; Like step 3, the network side is still buffered (http/post buffers the
-;; full SSE body before returning). We parse the complete body after each
-;; request, which is fine for step 6 — the semantics are identical, only
-;; the token-arrival UX differs (bulk-after-complete instead of incremental).
-;;
-;; Key wire-contract decisions:
-;;   - Content blocks in requests are sema maps with underscored keys
-;;     (`:tool_use_id`, `:is_error`, `:input`, `:name`). json/encode preserves
-;;     keyword dashes, so we must use underscores here.
-;;   - Assistant messages are echoed back to the provider with their original
-;;     content blocks (text + tool_use + tool_use's `:input` as a map, NOT
-;;     as a re-serialized JSON string).
-;;   - tool_result blocks carry the tool's `:content` (string, already
-;;     truncated per step-5 caps) and `:is_error` bool.
+;;   {:content (<anthropic-shaped blocks>) :stop-reason "end_turn"|"tool_use"|…
+;;    :usage {:in :out :cache_read} :text "<all text>" :error nil|"<message>"}
 ;; ----------------------------------------------------------------------------
 
-(def AGENT-MODEL "claude-opus-4-5")
-(def AGENT-MAX-TOKENS 4096)
-(def AGENT-MAX-TURNS 10)
+(def PROVIDERS
+  {"openai"    {:key-var "OPENAI_API_KEY"
+                :base-var "OPENAI_BASE_URL"
+                :base-default "https://api.openai.com/v1"
+                :path "/chat/completions"
+                :models {"explorer" "gpt-6-luna"
+                         "planner"  "gpt-6-luna"
+                         "coder"    "gpt-6-luna"}}
+   "anthropic" {:key-var "ANTHROPIC_API_KEY"
+                :base-var "ANTHROPIC_BASE_URL"
+                :base-default "https://api.anthropic.com"
+                :path "/v1/messages"
+                :models {"explorer" "claude-haiku-5-5"
+                         "planner"  "claude-opus-5-5"
+                         "coder"    "claude-opus-5-5"}}})
+
+(def AGENT-KINDS (list "explorer" "planner" "coder"))
+(def MAX-OUTPUT-TOKENS 32000)
+(def AGENT-MAX-TURNS 50)
+(def ANTHROPIC-VERSION "2023-06-01")
+
+(defn env-set (name)
+  ;; An empty variable counts as unset for resolution purposes.
+  (let ((v (env name)))
+    (if (or (= v nil) (= v "")) nil v)))
+
+(defn resolve-provider (agent)
+  (or (env-set (str "TINYAGENT_" (string/upper agent) "_PROVIDER"))
+      (env-set "TINYAGENT_PROVIDER")
+      "openai"))
+
+(defn resolve-model (agent provider)
+  (or (env-set (str "TINYAGENT_" (string/upper agent) "_MODEL"))
+      (env-set "TINYAGENT_MODEL")
+      (get (get (get PROVIDERS provider) :models) agent)))
+
+(defn agent-spec (agent)
+  (let ((provider (resolve-provider agent)))
+    {:agent agent :provider provider :model (resolve-model agent provider)}))
+
+(defn validate-providers ()
+  ;; Startup check: an unknown provider value for any agent is fatal.
+  (for-each
+    (fn (agent)
+      (let ((p (resolve-provider agent)))
+        (when (= (get PROVIDERS p) nil)
+          (io/println-error (str "error: unknown provider \"" p "\" for " agent
+                                 " (expected openai or anthropic)"))
+          (exit 2))))
+    AGENT-KINDS))
+
+(defn strip-trailing-slash (s)
+  (if (string/ends-with? s "/")
+      (string/slice s 0 (- (string/length s) 1))
+      s))
+
+(defn provider-url (provider)
+  (let ((p (get PROVIDERS provider)))
+    (str (strip-trailing-slash (or (env-set (get p :base-var))
+                                   (get p :base-default)))
+         (get p :path))))
+
+(defn provider-key (provider)
+  ;; Read lazily at the first request, so --help / --resume replay need no key.
+  (let* ((var (get (get PROVIDERS provider) :key-var))
+         (k (env-set var)))
+    (when (= k nil)
+      (io/println-error (str "error: " var " is not set (needed by provider " provider ")"))
+      (exit 2))
+    k))
+
+(defn provider-headers (provider key)
+  (if (= provider "anthropic")
+      {"x-api-key" key
+       "anthropic-version" ANTHROPIC-VERSION
+       "content-type" "application/json"}
+      {"authorization" (str "Bearer " key)
+       "content-type" "application/json"}))
+
+;; ----- block predicates ------------------------------------------------------
+
+(defn block-type? (t) (fn (b) (= (get b :type) t)))
+(def text-block? (block-type? "text"))
+(def tool-use-block? (block-type? "tool_use"))
+(def tool-result-block? (block-type? "tool_result"))
+
+(defn clean-blocks (blocks)
+  ;; Providers reject empty text blocks; drop them before logging or sending.
+  (filter (fn (b) (not (and (text-block? b) (= (or (get b :text) "") ""))))
+          (or blocks (list))))
+
+(defn blocks-text (blocks)
+  (string/join (map (fn (b) (or (get b :text) "")) (filter text-block? blocks)) ""))
+
+;; ----- conversation from the session log -------------------------------------
+;; The JSONL file is the only source of truth: every turn re-reads it, keeps
+;; the entries that belong to this agent, and folds them into neutral
+;; {:role :content} messages (consecutive same-role messages merged). That is
+;; what makes `--resume` — including across providers — work for free.
+
+(defn read-session-entries ()
+  (if (or (= SESSION-PATH nil) (not (file/exists? SESSION-PATH)))
+      (list)
+      (filter (fn (e) (map? e))
+              (map (fn (line)
+                     (if (= (string/trim line) "")
+                         nil
+                         (try (json/decode line) (catch e nil))))
+                   (file/read-lines SESSION-PATH)))))
+
+(defn entry-message (e agent)
+  (let ((owner (get e :agent)))
+    (cond
+      ((not (or (= owner nil) (= owner agent))) nil)
+      ((= (get e :type) "message")
+       {:role (get e :role) :content (clean-blocks (get e :content))})
+      ((= (get e :type) "tool_result")
+       {:role "user"
+        :content (list {:type "tool_result"
+                        :tool_use_id (get e :call_id)
+                        :is_error (or (get e :is_error) false)
+                        :content (or (get e :content) "")})})
+      (else nil))))
+
+(defn conversation (agent)
+  (reverse
+    (foldl (fn (acc e)
+             (let ((m (entry-message e agent)))
+               (cond
+                 ((or (= m nil) (empty? (get m :content))) acc)
+                 ((and (not (empty? acc)) (= (get (first acc) :role) (get m :role)))
+                  (cons {:role (get m :role)
+                         :content (append (get (first acc) :content) (get m :content))}
+                        (rest acc)))
+                 (else (cons m acc)))))
+           (list)
+           (read-session-entries))))
+
+;; ----- wire format: anthropic ------------------------------------------------
+
+(defn anthropic-block (b)
+  (cond
+    ((text-block? b) {:type "text" :text (get b :text)})
+    ((tool-use-block? b)
+     {:type "tool_use" :id (get b :id) :name (get b :name) :input (or (get b :input) {})})
+    ((tool-result-block? b)
+     {:type "tool_result"
+      :tool_use_id (get b :tool_use_id)
+      :is_error (or (get b :is_error) false)
+      :content (get b :content)})
+    (else nil)))
+
+(defn anthropic-body (spec system msgs stream?)
+  (json/encode
+    {:model (get spec :model)
+     :max_tokens MAX-OUTPUT-TOKENS
+     :stream stream?
+     :system system
+     :tools TOOL-SCHEMAS
+     :messages (map (fn (m)
+                      {:role (get m :role)
+                       :content (filter (fn (b) (not (= b nil)))
+                                        (map anthropic-block (get m :content)))})
+                    msgs)}))
+
+;; ----- wire format: openai ---------------------------------------------------
+
+(defn stringify (v)
+  (if (string? v) v (json/encode v)))
+
+(defn openai-message (m)
+  ;; One neutral message → one or more Chat Completions messages.
+  (let* ((blocks (get m :content))
+         (text (blocks-text blocks)))
+    (if (= (get m :role) "assistant")
+        (let ((calls (map (fn (b)
+                            {:id (get b :id)
+                             :type "function"
+                             :function {:name (get b :name)
+                                        :arguments (json/encode (or (get b :input) {}))}})
+                          (filter tool-use-block? blocks))))
+          (list (if (empty? calls)
+                    {:role "assistant" :content text}
+                    {:role "assistant"
+                     :content (if (= text "") nil text)
+                     :tool_calls calls})))
+        (append (map (fn (b)
+                       {:role "tool"
+                        :tool_call_id (get b :tool_use_id)
+                        :content (stringify (get b :content))})
+                     (filter tool-result-block? blocks))
+                (if (= text "") (list) (list {:role "user" :content text}))))))
+
+(defn openai-tools ()
+  (map (fn (t)
+         {:type "function"
+          :function {:name (get t :name)
+                     :description (get t :description)
+                     :parameters (get t :input_schema)}})
+       TOOL-SCHEMAS))
+
+(defn reasoning-effort ()
+  ;; Unset → "none" (required for function tools on gpt-6-luna); set to "" →
+  ;; omit the field for servers that don't know it.
+  (let ((v (env "OPENAI_REASONING_EFFORT")))
+    (cond ((= v nil) "none")
+          ((= v "") nil)
+          (else v))))
+
+(defn openai-body (spec system msgs stream?)
+  (let* ((base {:model (get spec :model)
+                :stream stream?
+                :max_completion_tokens MAX-OUTPUT-TOKENS
+                :messages (cons {:role "system" :content system}
+                                (apply append (map openai-message msgs)))
+                :tools (openai-tools)})
+         (with-usage (if stream?
+                         (assoc base :stream_options {:include_usage true})
+                         base))
+         (effort (reasoning-effort)))
+    (json/encode (if (= effort nil)
+                     with-usage
+                     (assoc with-usage :reasoning_effort effort)))))
+
+;; ----- transport -------------------------------------------------------------
+
+(defn provider-post (spec system msgs stream?)
+  ;; → the http response map, or {:transport-error "<message>"}.
+  (let* ((provider (get spec :provider))
+         (key (provider-key provider))
+         (body (if (= provider "anthropic")
+                   (anthropic-body spec system msgs stream?)
+                   (openai-body spec system msgs stream?))))
+    (try (http/post (provider-url provider) body
+                    {:headers (provider-headers provider key)})
+         (catch e {:transport-error (get e :message)}))))
+
+(defn ok-status? (resp)
+  (let ((s (get resp :status)))
+    (and (not (= s nil)) (>= s 200) (< s 300))))
+
+(defn http-error-message (resp)
+  ;; Both providers wrap failures as {"error": {"message": …}}.
+  (let* ((body (or (get resp :body) ""))
+         (parsed (try (json/decode body) (catch e nil)))
+         (err (if (map? parsed) (get parsed :error) nil))
+         (msg (if (map? err) (get err :message) nil)))
+    (str "HTTP " (get resp :status) ": " (or msg body))))
+
+;; ----- SSE framing -----------------------------------------------------------
+;; Frames are separated by a blank line; a frame's `data:` lines carry the
+;; payload. `event:` lines are ignored — both formats repeat the event type
+;; inside the JSON.
+
+(defn sse-payloads (body)
+  (filter (fn (p) (not (= p nil)))
+          (map (fn (frame)
+                 (let ((data (filter (fn (l) (string/starts-with? l "data:"))
+                                     (string/split frame "\n"))))
+                   (if (empty? data)
+                       nil
+                       (string/join (map (fn (l) (string/trim (string/slice l 5))) data)
+                                    "\n"))))
+               (string/split (string/replace body "\r\n" "\n") "\n\n"))))
+
+(defn decode-or-nil (s)
+  (try (json/decode s) (catch e nil)))
+
+(defn emit-text (text)
+  (when (not (= text "")) (display text)))
+
+(defn parse-tool-input (s)
+  (let ((v (if (or (= s nil) (= s "")) {} (decode-or-nil s))))
+    (if (map? v) v {})))
+
+;; ----- SSE walker: openai ----------------------------------------------------
+
+(def OPENAI-INITIAL
+  {:text "" :calls {} :order (list) :finish nil :usage nil :error nil})
+
+(defn openai-merge-call (state tc)
+  ;; tool_calls deltas are keyed by :index; the first carries id + name, the
+  ;; rest carry argument fragments.
+  (let* ((idx (or (get tc :index) 0))
+         (calls (get state :calls))
+         (fresh? (= (get calls idx) nil))
+         (fnc (or (get tc :function) {}))
+         (cur (if fresh?
+                  {:id (or (get tc :id) "") :name (or (get fnc :name) "") :args ""}
+                  (get calls idx)))
+         (cur2 (assoc cur :args (str (get cur :args) (or (get fnc :arguments) "")))))
+    (assoc (assoc state :calls (assoc calls idx cur2))
+           :order (if fresh? (append (get state :order) (list idx)) (get state :order)))))
+
+(defn openai-usage (u)
+  (let ((details (get u :prompt_tokens_details)))
+    {:in (or (get u :prompt_tokens) 0)
+     :out (or (get u :completion_tokens) 0)
+     :cache_read (or (if (map? details) (get details :cached_tokens) nil) 0)}))
+
+(defn openai-chunk (state payload)
+  (let ((chunk (if (= payload "[DONE]") nil (decode-or-nil payload))))
+    (cond
+      ((not (map? chunk)) state)
+      ((map? (get chunk :error))
+       (assoc state :error (or (get (get chunk :error) :message) payload)))
+      (else
+       (let* ((u (get chunk :usage))
+              (s1 (if (map? u) (assoc state :usage (openai-usage u)) state))
+              (choices (or (get chunk :choices) (list)))
+              (choice (if (empty? choices) nil (first choices))))
+         (if (= choice nil)
+             s1
+             (let* ((delta (or (get choice :delta) {}))
+                    (content (get delta :content))
+                    (s2 (if (and (string? content) (not (= content "")))
+                            (begin (emit-text content)
+                                   (assoc s1 :text (str (get s1 :text) content)))
+                            s1))
+                    (s3 (foldl openai-merge-call s2 (or (get delta :tool_calls) (list))))
+                    (fr (get choice :finish_reason)))
+               (if (= fr nil) s3 (assoc s3 :finish fr)))))))))
+
+(defn openai-stop-reason (finish)
+  (cond ((= finish "stop") "end_turn")
+        ((= finish "tool_calls") "tool_use")
+        ((= finish "length") "max_tokens")
+        (else "end_turn")))
+
+(defn openai-turn (body)
+  (let* ((s (foldl openai-chunk OPENAI-INITIAL (sse-payloads body)))
+         (text (get s :text))
+         (calls (get s :calls)))
+    {:content (append (if (= text "") (list) (list {:type "text" :text text}))
+                      (map (fn (idx)
+                             (let ((c (get calls idx)))
+                               {:type "tool_use"
+                                :id (get c :id)
+                                :name (get c :name)
+                                :input (parse-tool-input (get c :args))}))
+                           (get s :order)))
+     :stop-reason (openai-stop-reason (get s :finish))
+     :usage (or (get s :usage) {:in 0 :out 0 :cache_read 0})
+     :text text
+     :error (get s :error)}))
+
+;; ----- SSE walker: anthropic -------------------------------------------------
+
+(def ANTHROPIC-INITIAL
+  {:blocks {} :order (list) :in 0 :out 0 :cache_read 0 :stop nil :text "" :error nil})
+
+(defn anthropic-event (state payload)
+  (let* ((evt (decode-or-nil payload))
+         (etype (if (map? evt) (get evt :type) nil))
+         (blocks (get state :blocks)))
+    (cond
+      ((= etype "message_start")
+       (let ((u (or (get (or (get evt :message) {}) :usage) {})))
+         (assoc (assoc state :in (or (get u :input_tokens) 0))
+                :cache_read (or (get u :cache_read_input_tokens) 0))))
+
+      ((= etype "content_block_start")
+       (let* ((idx (get evt :index))
+              (cb (or (get evt :content_block) {}))
+              (block (if (= (get cb :type) "tool_use")
+                         {:type "tool_use" :id (get cb :id) :name (get cb :name) :json ""}
+                         {:type "text" :text ""})))
+         (assoc (assoc state :blocks (assoc blocks idx block))
+                :order (append (get state :order) (list idx)))))
+
+      ((= etype "content_block_delta")
+       (let* ((idx (get evt :index))
+              (delta (or (get evt :delta) {}))
+              (block (get blocks idx)))
+         (cond
+           ((= block nil) state)
+           ((= (get delta :type) "text_delta")
+            (let ((t (or (get delta :text) "")))
+              (emit-text t)
+              (assoc (assoc state :blocks (assoc blocks idx (assoc block :text (str (get block :text) t))))
+                     :text (str (get state :text) t))))
+           ((= (get delta :type) "input_json_delta")
+            (assoc state :blocks
+                   (assoc blocks idx (assoc block :json (str (get block :json)
+                                                             (or (get delta :partial_json) ""))))))
+           (else state))))
+
+      ((= etype "message_delta")
+       (let* ((sr (get (or (get evt :delta) {}) :stop_reason))
+              (out (get (or (get evt :usage) {}) :output_tokens))
+              (s1 (if (= sr nil) state (assoc state :stop sr))))
+         (if (= out nil) s1 (assoc s1 :out out))))
+
+      ((= etype "error")
+       (assoc state :error (or (get (or (get evt :error) {}) :message) payload)))
+
+      (else state))))
+
+(defn anthropic-turn (body)
+  (let* ((s (foldl anthropic-event ANTHROPIC-INITIAL (sse-payloads body)))
+         (blocks (get s :blocks)))
+    {:content (clean-blocks
+                (map (fn (idx)
+                       (let ((b (get blocks idx)))
+                         (if (= (get b :type) "tool_use")
+                             {:type "tool_use" :id (get b :id) :name (get b :name)
+                              :input (parse-tool-input (get b :json))}
+                             {:type "text" :text (get b :text)})))
+                     (get s :order)))
+     :stop-reason (or (get s :stop) "end_turn")
+     :usage {:in (get s :in) :out (get s :out) :cache_read (get s :cache_read)}
+     :text (get s :text)
+     :error (get s :error)}))
+
+;; ----------------------------------------------------------------------------
+;; Agent loop.
+;;
+;; Each step: rebuild the conversation from the log → POST in the agent's
+;; wire format → fold the SSE body into a turn → log the assistant message →
+;; run any tool_use blocks (logging tool_use + tool_result) → repeat. Returns
+;; {:ok bool :turns n :tools n :in n :out n}; callers decide exit codes, so a
+;; provider error in the REPL returns to the prompt instead of exiting.
+;; ----------------------------------------------------------------------------
 
 (def CODER-SYSTEM-PROMPT
   (str "You are the coder — tinyagent's default agent. "
@@ -1075,177 +1194,7 @@
        "- When the task is done, reply with a short confirmation — do not repeat tool output.\n"
        "- Destructive operations (rm -rf, mass deletions, force-pushes) must be deliberate.\n"))
 
-;; ----- content-blocks accumulator -------------------------------------------
-;; Keyed by integer index. Each value is a map:
-;;   text block:     {:type "text" :text "..."}
-;;   tool_use block: {:type "tool_use" :id "toolu_..." :name "write"
-;;                    :json "..."   ;; accumulated partial_json string
-;;                    :input {...}} ;; filled in when the block stops
-;;
-;; We render text deltas inline as they arrive (UX); tool_use JSON is
-;; accumulated silently and then reported once the block completes.
-
-(def INITIAL-AGENT-STREAM-STATE
-  {:blocks {}            ;; idx -> block map
-   :block-order (list)   ;; indices in the order they were seen
-   :input-tokens 0
-   :output-tokens 0
-   :stop-reason nil
-   :text-out ""})        ;; concatenated text across all text blocks
-
-(defn agent-handle-event (state payload render-text?)
-  (let ((evt (json/decode payload)))
-    (if (= evt nil)
-        state
-        (let ((etype (get evt :type)))
-          (cond
-            ((= etype "message_start")
-             (let ((msg (get evt :message)))
-               (if (= msg nil)
-                   state
-                   (let ((usage (get msg :usage)))
-                     (if (= usage nil)
-                         state
-                         (assoc state :input-tokens
-                                (or (get usage :input_tokens) 0)))))))
-
-            ((= etype "content_block_start")
-             (let* ((idx (get evt :index))
-                    (cb  (get evt :content_block))
-                    (btype (if (= cb nil) "text" (get cb :type))))
-               (cond
-                 ((= btype "tool_use")
-                  (let ((block {:type "tool_use"
-                                :id (get cb :id)
-                                :name (get cb :name)
-                                :json ""
-                                :input {}}))
-                    (assoc (assoc state :blocks (assoc (get state :blocks) idx block))
-                           :block-order
-                           (append (get state :block-order) (list idx)))))
-                 (else
-                  (let ((block {:type "text" :text ""}))
-                    (assoc (assoc state :blocks (assoc (get state :blocks) idx block))
-                           :block-order
-                           (append (get state :block-order) (list idx))))))))
-
-            ((= etype "content_block_delta")
-             (let* ((idx (get evt :index))
-                    (delta (get evt :delta))
-                    (dtype (if (= delta nil) "" (get delta :type)))
-                    (blocks (get state :blocks))
-                    (block  (get blocks idx)))
-               (cond
-                 ((= dtype "text_delta")
-                  (let* ((text (or (get delta :text) ""))
-                         (updated (assoc block :text (str (or (get block :text) "") text))))
-                    (when render-text? (display text))
-                    (assoc (assoc state :blocks (assoc blocks idx updated))
-                           :text-out (str (get state :text-out) text))))
-                 ((= dtype "input_json_delta")
-                  (let* ((pj (or (get delta :partial_json) ""))
-                         (updated (assoc block :json (str (or (get block :json) "") pj))))
-                    (assoc state :blocks (assoc blocks idx updated))))
-                 (else state))))
-
-            ((= etype "content_block_stop")
-             (let* ((idx (get evt :index))
-                    (blocks (get state :blocks))
-                    (block  (get blocks idx)))
-               (cond
-                 ((= block nil) state)
-                 ((= (get block :type) "tool_use")
-                  (let* ((js (or (get block :json) ""))
-                         (parsed (if (= js "")
-                                     {}
-                                     (try (json/decode js)
-                                          (catch e nil))))
-                         (input (if (= parsed nil) {} parsed))
-                         (updated (assoc block :input input)))
-                    (assoc state :blocks (assoc blocks idx updated))))
-                 (else state))))
-
-            ((= etype "message_delta")
-             (let* ((delta (get evt :delta))
-                    (usage (get evt :usage))
-                    (sr (if (= delta nil) nil (get delta :stop_reason)))
-                    (out (if (= usage nil) nil (get usage :output_tokens)))
-                    (s1 (if (= sr nil) state (assoc state :stop-reason sr)))
-                    (s2 (if (= out nil) s1  (assoc s1 :output-tokens out))))
-               s2))
-
-            ((= etype "message_stop") state)
-
-            (else state))))))
-
-(defn walk-agent-sse (events state render-text?)
-  (cond
-    ((= (length events) 0) state)
-    (else
-     (let ((event-block (nth events 0))
-           (rest-events (rest events)))
-       (let ((payload (sse-event-data event-block)))
-         (if (= payload nil)
-             (walk-agent-sse rest-events state render-text?)
-             (walk-agent-sse rest-events
-                             (agent-handle-event state payload render-text?)
-                             render-text?)))))))
-
-;; ----- assistant content blocks in order ------------------------------------
-;; Reconstructs an in-order list of {:type :text|:tool_use ...} content blocks
-;; from the accumulator state, ready to ship back to Anthropic as part of the
-;; assistant message on the next turn.
-
-(defn blocks-in-order (state)
-  (blocks-in-order-loop (get state :block-order) (get state :blocks) (list)))
-
-(defn blocks-in-order-loop (order blocks acc)
-  (cond
-    ((= (length order) 0) acc)
-    (else
-     (let ((idx (nth order 0))
-           (block (get blocks (nth order 0))))
-       (blocks-in-order-loop (rest order) blocks (append acc (list block)))))))
-
-(defn assistant-content-for-request (state)
-  ;; Turn our internal block maps into the Anthropic request shape:
-  ;; drop :json (internal accumulator), keep :type :text for text blocks and
-  ;; {:type :id :name :input} for tool_use blocks.
-  (assistant-content-loop (blocks-in-order state) (list)))
-
-(defn assistant-content-loop (blocks acc)
-  (cond
-    ((= (length blocks) 0) acc)
-    (else
-     (let* ((b (nth blocks 0))
-            (cleaned (cond
-                       ((= (get b :type) "tool_use")
-                        {:type "tool_use"
-                         :id (get b :id)
-                         :name (get b :name)
-                         :input (get b :input)})
-                       (else
-                        {:type "text" :text (or (get b :text) "")}))))
-       (assistant-content-loop (rest blocks) (append acc (list cleaned)))))))
-
-(defn tool-use-blocks (state)
-  (filter-tool-use (blocks-in-order state) (list)))
-
-(defn filter-tool-use (blocks acc)
-  (cond
-    ((= (length blocks) 0) acc)
-    ((= (get (nth blocks 0) :type) "tool_use")
-     (filter-tool-use (rest blocks) (append acc (list (nth blocks 0)))))
-    (else (filter-tool-use (rest blocks) acc))))
-
-;; ----- tool_result entry render + JSONL log ---------------------------------
-
-(def TOOL-RESULT-CONTENT-HEAD 2048)  ;; bytes of tool output to keep in JSONL
-
-(defn tool-result-head (s)
-  (if (> (string/length s) TOOL-RESULT-CONTENT-HEAD)
-      (string/take s TOOL-RESULT-CONTENT-HEAD)
-      s))
+(defn system-prompt (agent) CODER-SYSTEM-PROMPT)
 
 (defn log-tool-use (call-id name input agent)
   (append-entry {:type "tool_use"
@@ -1257,196 +1206,128 @@
                  :input input}))
 
 (defn log-tool-result (call-id result agent)
-  (let* ((content (get result :content))
-         (head (tool-result-head (or content ""))))
-    (append-entry {:type "tool_result"
+  ;; The full (already capped) tool output is logged: the log is what the
+  ;; next request is built from, so it must hold what the model saw.
+  (append-entry {:type "tool_result"
+                 :id (entry-id)
+                 :ts (iso-now)
+                 :call_id call-id
+                 :agent agent
+                 :is_error (or (get result :is_error) false)
+                 :content (or (get result :content) "")
+                 :original_bytes (or (get result :original_bytes) 0)
+                 :truncated (or (get result :truncated) false)}))
+
+(defn log-assistant-turn (turn agent)
+  (let ((usage (get turn :usage)))
+    (append-entry {:type "message"
                    :id (entry-id)
                    :ts (iso-now)
-                   :call_id call-id
+                   :role "assistant"
                    :agent agent
-                   :is_error (or (get result :is_error) false)
-                   :content head
-                   :original_bytes (or (get result :original_bytes) 0)
-                   :truncated (or (get result :truncated) false)})))
-
-(defn log-assistant-with-blocks (content-blocks agent model usage stop-reason)
-  ;; Assistant message log entry that captures the full content list
-  ;; (including tool_use blocks as nested maps).
-  (let ((base {:type "message"
-               :id (entry-id)
-               :ts (iso-now)
-               :role "assistant"
-               :agent agent
-               :content content-blocks
-               :stop_reason stop-reason}))
-    (append-entry (if (= usage nil) base (assoc base :usage usage)))
-    (when (not (= usage nil))
-      (set! SESSION-TOKENS-IN   (+ SESSION-TOKENS-IN   (or (get usage :in) 0)))
-      (set! SESSION-TOKENS-OUT  (+ SESSION-TOKENS-OUT  (or (get usage :out) 0)))
-      (set! SESSION-TOKENS-CACHE-READ
-            (+ SESSION-TOKENS-CACHE-READ (or (get usage :cache_read) 0))))))
-
-;; ----- tool input renderer (for the `[tool] name(args)` line) ---------------
+                   :content (get turn :content)
+                   :usage usage
+                   :stop_reason (get turn :stop-reason)})
+    (set! SESSION-TOKENS-IN (+ SESSION-TOKENS-IN (get usage :in)))
+    (set! SESSION-TOKENS-OUT (+ SESSION-TOKENS-OUT (get usage :out)))
+    (set! SESSION-TOKENS-CACHE-READ (+ SESSION-TOKENS-CACHE-READ (get usage :cache_read)))))
 
 (defn render-tool-arg-sample (input)
-  ;; Tiny best-effort: encode input, clip to 60 chars, strip outer braces.
-  (let* ((raw (json/encode input))
-         (trimmed (if (> (string/length raw) 80)
-                      (str (string/take raw 77) "...")
-                      raw)))
-    trimmed))
+  (let ((raw (json/encode input)))
+    (if (> (string/length raw) 80) (str (string/take raw 77) "...") raw)))
 
-;; ----- request builder ------------------------------------------------------
+(defn run-tool-use (tu agent tui?)
+  (let* ((name (get tu :name))
+         (input (or (get tu :input) {}))
+         (marker (str "  ∘ " name "(" (render-tool-arg-sample input) ")")))
+    (display (if tui? (dim marker) marker))
+    (newline)
+    (log-tool-use (get tu :id) name input agent)
+    (log-tool-result (get tu :id) (dispatch-tool name input) agent)))
 
-(defn agent-request-body (messages)
-  (json/encode {:model AGENT-MODEL
-                :max_tokens AGENT-MAX-TOKENS
-                :stream true
-                :system CODER-SYSTEM-PROMPT
-                :tools TOOL-SCHEMAS
-                :messages messages}))
+(defn print-error (msg)
+  (io/println-error (str "error: " msg)))
 
-(defn agent-post (messages api-key)
-  (http/post ANTHROPIC-URL
-             (agent-request-body messages)
-             {:headers (anthropic-headers api-key)}))
+(defn run-agent-loop (spec tui?)
+  (run-agent-step spec tui? {:turns 0 :tools 0 :in 0 :out 0}))
 
-;; ----- tool execution + tool_result assembly -------------------------------
+(defn run-agent-step (spec tui? totals)
+  (if (>= (get totals :turns) AGENT-MAX-TURNS)
+      (begin (print-error (str "hit max turns (" AGENT-MAX-TURNS ")"))
+             (assoc totals :ok false))
+      (let* ((agent (get spec :agent))
+             (resp (provider-post spec (system-prompt agent) (conversation agent) true)))
+        (cond
+          ((get resp :transport-error)
+           (print-error (get resp :transport-error))
+           (assoc totals :ok false))
+          ((not (ok-status? resp))
+           (print-error (http-error-message resp))
+           (assoc totals :ok false))
+          (else
+           (let* ((turn (if (= (get spec :provider) "anthropic")
+                            (anthropic-turn (get resp :body))
+                            (openai-turn (get resp :body))))
+                  (tool-uses (filter tool-use-block? (get turn :content)))
+                  (after {:turns (+ (get totals :turns) 1)
+                         :tools (+ (get totals :tools) (length tool-uses))
+                         :in (+ (get totals :in) (get (get turn :usage) :in))
+                         :out (+ (get totals :out) (get (get turn :usage) :out))}))
+             (when (not (= (get turn :text) "")) (newline))
+             (cond
+               ((get turn :error)
+                (print-error (get turn :error))
+                (assoc after :ok false))
+               (else
+                (log-assistant-turn turn agent)
+                (cond
+                  ;; Run tools whenever the turn holds tool_use blocks, even if
+                  ;; a server reported finish_reason "stop": every logged
+                  ;; tool_use must get its tool_result or the next request 400s.
+                  ((not (empty? tool-uses))
+                   (for-each (fn (tu) (run-tool-use tu agent tui?)) tool-uses)
+                   (run-agent-step spec tui? after))
+                  (else
+                   (assoc (assoc after :stop-reason (get turn :stop-reason))
+                          :ok (= (get turn :stop-reason) "end_turn"))))))))))))
 
-(defn execute-tool-uses (tool-use-list agent to-stderr? scrollback?)
-  ;; Returns a list of tool_result content blocks in the same order. Also
-  ;; renders per-tool feedback and logs tool_use + tool_result JSONL entries.
-  (execute-tool-uses-loop tool-use-list agent to-stderr? scrollback? (list) 0))
+;; ----- `--debug-prompt`: one non-streaming request, raw JSON to stderr --------
 
-(defn execute-tool-uses-loop (tus agent to-stderr? scrollback? acc n)
-  (cond
-    ((= (length tus) 0) (list acc n))
-    (else
-     (let* ((tu (nth tus 0))
-            (call-id (get tu :id))
-            (name (get tu :name))
-            (input (get tu :input))
-            (sample (render-tool-arg-sample input))
-            (marker (str "[tool] " name "(" sample ")")))
-       ;; Render tool-call marker
-       (cond
-         (to-stderr? (io/println-error marker))
-         (scrollback? (display (dim (str "  \u2218 " name "(" sample ")"))) (newline))
-         (else nil))
-       ;; Log tool_use entry
-       (log-tool-use call-id name input agent)
-       ;; Execute
-       (let* ((result (dispatch-tool name input))
-              (content (or (get result :content) ""))
-              (is-err (or (get result :is_error) false))
-              (result-block {:type "tool_result"
-                             :tool_use_id call-id
-                             :is_error is-err
-                             :content content}))
-         ;; Log tool_result
-         (log-tool-result call-id result agent)
-         (execute-tool-uses-loop (rest tus) agent to-stderr? scrollback?
-                                 (append acc (list result-block))
-                                 (+ n 1)))))))
-
-;; ----- the loop itself ------------------------------------------------------
-
-(defn run-agent-loop (user-text agent to-stderr? scrollback? emit-usage?)
-  ;; Executes the full multi-turn loop, returns final-text.
-  (let ((api-key (env "ANTHROPIC_API_KEY")))
+(defn debug-prompt (prompt)
+  (let* ((spec (agent-spec "coder"))
+         (msgs (list {:role "user" :content (list {:type "text" :text prompt})}))
+         (resp (provider-post spec (system-prompt "coder") msgs false)))
     (cond
-      ((or (= api-key nil) (= api-key ""))
-       (io/println-error "error: ANTHROPIC_API_KEY not set")
-       (exit 2))
+      ((get resp :transport-error)
+       (print-error (get resp :transport-error))
+       (exit 1))
+      ((ok-status? resp)
+       (io/println-error (get resp :body))
+       (exit 0))
       (else
-       (let* ((initial-messages (list {:role "user" :content user-text})))
-         (run-agent-loop-step initial-messages api-key agent
-                              to-stderr? scrollback? emit-usage?
-                              0 0 0 0))))))
+       (print-error (str "HTTP " (get resp :status)))
+       (io/println-error (get resp :body))
+       (exit 1)))))
 
-(defn run-agent-loop-step (messages api-key agent
-                           to-stderr? scrollback? emit-usage?
-                           turn total-in total-out total-tools)
-  (cond
-    ((>= turn AGENT-MAX-TURNS)
-     (let ((marker (str "[agent] hit max turns (" AGENT-MAX-TURNS ") — stopping")))
-       (cond
-         (to-stderr? (io/println-error marker))
-         (else (display (dim marker)) (newline))))
-     (when emit-usage?
-       (io/println-error (str "[usage] input=" total-in
-                              " output=" total-out
-                              " turns=" turn
-                              " tool_calls=" total-tools)))
-     "")
-    (else
-     (let ((resp (agent-post messages api-key)))
-       (let ((status (get resp :status))
-             (body   (get resp :body)))
-         (cond
-           ((not (and (>= status 200) (< status 300)))
-            (io/println-error (str "error: HTTP " status))
-            (io/println-error body)
-            (exit 1))
-           (else
-            (let* ((events (parse-sse-events body))
-                   (final-state (walk-agent-sse events INITIAL-AGENT-STREAM-STATE true))
-                   (stop-reason (or (get final-state :stop-reason) "end_turn"))
-                   (in-toks (get final-state :input-tokens))
-                   (out-toks (get final-state :output-tokens))
-                   (asst-content (assistant-content-for-request final-state))
-                   (usage-map {:in in-toks :out out-toks :cache_read 0}))
-              ;; Terminate the assistant's text line if any was rendered.
-              (when (> (string/length (get final-state :text-out)) 0)
-                (newline))
-              ;; Log assistant message with full content blocks.
-              (log-assistant-with-blocks asst-content agent AGENT-MODEL
-                                         usage-map stop-reason)
-              (cond
-                ((= stop-reason "tool_use")
-                 (let* ((tus (tool-use-blocks final-state))
-                        (tr-pair (execute-tool-uses tus agent to-stderr? scrollback?))
-                        (tool-results (nth tr-pair 0))
-                        (n-tools (nth tr-pair 1))
-                        (asst-msg {:role "assistant" :content asst-content})
-                        (tool-msg {:role "user" :content tool-results})
-                        (next-messages (append messages (list asst-msg tool-msg))))
-                   (run-agent-loop-step next-messages api-key agent
-                                        to-stderr? scrollback? emit-usage?
-                                        (+ turn 1)
-                                        (+ total-in in-toks)
-                                        (+ total-out out-toks)
-                                        (+ total-tools n-tools))))
-                (else
-                 (when emit-usage?
-                   (io/println-error (str "[usage] input=" (+ total-in in-toks)
-                                          " output=" (+ total-out out-toks)
-                                          " turns=" (+ turn 1)
-                                          " tool_calls=" total-tools)))
-                 (get final-state :text-out)))))))))))
+;; ----- `--prompt`: one headless user turn through the full loop -------------
 
-;; ----- `--agent-prompt` headless entrypoint ---------------------------------
-
-(defn agent-prompt (prompt)
-  (open-new-session "coder" AGENT-MODEL)
-  (log-user-message prompt "coder")
-  ;; Fire the loop — text to stdout, [tool] to stderr, [usage] to stderr.
-  (run-agent-loop prompt "coder" true false true)
-  (close-session)
-  (exit 0))
-
-;; ----------------------------------------------------------------------------
-;; TUI streaming — replaced by the agent loop. `llm/stream` was the step-3
-;; path but it can't see tool_use blocks or stop_reason, so we swap it for
-;; the HTTP-buffered loop. Tradeoff: tokens arrive in bulk after each turn's
-;; HTTP POST completes (the `http/post` buffers, per step-3 finding); there
-;; is no per-chunk render. We keep the inline text-delta loop (render-text?
-;; true), which fires once the body is parsed — so text still appears BEFORE
-;; any tool-call marker for that same turn.
-;; ----------------------------------------------------------------------------
+(defn headless-prompt (prompt agent)
+  (let ((spec (agent-spec agent)))
+    (when (= SESSION-ID nil)
+      (open-new-session agent (get spec :model)))
+    (io/println-error (str "session: " SESSION-PATH))
+    (log-user-message prompt agent)
+    (let ((result (run-agent-loop spec false)))
+      (close-session)
+      (io/println-error (str "[usage] " (get spec :provider) "/" (get spec :model)
+                             " input=" (get result :in)
+                             " output=" (get result :out)
+                             " turns=" (get result :turns)
+                             " tool_calls=" (get result :tools)))
+      (exit (if (get result :ok) 0 1)))))
 
 (defn tui-run-agent (prompt)
-  (run-agent-loop prompt "coder" false true false))
+  (run-agent-loop (agent-spec SESSION-LAST-AGENT) true))
 
 ;; ----------------------------------------------------------------------------
 ;; argv parsing. `(sys/args)` returns the full argv including the binary's
@@ -1476,47 +1357,57 @@
 ;; Main dispatch.
 ;; ----------------------------------------------------------------------------
 
+;; Only the coder agent is wired today (explorer + planner arrive with spec
+;; steps 7–8); resolution above is already per-agent.
+(def WIRED-AGENTS (list "coder"))
+
+(defn pick-agent (requested)
+  (let ((agent (if (or (= requested nil) (= requested "")) "coder" requested)))
+    (when (not (any? (fn (a) (= a agent)) WIRED-AGENTS))
+      (io/println-error (str "error: agent \"" agent "\" is not implemented in tinyagent-sema yet (only: coder)"))
+      (exit 2))
+    agent))
+
 (defn run-tui ()
   (let ((size (parse-size)))
     (let ((cols (nth size 0))
           (interactive? (sys/interactive?)))
       (when (= SESSION-ID nil)
-        (open-new-session "coder" STREAM-MODEL))
-      (welcome INITIAL-STATUS cols)
-      (display (dim (str "  session: " SESSION-ID))) (newline)
-      (let ((result (read-submit-loop INITIAL-STATUS interactive?)))
-        (close-session)
-        (exit 0)))))
+        (open-new-session SESSION-LAST-AGENT (get (agent-spec SESSION-LAST-AGENT) :model)))
+      (welcome cols)
+      (display (dim (str "  session: " SESSION-PATH))) (newline)
+      (read-submit-loop interactive?)
+      (close-session)
+      (exit 0))))
 
-(defn run-resume (id-or-last)
-  ;; Resolve "last" → newest session id. Then replay and hand off to the TUI
-  ;; in append mode.
-  (let ((resolved (cond
-                    ((= id-or-last "last") (find-last-session-id))
-                    (else id-or-last))))
-    (cond
-      ((= resolved nil)
-       (io/println-error "error: no sessions to resume")
-       (exit 1))
-      (else
-       (reopen-session resolved)
-       (replay-session resolved)
-       (run-tui)))))
+(defn resolve-session-id (id-or-last)
+  (let ((resolved (if (= id-or-last "last") (find-last-session-id) id-or-last)))
+    (when (or (= resolved nil)
+              (not (file/exists? (str (sessions-dir) "/" resolved ".jsonl"))))
+      (io/println-error (str "error: no session to resume: " id-or-last))
+      (exit 1))
+    resolved))
 
 (defn main ()
-  (let ((args (sys/args)))
-    (let ((debug-p   (find-flag-value args "--debug-prompt"))
-          (stream-p  (find-flag-value args "--stream-prompt"))
-          (agent-p   (find-flag-value args "--agent-prompt"))
-          (resume-p  (find-flag-value args "--resume"))
-          (tool-test (find-flag-two-values args "--tool-test")))
-      (cond
-        ((not (= tool-test nil))
-         (run-tool-test (nth tool-test 0) (nth tool-test 1)))
-        ((not (= resume-p nil)) (run-resume resume-p))
-        ((not (= agent-p  nil)) (agent-prompt  agent-p))
-        ((not (= stream-p nil)) (stream-prompt stream-p))
-        ((not (= debug-p  nil)) (debug-prompt  debug-p))
-        (else (run-tui))))))
+  (let* ((args (sys/args))
+         (debug-p   (find-flag-value args "--debug-prompt"))
+         ;; `--agent-prompt` is the pre-2026-11-30 spelling, kept as an alias.
+         (prompt-p  (or (find-flag-value args "--prompt")
+                        (find-flag-value args "--agent-prompt")))
+         (resume-p  (find-flag-value args "--resume"))
+         (tool-test (find-flag-two-values args "--tool-test")))
+    (when (not (= tool-test nil))
+      (run-tool-test (nth tool-test 0) (nth tool-test 1)))
+    (validate-providers)
+    (set! SESSION-LAST-AGENT (pick-agent (find-flag-value args "--agent")))
+    (when (not (= resume-p nil))
+      (reopen-session (resolve-session-id resume-p)))
+    (cond
+      ((not (= debug-p nil)) (debug-prompt debug-p))
+      ((not (= prompt-p nil)) (headless-prompt prompt-p SESSION-LAST-AGENT))
+      ((not (= resume-p nil))
+       (replay-session SESSION-ID)
+       (run-tui))
+      (else (run-tui)))))
 
 (main)

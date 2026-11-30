@@ -363,6 +363,57 @@ Regression: `--stream-prompt "say OK"` still prints `[user] say OK\nOK\n[usage] 
 
 ### Step 6: Agent loop (tool_use → execute → continue)
 
-### Step 7: Second agent (Groq explorer) + delegate
+### Step 7: Second wire format + delegate
 
 ### Step 8: read_history + safe buffer + planner
+
+### 2026-11-30: Providers rework (spec: two wire formats, `--prompt`)
+
+The spec replaced the Anthropic-coder / Groq-explorer split with two wire formats, `openai` (default) and `anthropic`, resolved per agent from the environment. The track spoke only Anthropic, so this was mostly a rewrite of the provider half of `src/main.sema`. Steps 7–8 (delegate, explorer, planner, `read_history`) stay out of scope.
+
+**What changed**
+
+- `PROVIDERS` is a two-row table (key var, base-URL var + default, path, per-agent default models). `agent-spec` resolves `{:agent :provider :model}`; `validate-providers` rejects an unknown provider for any of the three agents at startup (exit 2). `provider-key` reads the key only at the first request (exit 2, names the variable).
+- One request builder and one SSE walker per format. Both walkers fold into the same neutral turn record (`:content` as Anthropic-shaped blocks, `:stop-reason`, `:usage {:in :out :cache_read}`), so the loop has no provider branches except picking the walker.
+- **The JSONL log is now the conversation.** Before, the loop kept messages in memory, and the REPL started each Enter with a fresh one-message conversation, so the model forgot earlier turns. `--resume` replayed scrollback without giving the model any history. Now every step re-reads the session file, keeps the active agent's entries, merges consecutive same-role messages and converts them to the active wire format. Resume works, across providers in both directions. Tool results are logged in full instead of the old 2048-char head, because the log is now what the next request is built from.
+- `--prompt` replaces `--agent-prompt` (kept as an alias). `--resume <id> --prompt "<text>"` runs one headless turn on an existing session. Tool markers moved from stderr to stdout (`  ∘ name(args)`), `session: <path>` goes to stderr.
+- Provider errors in the loop return a result instead of calling `exit`, so the REPL prints `error: HTTP 404: <error.message>` and returns to the prompt. Headless maps the result to exit 0/1.
+- Removed: `--stream-prompt` (Anthropic-only step-3 path, now covered by `--prompt`), the dead `llm/stream` REPL path, the hardcoded `claude-opus-4-*` constants, the `GROQ_API_KEY` mention. Max turns per user turn went from 10 to 50.
+- The status line is now derived on each redraw: `<cwd> · <agent> · <model> · <used>/<budget>`, budget from `TINYAGENT_CONTEXT_WINDOW`.
+
+**Why not sema's `llm/chat`** (sema 2.0's `sema-llm` OpenAI client, read in source): it does know `reasoning_effort` and `max_completion_tokens`, but chooses them by sniffing the base URL. Only `api.openai.com` / Azure URLs get `max_completion_tokens`, everything else gets `max_tokens`, and it retries with a different `reasoning_effort` when it sees certain 400s. It also owns the tool loop and its own message shape. The spec wants a fixed body (`max_completion_tokens` always, `reasoning_effort` exactly as configured) and a provider-neutral log the loop can rebuild requests from. Raw `http/post` + `json/encode` is about 100 lines per format and does exactly that.
+
+**Sema 2.0 surprises**
+
+- The toolchain on this machine is now sema 2.0.0. The 1.13 code built unchanged.
+- `io/read-line` now returns `nil` on EOF (1.13 returned `""`). The REPL crashed on `string/starts-with?` with `nil` until the EOF check accepted both.
+- `http/post` still buffers the whole body. `json/decode` still raises on non-JSON (`data: [DONE]` is filtered before decoding).
+- Lists from `json/decode` work with `map` / `filter` / `foldl` / `first` / `empty?`, so this rewrite uses them instead of the hand-rolled recursive loops from steps 3–6.
+
+**Smoke test (real APIs, headless, fresh dirs under the session scratchpad)**
+
+```
+A  --debug-prompt "hello"                                  exit 0
+   {"model":"gpt-6-luna","object":"chat.completion","finish":"stop","content":"Hello! What can I help you with?","usage":525}
+B  --prompt "Create hello.txt containing exactly: hi. Then read it back and confirm."   exit 0
+     ∘ write({"content":"hi","path":"hello.txt"})
+     ∘ read({"path":"hello.txt"})
+   [usage] openai/gpt-6-luna input=1683 output=58 turns=3 tool_calls=2      hello.txt == "hi"
+E  B with TINYAGENT_PROVIDER=anthropic TINYAGENT_MODEL=claude-haiku-5-5     exit 0
+   [usage] anthropic/claude-haiku-5-5 input=3834 output=168 turns=3 tool_calls=2   hello.txt == "hi"
+   tool_use call_ids: toolu_01DF…, toolu_01Fp…
+G  A with OPENAI_BASE_URL=https://api.openai.com/v1/       exit 0, same gpt-6-luna JSON
+H  env -u OPENAI_API_KEY … --prompt hi                     exit 2
+   error: OPENAI_API_KEY is not set (needed by provider openai)
+R1 --resume <B session> --prompt "which two tools…?" on anthropic/claude-haiku-5-5   "write, then read."  exit 0
+R2 --resume <E session> --prompt "which two tools…?" on openai/gpt-6-luna            "write, then read."  exit 0
+```
+
+`OPENAI_REASONING_EFFORT= --debug-prompt hi` returns OpenAI's 400 ("Function tools with reasoning_effort are not supported for gpt-6-luna…"), which confirms the field is omitted when the variable is empty. A bogus `TINYAGENT_MODEL` in the REPL prints `error: HTTP 404: The model … does not exist…` and returns to the prompt.
+
+**Metrics**
+
+- LOC: 1413 (`src/main.sema`), down from 1522 (−109; 766 lines removed, 657 added).
+- Build: 0.2s. Binary: 32.9 MB (sema 2.0 runtime; was 17.9 MB on 1.13).
+- `--tool-test bash '{"command":"true"}'`: 0.016s wall.
+
