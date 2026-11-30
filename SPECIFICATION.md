@@ -50,7 +50,7 @@ Each agent resolves its own provider and model (see [Providers](#providers)), so
 
 **Default = coder.** `tinyagent` with no flags lands you in the coder agent.
 
-**Delegation.** Every agent has a `delegate(agent, brief)` tool. When called, the current agent's loop pauses; the target agent runs its own loop in-process (same session file, entries tagged with the sub-agent's name). Its final text becomes the `tool_result` fed back to the caller. Serial only in v1. An agent cannot delegate to itself — `delegate` returns an error result naming the agent. A sub-agent\'s request is built from the brief plus its **own** earlier entries in this session (it remembers previous delegations to it).
+**Delegation.** planner and coder have a `delegate(agent, brief)` tool (explorer does not — see the table). When called, the current agent's loop pauses; the target agent runs its own loop in-process (same session file, entries tagged with the sub-agent's name). Its final text becomes the `tool_result` fed back to the caller. Serial only in v1. An agent cannot delegate to itself — `delegate` returns an error result naming the agent. A sub-agent\'s request is built from the brief plus its **own** earlier entries in this session (it remembers previous delegations to it).
 
 ---
 
@@ -161,7 +161,7 @@ No compaction, ever. The message list sent to the provider is:
 ```
 
 - `safe_buffer_budget` = 30% of the model's context window (configurable). For a 1M-token model, that's 300k — almost never hit in practice.
-- Token count per entry (no tokenizer dependency): `ceil(utf8_bytes(entry JSON line) / 4)`. Walk from the newest entry backwards, adding entries while the running total stays within the budget; stop at the first entry that doesn't fit (never skip it to fit an older one).
+- Token count per entry (no tokenizer dependency): `ceil(utf8_bytes(entry JSON line) / 4)`. Walk from the newest entry backwards, adding entries while the running total stays within the budget; stop at the first entry that doesn't fit (never skip it to fit an older one). The newest user turn is always kept, even if it alone exceeds the budget — an empty request is a 400.
 - When an entry falls out of the buffer, the manifest's range extends. The model knows exactly where to reach.
 - `read_history` returns **rendered summaries** of older entries (~200-char previews per entry, metadata included). `expand_index` fetches a single full entry.
 - Indexing is **message-index based**, not token or byte. JSONL line numbers map 1:1 to entry indices, stable across the session.
@@ -382,7 +382,7 @@ This is the contract for every interactive and `--prompt` transcript, so tracks 
 | Cancel | `[cancelled]` |
 | Provider error | `error: <message>` |
 
-Argument summary (truncate to 80 chars with `…`; newlines become spaces):
+Argument summary (newlines become spaces; longer than 80 chars → first 79 chars + `…`, so the total is 80):
 
 | Tool | Summary |
 | --- | --- |
@@ -404,7 +404,7 @@ Result summary:
 | `grep` | `<k> matches` (`no matches` for zero) |
 | `read_history` | `<k> entries` |
 | `task_*` | `ok` |
-| any tool, `is_error: true` | `error: <first line of content, 80 chars>` |
+| any tool, `is_error: true` | `error: <first line of content, 80 chars>` — except `bash`, whose `exit=<n> · <k> lines` / timeout summary wins |
 | cancelled | `cancelled` |
 
 ### Interactive commands
