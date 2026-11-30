@@ -3,7 +3,7 @@
    `session_start` line, everything else is derived by scanning the log. *)
 
 type entry =
-  | Session_start of { cwd : string; agent : string; model : string }
+  | Session_start of { cwd : string; git_branch : string option; agent : string; model : string }
   | Msg of {
       role : string;
       agent : string;
@@ -27,8 +27,11 @@ let entry_to_yojson (e : entry) : Yojson.Safe.t =
   let head ty = [ "type", `String ty; "id", `String (Util.ulid ()); "ts", `String (Util.iso_now ()) ] in
   let s v = `String v in
   match e with
-  | Session_start { cwd; agent; model } ->
-      `Assoc (head "session_start" @ [ "cwd", s cwd; "agent", s agent; "model", s model ])
+  | Session_start { cwd; git_branch; agent; model } ->
+      `Assoc (head "session_start" @ [
+        "cwd", s cwd;
+        "git_branch", Option.fold ~none:`Null ~some:s git_branch;
+        "agent", s agent; "model", s model ])
   | Msg { role; agent; content; usage; stop_reason } ->
       `Assoc (List.concat [
         head "message";
@@ -55,58 +58,50 @@ type t = {
   id : string;
   path : string;
   cwd : string;                       (* from session_start *)
-  start_agent : string;               (* from session_start *)
-  mutable last_usage : Types.usage;   (* latest assistant usage: the context in use *)
+  agent : string;                     (* from session_start: the session's one agent *)
 }
 
 let path_for id = Filename.concat (Util.sessions_dir ()) (id ^ ".jsonl")
 
 let append (s : t) (e : entry) : unit =
-  Util.append_line s.path (Yojson.Safe.to_string (entry_to_yojson e));
-  match e with
-  | Msg { usage = Some u; _ } when u.input_tokens > 0 -> s.last_usage <- u
-  | _ -> ()
+  Util.append_line s.path (Yojson.Safe.to_string (entry_to_yojson e))
 
 let create ~cwd ~agent ~model () : t =
   Util.ensure_sessions_dir ();
   let id = Util.ulid () in
-  let s = { id; path = path_for id; cwd; start_agent = agent; last_usage = Types.zero_usage } in
-  append s (Session_start { cwd; agent; model });
+  let s = { id; path = path_for id; cwd; agent } in
+  append s (Session_start { cwd; git_branch = Util.git_branch (); agent; model });
   s
 
+(* Parsed entries with their raw line. Unparseable lines are skipped, so an
+   entry's position in this list is its read_history index. *)
 let parse_lines path =
   Util.read_lines path
   |> List.filter_map (fun line ->
-       if line = "" then None else try Some (Yojson.Safe.from_string line) with _ -> None)
+       if line = "" then None else try Some (line, Yojson.Safe.from_string line) with _ -> None)
 
-let load_entries (s : t) : Yojson.Safe.t list =
-  if Sys.file_exists s.path then parse_lines s.path else []
+let load_raw (s : t) = if Sys.file_exists s.path then parse_lines s.path else []
+let load_entries (s : t) : Yojson.Safe.t list = List.map snd (load_raw s)
 
 let str k j = match Yojson.Safe.Util.member k j with `String v -> v | _ -> ""
 
-(* Resume from the .jsonl alone: cwd/agent from the first line, the latest
-   usage from one pass over the rest. *)
+(* Resume from the .jsonl alone: cwd and agent come from the first line. *)
 let resume id : t option =
   let path = path_for id in
   if not (Sys.file_exists path) then None
   else
     match parse_lines path with
-    | first :: rest when str "type" first = "session_start" ->
-        let last_usage =
-          List.fold_left (fun acc j ->
-            match Yojson.Safe.Util.member "usage" j with
-            | `Assoc _ as u when str "type" j = "message" ->
-                let u = Types.usage_of_log u in
-                if u.input_tokens > 0 then u else acc
-            | _ -> acc) Types.zero_usage rest in
-        Some { id; path; cwd = str "cwd" first; start_agent = str "agent" first; last_usage }
+    | (_, first) :: _ when str "type" first = "session_start" ->
+        Some { id; path; cwd = str "cwd" first; agent = str "agent" first }
     | _ -> None
 
-(* The agent of the latest top-level user message, else session_start's. *)
-let last_user_agent (s : t) : string =
+(* Usage of [agent]'s most recent assistant message (status line). *)
+let last_usage ~(agent : Config.agent_kind) (s : t) : Types.usage =
+  let me = Config.agent_kind_to_string agent in
   List.fold_left (fun acc j ->
-    if str "type" j = "message" && str "role" j = "user" && str "agent" j <> ""
-    then str "agent" j else acc) s.start_agent (load_entries s)
+    match Yojson.Safe.Util.member "usage" j with
+    | `Assoc _ as u when str "type" j = "message" && str "agent" j = me -> Types.usage_of_log u
+    | _ -> acc) Types.zero_usage (load_entries s)
 
 (* Most recent session by mtime. *)
 let find_last () : string option =
@@ -119,29 +114,46 @@ let find_last () : string option =
     |> List.sort (fun (a, _) (b, _) -> compare b a)
     |> function (_, id) :: _ -> Some id | [] -> None
 
-(* Rebuild [agent]'s conversation from the log (SPEC → Rebuilding a request).
+(* An entry that goes into [agent]'s request: its log index, its token
+   estimate (SPEC → Safe buffer: ceil(bytes of the JSON line / 4)) and the
+   parsed JSON. *)
+type request_entry = { index : int; tokens : int; json : Yojson.Safe.t }
 
-   - Only entries tagged with [agent] are taken.
-   - Entries between `delegate_start` and `delegate_end` are dropped (rule 1;
-     they carry the sub-agent's tag anyway). A delegate that died mid-run
-     leaves no `delegate_end`, so the next top-level user message resets.
-   - Assistant `message` entries already carry their tool_use blocks, so the
-     standalone `tool_use` entries are skipped.
-   - The remaining repairs (rules 2–5) happen per request in Provider. *)
-let reconstruct_messages ~(agent : Config.agent_kind) (s : t) : Types.message list =
-  let open Yojson.Safe.Util in
+(* [agent]'s entries, oldest first (SPEC → Rebuilding a request).
+
+   - Messages and tool results tagged with [agent].
+   - A `delegate_start` addressed to [agent]: its brief is the sub-agent's
+     user turn, so a sub-agent remembers earlier delegations to it.
+   - Untagged legacy entries count only outside delegate spans (rule 1).
+   - Standalone `tool_use` entries are skipped: the assistant message
+     already carries its calls. *)
+let request_entries ~(agent : Config.agent_kind) (s : t) : request_entry list =
   let me = Config.agent_kind_to_string agent in
   let depth = ref 0 in
-  let mine j = match str "agent" j with "" -> true | a -> a = me in  (* untagged legacy *)
-  let step acc j =
+  List.mapi (fun index (line, json) -> (index, line, json)) (load_raw s)
+  |> List.filter_map (fun (index, line, json) ->
+       let keep = match str "type" json with
+         | "delegate_start" -> incr depth; str "to" json = me
+         | "delegate_end" -> depth := max 0 (!depth - 1); false
+         | "message" | "tool_result" ->
+             (match str "agent" json with "" -> !depth = 0 | a -> a = me)
+         | _ -> false in
+       if keep then Some { index; tokens = (String.length line + 3) / 4; json } else None)
+
+(* A user turn a request may start with (rule 0). *)
+let is_user_turn (e : request_entry) =
+  match str "type" e.json with
+  | "delegate_start" -> true
+  | "message" -> str "role" e.json = "user"
+  | _ -> false
+
+(* Entries → provider-neutral messages; consecutive tool results share one
+   user message. Rules 2–5 are applied per request in Provider. *)
+let to_messages ~(agent : Config.agent_kind) (entries : request_entry list) : Types.message list =
+  let open Yojson.Safe.Util in
+  let step acc { json = j; _ } =
     match str "type" j with
-    | "delegate_start" -> incr depth; acc
-    | "delegate_end" -> depth := max 0 (!depth - 1); acc
-    | "message" when !depth > 0 && str "role" j = "user" && mine j ->
-        depth := 0;
-        { Types.role = User; agent;
-          content = member "content" j |> to_list |> List.map Types.content_block_of_yojson } :: acc
-    | _ when !depth > 0 || not (mine j) -> acc
+    | "delegate_start" -> { Types.role = User; agent; content = [ Text (str "brief" j) ] } :: acc
     | "message" ->
         let role = Types.role_of_string (str "role" j) in
         let content = member "content" j |> to_list |> List.map Types.content_block_of_yojson in
@@ -155,6 +167,4 @@ let reconstruct_messages ~(agent : Config.agent_kind) (s : t) : Types.message li
          | _ -> { Types.role = User; agent; content = [ block ] } :: acc)
     | _ -> acc
   in
-  load_entries s
-  |> List.fold_left (fun acc j -> try step acc j with _ -> acc) []
-  |> List.rev
+  List.fold_left (fun acc e -> try step acc e with _ -> acc) [] entries |> List.rev

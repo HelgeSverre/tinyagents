@@ -144,6 +144,9 @@ type tool_result = {
 let ok_result s =
   { content = s; is_error = false; truncated = false; original_bytes = String.length s }
 
+(* The result content of a tool cancelled by SIGINT (SPEC → Data model). *)
+let cancelled_content = "[cancelled by user]"
+
 let err_result s =
   { content = s; is_error = true; truncated = false; original_bytes = String.length s }
 

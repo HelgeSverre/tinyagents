@@ -124,13 +124,12 @@ let run (ctx : Tool.run_ctx) (input : Yojson.Safe.t) : Types.tool_result =
       Unix.close r;
       let out = Buffer.contents buf in
       let sep = if out = "" || Util.ends_with ~suffix:"\n" out then "" else "\n" in
-      let trailer, is_error = match ending with
-        | Exited c -> (Printf.sprintf "exit=%d" c, c <> 0)
-        | Timed_out -> (Printf.sprintf "killed after %ds timeout" timeout, true)
-        | Cancelled -> ("cancelled by user (process group killed)", true)
+      let content, is_error = match ending with
+        | Exited c -> (Printf.sprintf "%s%sexit=%d" out sep c, c <> 0)
+        | Timed_out -> (Printf.sprintf "%s%skilled after %ds timeout" out sep timeout, true)
+        | Cancelled -> (Types.cancelled_content, true)
       in
-      { Types.content = out ^ sep ^ trailer; is_error; truncated = !truncated;
-        original_bytes = !seen }
+      { Types.content; is_error; truncated = !truncated; original_bytes = !seen }
   | _ -> Types.err_result "bad input: `command` must be a string"
 
 let tool : Tool.t = {

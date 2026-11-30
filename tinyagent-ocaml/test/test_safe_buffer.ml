@@ -33,14 +33,25 @@ let test_safe_buffer_and_history () =
     });
     msgs := !msgs @ [ make_msg Config.Coder User user_text; make_msg Config.Coder Assistant asst_text ]
   done;
+  ignore !msgs;
   let budget = Config.safe_buffer_budget () in
-  let kept, evicted = Runtime.apply_safe_buffer ~budget !msgs in
-  Printf.printf "budget %d tokens; %d msgs, %d kept, %d evicted\n"
-    budget (List.length !msgs) (List.length kept) (List.length evicted);
+  let entries = Session.request_entries ~agent:Coder session in
+  assert (List.length entries = 100);
+  let kept, evicted = Runtime.apply_safe_buffer ~budget entries in
+  Printf.printf "budget %d tokens; %d entries, %d kept, %d evicted\n"
+    budget (List.length entries) (List.length kept) (List.length evicted);
   assert (evicted <> [] && kept <> []);
-  assert (List.length kept + List.length evicted = List.length !msgs);
-  let manifest = Runtime.build_manifest ~log_entries:101 evicted in
-  assert (Util.starts_with ~prefix:"The oldest" manifest);
+  assert (List.length kept + List.length evicted = List.length entries);
+  (* the kept tail fits; the walk stopped at the first entry that didn't
+     (rule 0 may then move one more assistant entry to the evicted side) *)
+  let sum = List.fold_left (fun n (e : Session.request_entry) -> n + e.tokens) 0 in
+  let n = List.length evicted in
+  let e1 = List.nth evicted (n - 1) and e2 = List.nth evicted (n - 2) in
+  assert (sum kept <= budget && sum kept + e1.tokens + e2.tokens > budget);
+  (* rule 0: the request starts at a user turn *)
+  assert (Session.is_user_turn (List.hd kept));
+  let manifest = Runtime.build_manifest evicted in
+  assert (Util.starts_with ~prefix:(string_of_int (List.length evicted)) manifest);
   let ctx : Tool.run_ctx = {
     session; agent = Coder; run_delegate = None; on_stream = ignore; cancel = ref false;
   } in
@@ -54,7 +65,9 @@ let test_safe_buffer_and_history () =
   let files = Sys.readdir (Util.sessions_dir ()) |> Array.to_list in
   assert (List.for_all (fun f -> not (Util.ends_with ~suffix:".meta.json" f)) files);
   match Session.resume session.id with
-  | Some s -> assert (s.cwd = "/tmp" && s.last_usage.output_tokens = 300)
+  | Some s ->
+      assert (s.cwd = "/tmp" && s.agent = "coder");
+      assert ((Session.last_usage ~agent:Coder s).output_tokens = 300)
   | None -> assert false
 
 let tu id : Types.content_block = Types.mk_tool_use ~call_id:id ~name:"bash" ~input:(`Assoc [])
@@ -91,6 +104,33 @@ let test_repair () =
        (match m.content with Tool_result _ :: Text _ :: [] -> () | _ -> assert false)
    | _ -> assert false)
 
+(* A sub-agent's request: its briefs plus its own entries, nothing else. *)
+let test_delegate_entries () =
+  let s = Session.create ~cwd:"/tmp" ~agent:"coder" ~model:"m" () in
+  let say agent role text = Session.append s (Msg {
+    role; agent; content = `List [ Types.content_block_to_yojson (Types.Text text) ];
+    usage = None; stop_reason = None }) in
+  say "coder" "user" "hi";
+  Session.append s (Delegate_start { from_ = "coder"; to_ = "explorer"; parent_call_id = "c1"; brief = "look" });
+  say "explorer" "assistant" "found";
+  Session.append s (Delegate_end { from_ = "coder"; to_ = "explorer"; parent_call_id = "c1"; summary = "found" });
+  let texts agent =
+    Session.request_entries ~agent s |> Session.to_messages ~agent
+    |> List.concat_map (fun (m : Types.message) ->
+         List.filter_map (function Types.Text t -> Some t | _ -> None) m.content) in
+  assert (texts Explorer = [ "look"; "found" ]);
+  assert (texts Coder = [ "hi" ])
+
+let test_summaries () =
+  let r content = Types.ok_result content in
+  assert (Repl.result_summary "bash" `Null (r "a\nb\nexit=0") = "exit=0 · 2 lines");
+  assert (Repl.result_summary "read" `Null (r "x:1-1 (of 1)\nhi") = "1 lines");
+  assert (Repl.result_summary "write" (`Assoc [ "content", `String "hi" ]) (r "wrote") = "2 bytes");
+  assert (Repl.result_summary "grep" `Null (r "") = "no matches");
+  assert (Repl.result_summary "bash" `Null (Types.err_result Types.cancelled_content) = "cancelled");
+  assert (Repl.arg_summary "grep" (`Assoc [ "pattern", `String "x"; "path", `String "lib" ]) = "x in lib");
+  assert (Repl.arg_summary "read_history" (`Assoc []) = "0+20")
+
 let test_ids () =
   let id = Util.ulid () in
   assert (String.length id = 26 && Util.starts_with ~prefix:"01" id);
@@ -101,6 +141,8 @@ let () =
   let home = tmp_home () in
   test_safe_buffer_and_history ();
   test_repair ();
+  test_delegate_entries ();
+  test_summaries ();
   test_ids ();
   ignore (Sys.command (Printf.sprintf "rm -rf %s" (Filename.quote home)));
   print_endline "OK"

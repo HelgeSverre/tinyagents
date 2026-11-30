@@ -52,9 +52,12 @@ let rec mkdir_p ?(perm = 0o755) path =
     try Unix.mkdir path perm with Unix.Unix_error (Unix.EEXIST, _, _) -> ()
   end
 
-(* Sessions hold tool output: ~/.tinyagent and its sessions dir are 0700. *)
+(* Sessions hold tool output: ~/.tinyagent and its sessions dir are 0700,
+   also when they already existed with looser modes. *)
 let ensure_sessions_dir () =
-  mkdir_p ~perm:0o700 (sessions_dir ())
+  mkdir_p ~perm:0o700 (sessions_dir ());
+  List.iter (fun d -> try Unix.chmod d 0o700 with Unix.Unix_error _ -> ())
+    [ tinyagent_dir (); sessions_dir () ]
 
 let home_shorten path =
   let h = home_dir () in
@@ -64,13 +67,17 @@ let home_shorten path =
     "~" ^ String.sub path hl (String.length path - hl)
   else path
 
+(* The current branch (a short hash when detached), [None] outside a git
+   repository. symbolic-ref also works before the first commit. *)
 let git_branch () =
   try
-    let ic = Unix.open_process_in "git rev-parse --abbrev-ref HEAD 2>/dev/null" in
+    let ic = Unix.open_process_in
+        "git symbolic-ref --short -q HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null" in
     let line = try input_line ic with End_of_file -> "" in
-    let _ = Unix.close_process_in ic in
-    if line = "" then "(no-git)" else line
-  with _ -> "(no-git)"
+    match Unix.close_process_in ic with
+    | Unix.WEXITED 0 when line <> "" -> Some line
+    | _ -> None
+  with _ -> None
 
 (* File helpers. *)
 let read_whole_file path =
@@ -78,8 +85,8 @@ let read_whole_file path =
   Fun.protect ~finally:(fun () -> close_in ic)
     (fun () -> really_input_string ic (in_channel_length ic))
 
-let write_whole_file ?(perm = 0o644) path content =
-  mkdir_p (Filename.dirname path);
+let write_whole_file ?(perm = 0o644) ?dir_perm path content =
+  mkdir_p ?perm:dir_perm (Filename.dirname path);
   let oc = open_out_gen [ Open_wronly; Open_creat; Open_trunc; Open_binary ] perm path in
   Fun.protect ~finally:(fun () -> close_out oc) (fun () -> output_string oc content)
 
@@ -117,3 +124,23 @@ let replace_all ~sub ~by s =
 let truncate_preview ?(max_bytes = 200) s =
   if String.length s <= max_bytes then s
   else String.sub s 0 max_bytes ^ "…"
+
+(* First [n] UTF-8 characters of [s]; [Some prefix] when [s] is longer. *)
+let cut_chars n s =
+  let rec go i count =
+    if i >= String.length s then None
+    else if count = n then Some (String.sub s 0 i)
+    else go (i + Uchar.utf_decode_length (String.get_utf_8_uchar s i)) (count + 1)
+  in
+  go 0 0
+
+let take_chars n s = Option.value ~default:s (cut_chars n s)
+
+(* [s] cut to [n] UTF-8 characters, with "…" when cut. *)
+let truncate_chars n s = match cut_chars n s with Some p -> p ^ "…" | None -> s
+
+let utf8_length s =
+  let rec go i n =
+    if i >= String.length s then n
+    else go (i + Uchar.utf_decode_length (String.get_utf_8_uchar s i)) (n + 1) in
+  go 0 0

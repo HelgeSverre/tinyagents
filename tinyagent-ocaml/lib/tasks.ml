@@ -61,7 +61,7 @@ let of_yojson ~file_path j : t =
     file_path }
 
 let write t =
-  Util.write_whole_file t.file_path
+  Util.write_whole_file ~perm:0o600 ~dir_perm:0o700 t.file_path
     (Yojson.Safe.pretty_to_string (to_yojson t) ^ "\n")
 
 let tasks_subdir session_id =
@@ -90,7 +90,7 @@ let find_active (session_id : string) : t option =
 
 let archive_path session_id filename =
   let archive = Filename.concat (tasks_subdir session_id) "archive" in
-  Util.mkdir_p archive;
+  Util.mkdir_p ~perm:0o700 archive;
   Filename.concat archive filename
 
 let create ~session_id ~title ~items : t =
@@ -104,7 +104,7 @@ let create ~session_id ~title ~items : t =
   let id = Util.ulid () in
   let now = Util.iso_now () in
   let dir = tasks_subdir session_id in
-  Util.mkdir_p dir;
+  Util.mkdir_p ~perm:0o700 dir;
   let fp = Filename.concat dir (Printf.sprintf "tasks-%s.json" id) in
   let items = List.mapi (fun i text ->
     { item_id = Printf.sprintf "t%d" (i+1); item_status = Pending; item_text = text }) items in

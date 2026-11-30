@@ -9,14 +9,14 @@ See `../SPECIFICATION.md` for the shared architecture.
 Steps 1–8 of the spec implemented, on the two-wire-format provider contract
 (`openai` default, `anthropic`). `just build` is green. Cold start ~4 ms.
 
-- Step 1 — Plain line REPL: status line once per turn, `input_line` prompt, Ctrl-D / `/exit` / idle Ctrl-C exit
+- Step 1 — Plain line REPL: the status line is the first line printed (no banner) and repeats before each prompt; `input_line` prompt; `/help`, `/exit`, `/quit` (any other `/…` prints `unknown command: …  (try /help)` and sends nothing); Ctrl-D, `/exit` and idle Ctrl-C exit 0
 - Step 2 — `--debug-prompt` dumps the coder's raw provider JSON (default `gpt-6-luna`) to stderr
 - Step 3 — SSE streaming, tokens inline; Ctrl-C (SIGINT) cancels the in-flight request or tool and returns to the prompt
-- Step 4 — Append-only JSONL, no sidecar; `--resume <id>` and `--resume last` work from the `.jsonl` alone
+- Step 4 — Append-only JSONL, no sidecar; `session_start` carries `git_branch` (`null` outside git); `--resume <id>` and `--resume last` work from the `.jsonl` alone; every request is rebuilt from the log
 - Step 5 — `read`, `write`, `bash` (streamed), `grep` (rg with grep fallback)
 - Step 6 — Agent loop: stream → tool_use → execute → append → resume
-- Step 7 — `anthropic` wire format, per-agent provider/model resolution, explorer, `delegate(agent, brief)`
-- Step 8 — `read_history` (previews + `expand_index`), safe buffer at 30%, planner + `task_*`
+- Step 7 — `anthropic` wire format, per-agent provider/model resolution, explorer, `delegate(agent, brief)` (never to yourself; a sub-agent sees its briefs plus its own earlier entries)
+- Step 8 — `read_history` (previews + `expand_index`), safe buffer at 30% (`ceil(bytes/4)` per JSONL entry, newest first), manifest with exact log indices, planner + `task_*`
 
 ## Toolchain
 
@@ -45,7 +45,7 @@ tinyagent-ocaml --prompt "create /tmp/hi.txt with 'hi'"
 # Explorer / planner
 tinyagent-ocaml --agent explorer --prompt "map this codebase"
 
-# Resume (replays the transcript, then the REPL); or append one headless turn
+# Resume (the session keeps its agent); or append one headless turn
 tinyagent-ocaml --resume last
 tinyagent-ocaml --resume 01M8NYKRCZ1Q8JPKAEQRK6545G
 tinyagent-ocaml --resume last --prompt "what file did you create?"
@@ -65,9 +65,18 @@ checked before the session file is created. It never touches the terminal, so
 it works with stdin piped or `/dev/null`.
 
 Flags: `--agent <explorer|planner|coder>`, `--resume <id|last>`, `--cwd <path>`,
-`--prompt <text>`, `--debug-prompt <text>`, `-h/--help`. On `--resume` the
-process moves to the session's `cwd` from `session_start`; without `--agent`
-it continues as the agent of the last user message.
+`--prompt <text>`, `--debug-prompt <text>`, `-h/--help`. A session runs one
+agent for its whole life: `--agent` picks it for a new session, `--resume`
+continues with the session's agent, and `--resume` with an `--agent` naming a
+different one exits 2. On `--resume` the process moves to the session's `cwd`
+from `session_start` when it still exists (otherwise it warns and stays).
+
+The transcript follows SPEC → Transcript format in both modes: `[<agent>] …`
+opens each assistant text block, `  ⊙ <tool>(<args>)` / `    → <result>` for
+tools (streamed `bash` output indented four spaces), `  ∘ delegate(<agent>,
+"<brief>")` / `  ∘ delegate → <n> chars` around a sub-agent, `[cancelled]`,
+`error: <message>`. In `--prompt` mode SIGINT cancels the turn, kills the
+tool's process group and exits 1.
 
 Output is colored (dim tool lines) only when stdout is a TTY and `NO_COLOR` is
 unset or empty; piped output contains no escape sequences.
@@ -122,12 +131,8 @@ test/test_safe_buffer.ml  Non-LLM assertions: eviction, read_history, repair rul
 
 ## Notable deviations from SPEC
 
-- The 50 round-trip cap applies per agent loop: a delegated sub-agent gets its own 50, not a share of the caller's.
-- The history manifest does not give exact JSONL indices for the evicted messages (the in-memory history doesn't track log positions). It states how many messages were evicted and the log's full index range, with role-tagged previews, and points at `read_history`'s filters.
-- Standalone `tool_use` / `tool_result` entries are written per call (`tool_use a`, `tool_result a`, `tool_use b`, …), each after the assistant `message` that carries the calls.
-- `bash` marks a non-zero `exit=<n>` as `is_error` (so OpenAI sees `Error: …`), not only timeouts and cancels.
-- The interactive missing-key check exits 2 (like every other entrypoint) rather than returning to the prompt.
-- Explorer's shell access matches the coder's (uniform `bash` tool). Destructive-operation boundaries are enforced via the system prompt, not a denylist — per the SPEC.
+- `bash` marks a non-zero `exit=<n>` as `is_error` (so OpenAI sees `Error: …`), not only timeouts and cancels. The transcript still shows `→ exit=<n> · <k> lines` for it, as the `bash` row of the result table says.
+- A SIGINT that arrives in the few milliseconds before the handler is installed (process startup) gets the default disposition, exit 130.
 
 ## Development
 

@@ -17,7 +17,7 @@ let usage () =
 Usage: tinyagent-ocaml [options]
 
 Options:
-  --agent <explorer|planner|coder>   Start in a specific agent (default: coder)
+  --agent <explorer|planner|coder>   The session's agent (default: coder; fixed for its life)
   --resume <id|last>                 Resume a prior session (with --prompt: append one turn)
   --cwd <path>                       Working directory for a new session
   --prompt <text>                    Run one headless turn, print session path to stderr
@@ -47,7 +47,8 @@ let parse_args argv =
 let check_keys ?agents () =
   try Config.check_keys ?agents () with Config.Missing_key var -> die "%s is not set" var
 
-(* --resume: everything comes from the .jsonl; the session's cwd becomes ours. *)
+(* --resume: everything comes from the .jsonl; the session's cwd becomes ours
+   when it still exists. *)
 let resume_session id =
   let id = match id with
     | "last" -> (match Session.find_last () with Some id -> id | None -> die "no session to resume")
@@ -59,12 +60,19 @@ let resume_session id =
          Printf.eprintf "tinyagent: session cwd %s is gone; staying in %s\n%!" s.cwd (Sys.getcwd ()));
       s
 
+(* One agent per session: a resumed session keeps its own agent, and
+   naming a different one is a usage error. *)
 let agent_for (a : args) (resumed : Session.t option) =
   match a.agent, resumed with
-  | Some k, _ -> k
-  | None, Some s -> Option.value ~default:Config.Coder
-                      (Config.agent_kind_of_string (Session.last_user_agent s))
+  | Some k, None -> k
   | None, None -> Config.Coder
+  | requested, Some s ->
+      match Config.agent_kind_of_string s.agent, requested with
+      | Some k, Some r when r <> k ->
+          die "session %s runs the %s agent; --agent %s cannot change it"
+            s.id s.agent (Config.agent_kind_to_string r)
+      | Some k, _ -> k
+      | None, r -> Option.value ~default:Config.Coder r
 
 (* --debug-prompt: one non-streaming request with the coder's prompt + tools.
    Writes no session file. *)
@@ -96,16 +104,15 @@ let headless (a : args) text =
   Printf.eprintf "session: %s\n%!" session.path;
   Repl.install_sigint ();
   Repl.in_flight := true;
-  let prior = Session.reconstruct_messages ~agent:spec.kind session in
-  match Runtime.user_turn session spec prior text (Repl.callbacks ()) with
+  match Runtime.user_turn session spec text (Repl.callbacks ()) with
   | Types.End_turn -> Repl.fresh_line (); exit 0
+  | Types.Cancelled -> Repl.line "[cancelled]"; exit 1
   | stop ->
       Repl.fresh_line ();
       Printf.eprintf "tinyagent: turn ended with %s\n" (Types.stop_reason_to_string stop);
       exit 1
   | exception Types.Provider_error msg ->
-      Repl.fresh_line ();
-      Printf.eprintf "tinyagent: %s\n" msg;
+      Repl.line ("error: " ^ msg);
       exit 1
 
 let interactive (a : args) =

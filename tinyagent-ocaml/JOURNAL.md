@@ -279,3 +279,57 @@ session file), piped/`NO_COLOR` output with zero ESC bytes, the JSONL shape
 via `jq`, a bash timeout that leaves no `sleep` behind, the piped REPL, and
 SIGINT via a fifo-driven REPL (during a tool, during a stream, at idle).
 Source LOC went from 2727 to 2603; `--help` cold start is 3 ms.
+
+## 2026-11-30 — One agent per session, transcript contract
+
+The spec (6e28cc9, 5771c3b, d689a08) fixed the transcript format, cut
+in-session agent switching, and settled a dozen loose ends. This pass audits
+the track against each point; the shared `scripts/smoke.sh … full` passes
+23/23 against both real APIs.
+
+- **One agent per session.** There was no `/agent` command to remove, but
+  `--resume` without `--agent` continued as "the agent of the last user
+  message" — a leftover from switching. `Session.t` now carries the
+  `session_start` agent, `--resume` keeps it, and `--resume` plus a different
+  `--agent` exits 2.
+- **Requests are rebuilt from the log every round.** The runtime used to
+  thread an in-memory message list through the turn and give a sub-agent only
+  its brief. Now `Session.request_entries` selects the active agent's tagged
+  entries plus any `delegate_start` addressed to it (the brief becomes a user
+  turn), so a sub-agent remembers earlier delegations for free and there is
+  one code path for fresh turns, resumed sessions and sub-agents. Each entry
+  carries its log index and `ceil(bytes/4)` token estimate from the raw JSONL
+  line, so the safe buffer walks entries exactly as specified and the
+  manifest finally names real log indices (the old deviation is gone). Rule 0
+  (start at a user turn) is a three-line recursion after the walk.
+- **Transcript.** Rendering lives in `repl.ml` as two pure functions,
+  `arg_summary` and `result_summary`, matching on the tool name; both are
+  unit-tested. The `[agent] ` prefix used to be printed when an agent loop
+  started, which left an empty `[coder] ` before a tool-only round. It now
+  waits for the first non-blank text token of a round. `delegate` renders as
+  `∘` lines instead of `⊙`/`→`, streamed `bash` output is indented, and
+  errors print `error: …` on stdout.
+- **Commands:** `/help`, `/exit`, `/quit`, everything else starting with `/`
+  is `unknown command`. Replay on `--resume` was dropped so the status line is
+  always the first line.
+- **Status line** `<used>` is in+out of the active agent's latest assistant
+  message, scanned from the log (it summed cache reads too, and a sub-agent's
+  usage leaked into the caller's line).
+- **Cancel logging:** a cancelled assistant message has no `usage`; a
+  cancelled tool (running or not yet started) logs `[cancelled by user]`.
+- **Self-delegation** returns an error result naming the agent, before any
+  delegate entry is written.
+- **`git_branch`** in `session_start` (`null` outside git; the prompt renders
+  `no git branch`). `git rev-parse --abbrev-ref HEAD` fails in a repo with no
+  commits, so it is `git symbolic-ref --short -q HEAD`, falling back to a short
+  hash when detached.
+- **Permissions:** `~/.tinyagent` and `sessions/` are chmodded to 0700 even
+  when they already existed; task files are 0600 in 0700 dirs.
+- OCaml installs a SIGINT handler even when the disposition was inherited as
+  ignored, so the perl reset is not needed for this track (the tests use it
+  anyway). Re-verified: fifo-driven REPL, `kill -INT` during `sleep 47` kills
+  the group and returns to the prompt with `[cancelled]`; idle SIGINT exits 0;
+  `--prompt` SIGINT during a tool exits 1; a mid-stream cancel keeps the
+  partial text with `stop_reason: "cancelled"` and no usage.
+
+Source LOC (lib + bin) 2481 → 2534.

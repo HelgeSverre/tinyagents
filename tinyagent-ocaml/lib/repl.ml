@@ -1,7 +1,7 @@
 (* Plain line-based REPL (SPEC → Terminal interaction): a status line printed
    once per turn, a prompt read with input_line, the reply streamed to
-   stdout. No raw mode, no cursor movement. Also owns the inline rendering
-   that --prompt shares, and the SIGINT handling. *)
+   stdout. No raw mode, no cursor movement. Also owns the transcript
+   rendering that --prompt shares, and the SIGINT handling. *)
 
 (* Color only when stdout is a TTY and NO_COLOR is unset or empty. *)
 let color = lazy (Unix.isatty Unix.stdout && Util.env_nonempty "NO_COLOR" = None)
@@ -13,6 +13,7 @@ let out s = print_string s; flush stdout
 let at_bol = ref true
 let emit s = if s <> "" then (out s; at_bol := s.[String.length s - 1] = '\n')
 let fresh_line () = if not !at_bol then emit "\n"
+let line s = fresh_line (); emit (s ^ "\n")
 
 (* ---- SIGINT ----
    While a request or tool is in flight, Ctrl-C sets [cancel]: curl is killed,
@@ -27,89 +28,155 @@ let install_sigint () =
   Sys.set_signal Sys.sigint (Sys.Signal_handle (fun _ ->
     if !in_flight then cancel := true else raise Interrupted))
 
-(* ---- inline rendering, shared with --prompt ---- *)
+(* ---- transcript (SPEC → Transcript format) ---- *)
 
-let preview name (input : Yojson.Safe.t) =
-  let s = match name, input with
-    | "bash", `Assoc l -> (match List.assoc_opt "command" l with Some (`String c) -> c | _ -> "")
-    | _ -> Yojson.Safe.to_string input in
-  Util.truncate_preview ~max_bytes:120 (String.map (function '\n' -> ' ' | c -> c) s)
+let one_line s = String.map (function '\n' | '\r' -> ' ' | c -> c) s
 
-let summary (r : Types.tool_result) =
-  let lines = String.split_on_char '\n' (String.trim r.content) in
-  let pick = if r.is_error then List.nth_opt lines (List.length lines - 1)
-             else match lines with [ l ] -> Some l
-                                 | _ -> Some (Printf.sprintf "%d lines" (List.length lines)) in
-  Util.truncate_preview ~max_bytes:120 (Option.value ~default:"" pick)
+let field k (input : Yojson.Safe.t) =
+  match Yojson.Safe.Util.member k input with
+  | `String s -> Some s
+  | `Int n -> Some (string_of_int n)
+  | _ -> None
+  | exception _ -> None
+
+let get k input = Option.value ~default:"" (field k input)
+
+let arg_summary name input =
+  let s = match name with
+    | "bash" -> get "command" input
+    | "read" | "write" -> get "path" input
+    | "grep" ->
+        get "pattern" input
+        ^ (match field "path" input with Some p -> " in " ^ p | None -> "")
+    | "read_history" ->
+        (match field "expand_index" input with
+         | Some i -> "expand " ^ i
+         | None ->
+             Printf.sprintf "%s+%s"
+               (Option.value ~default:"0" (field "offset" input))
+               (Option.value ~default:"20" (field "limit" input)))
+    | "task_create" -> get "title" input
+    | "task_update" ->
+        get "id" input ^ " " ^ Option.value ~default:"text" (field "status" input)
+    | _ -> "" in
+  Util.truncate_chars 80 (one_line s)
+
+let lines_of s = match String.trim s with "" -> [] | t -> String.split_on_char '\n' t
+let count p l = List.length (List.filter p l)
+
+let result_summary name input (r : Types.tool_result) =
+  let first_line () = match lines_of r.content with l :: _ -> l | [] -> "" in
+  let content_lines = lines_of r.content in
+  if r.content = Types.cancelled_content then "cancelled"
+  else match name with
+    | "bash" ->
+        (* the content ends in its trailer: "exit=<n>" or "killed after …" *)
+        (match List.rev content_lines with
+         | last :: _ when Util.starts_with ~prefix:"killed after" last -> last
+         | last :: output when Util.starts_with ~prefix:"exit=" last ->
+             Printf.sprintf "%s · %d lines" last (List.length output)
+         | _ -> "error: " ^ Util.truncate_chars 80 (first_line ()))
+    | _ when r.is_error -> "error: " ^ Util.truncate_chars 80 (first_line ())
+    | "read" ->
+        (* a header line, then the selected lines *)
+        Printf.sprintf "%d lines"
+          (List.length (String.split_on_char '\n' r.content) - 1)
+    | "write" -> Printf.sprintf "%d bytes" (String.length (get "content" input))
+    | "grep" ->
+        (match count (fun l -> l <> "") content_lines with
+         | 0 -> "no matches"
+         | k -> Printf.sprintf "%d matches" k)
+    | "read_history" ->
+        (* expand: one entry; otherwise a header line, then one per entry *)
+        if field "expand_index" input <> None then "1 entries"
+        else Printf.sprintf "%d entries" (max 0 (List.length content_lines - 1))
+    | _ -> "ok"
+
+(* The "[agent] " prefix opens each assistant text block, so it waits for
+   the first non-blank token of a round: a round with no text prints none. *)
+let pending_prefix = ref None
+(* Streamed bash output is indented four spaces. *)
+let output_bol = ref true
+
+let on_text s =
+  match !pending_prefix with
+  | None -> emit s
+  | Some agent ->
+      let i = ref 0 in
+      while !i < String.length s && List.mem s.[!i] [ ' '; '\n'; '\r'; '\t' ] do incr i done;
+      if !i < String.length s then begin
+        pending_prefix := None;
+        fresh_line ();
+        emit (Printf.sprintf "[%s] " (Config.agent_kind_to_string agent));
+        emit (String.sub s !i (String.length s - !i))
+      end
+
+let on_tool_output s =
+  let b = Buffer.create (String.length s + 8) in
+  String.iter (fun c ->
+    if !output_bol then Buffer.add_string b "    ";
+    Buffer.add_char b c;
+    output_bol := c = '\n') s;
+  emit (dim (Buffer.contents b))
 
 let callbacks () : Runtime.callbacks = {
-  on_text = emit;
+  on_round_start = (fun k -> pending_prefix := Some k);
+  on_text;
   on_tool_start = (fun name input ->
-    fresh_line ();
-    emit (dim (Printf.sprintf "  ⊙ %s(%s)\n" name (preview name input))));
-  on_tool_output = (fun s -> emit (dim s));
-  on_tool_end = (fun name r ->
-    fresh_line ();
-    let last = match name with
-      | "bash" -> (match List.rev (String.split_on_char '\n' (String.trim r.content)) with
-                   | l :: _ -> l | [] -> "")
-      | _ -> summary r in
-    emit (dim (Printf.sprintf "  → %s%s\n" (if r.is_error then "error: " else "") last)));
-  on_agent_switch = (fun k ->
-    fresh_line ();
-    emit (dim (Printf.sprintf "[%s] " (Config.agent_kind_to_string k))));
+    output_bol := true;
+    match name with
+    | "delegate" ->
+        let brief = Util.take_chars 60 (one_line (get "brief" input)) in
+        line (dim (Printf.sprintf "  ∘ delegate(%s, \"%s\")" (get "agent" input) brief))
+    | _ -> line (dim (Printf.sprintf "  ⊙ %s(%s)" name (arg_summary name input))));
+  on_tool_output;
+  on_tool_end = (fun name input r ->
+    if name = "delegate" && not r.is_error then
+      line (dim (Printf.sprintf "  ∘ delegate → %d chars" (Util.utf8_length r.content)))
+    else line (dim ("    → " ^ result_summary name input r)));
   cancel;
 }
 
 (* ---- status line ---- *)
 
 let human n =
-  if n >= 1_000_000 then
-    let m = float_of_int n /. 1e6 in
-    if Float.is_integer m then Printf.sprintf "%.0fM" m else Printf.sprintf "%.1fM" m
-  else if n >= 1_000 then Printf.sprintf "%.1fk" (float_of_int n /. 1e3)
+  let compact x unit =
+    if Float.is_integer x then Printf.sprintf "%.0f%s" x unit else Printf.sprintf "%.1f%s" x unit in
+  if n >= 1_000_000 then compact (float_of_int n /. 1e6) "M"
+  else if n >= 1_000 then compact (Float.round (float_of_int n /. 1e2) /. 10.) "k"
   else string_of_int n
 
+(* <used> = in + out of the active agent's latest assistant message. *)
 let status_line ~cwd ~(spec : Agent.spec) ~(usage : Types.usage) =
-  let used = usage.input_tokens + usage.cache_read + usage.output_tokens in
   Printf.sprintf "%s · %s · %s · %s/%s"
     (Util.home_shorten cwd) (Config.agent_kind_to_string spec.kind) spec.model
-    (human used) (human (Config.context_window ()))
-
-(* ---- replay on --resume ---- *)
-
-let replay (msgs : Types.message list) =
-  List.iter (fun (m : Types.message) ->
-    List.iter (fun (b : Types.content_block) ->
-      match m.role, b with
-      | User, Text s -> emit (Printf.sprintf "> %s\n" s)
-      | Assistant, Text s ->
-          emit (dim (Printf.sprintf "[%s] " (Config.agent_kind_to_string m.agent)));
-          emit s; fresh_line ()
-      | Assistant, Tool_use { name; input; _ } ->
-          emit (dim (Printf.sprintf "  ⊙ %s(%s)\n" name (preview name input)))
-      | _ -> ()) m.content) msgs
+    (human (usage.input_tokens + usage.output_tokens)) (human (Config.context_window ()))
 
 (* ---- the loop ---- *)
+
+let help = "/help   list commands\n/exit   exit (same as Ctrl-D)\n/quit   exit\n"
 
 let run ~(session : Session.t option) ~(spec : Agent.spec) ~cwd =
   install_sigint ();
   let session = ref session in
-  Option.iter (fun s -> replay (Session.reconstruct_messages ~agent:spec.kind s)) !session;
-  let usage () = match !session with Some s -> s.Session.last_usage | None -> Types.zero_usage in
+  let usage () = match !session with
+    | Some s -> Session.last_usage ~agent:spec.kind s
+    | None -> Types.zero_usage in
   let bye () = fresh_line (); exit 0 in
   let rec loop () =
     out (dim (status_line ~cwd ~spec ~usage:(usage ())) ^ "\n> ");
     at_bol := false;
     match input_line stdin with
     | exception End_of_file -> out "\n"; at_bol := true; bye ()
-    | line ->
+    | input ->
         (* a terminal echoes the line itself; piped input doesn't *)
-        if not (Unix.isatty Unix.stdin) then out (line ^ "\n");
+        if not (Unix.isatty Unix.stdin) then out (input ^ "\n");
         at_bol := true;
-        (match String.trim line with
+        (match String.trim input with
          | "" -> ()
          | "/exit" | "/quit" -> bye ()
+         | "/help" -> emit help
+         | cmd when cmd.[0] = '/' -> emit (Printf.sprintf "unknown command: %s  (try /help)\n" cmd)
          | text -> turn text);
         loop ()
   and turn text =
@@ -122,20 +189,20 @@ let run ~(session : Session.t option) ~(spec : Agent.spec) ~cwd =
           let s = Session.create ~cwd ~agent:(Config.agent_kind_to_string spec.kind)
                     ~model:spec.model () in
           session := Some s; s in
-    let prior = Session.reconstruct_messages ~agent:spec.kind s in
     cancel := false;
     in_flight := true;
     let ending =
-      match Runtime.user_turn s spec prior text (callbacks ()) with
+      match Runtime.user_turn s spec text (callbacks ()) with
       | stop -> Ok stop
       | exception Types.Provider_error msg -> Error msg
     in
     in_flight := false;
-    fresh_line ();
     match ending with
-    | Ok Types.Cancelled -> emit "[cancelled]\n"
-    | Ok (Types.End_turn | Types.Tool_use) -> ()
-    | Ok stop -> emit (Printf.sprintf "[turn ended: %s]\n" (Types.stop_reason_to_string stop))
-    | Error msg -> emit (Printf.sprintf "[error: %s]\n" msg)
+    | Ok Types.Cancelled -> line "[cancelled]"
+    | Ok (Types.End_turn | Types.Tool_use) -> fresh_line ()
+    | Ok stop ->
+        fresh_line ();
+        Printf.eprintf "tinyagent: turn ended with %s\n%!" (Types.stop_reason_to_string stop)
+    | Error msg -> line ("error: " ^ msg)
   in
   try loop () with Interrupted -> bye ()

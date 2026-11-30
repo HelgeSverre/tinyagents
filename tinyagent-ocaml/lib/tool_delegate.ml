@@ -7,7 +7,7 @@ let schema : Yojson.Safe.t = `Assoc [
   "properties", `Assoc [
     "agent", `Assoc [
       "type", `String "string";
-      "description", `String "Target agent: explorer | planner";
+      "description", `String "Target agent: explorer | planner | coder (not yourself)";
     ];
     "brief", `Assoc [
       "type", `String "string";
@@ -24,6 +24,8 @@ let run (ctx : Tool.run_ctx) (input : Yojson.Safe.t) : Types.tool_result =
     let brief   = member "brief" input |> to_string in
     match Config.agent_kind_of_string agent_s with
     | None -> Types.err_result ("unknown agent: " ^ agent_s)
+    | Some target when target = ctx.agent ->
+        Types.err_result (Printf.sprintf "%s cannot delegate to itself" agent_s)
     | Some target ->
         (match ctx.run_delegate with
          | None -> Types.err_result "delegate unavailable here"
@@ -36,6 +38,6 @@ let run (ctx : Tool.run_ctx) (input : Yojson.Safe.t) : Types.tool_result =
 
 let tool : Tool.t =
   { name = "delegate";
-    description = "Hand off to a sub-agent (explorer|planner). Returns the sub-agent's final text.";
+    description = "Hand off to another agent (explorer|planner|coder, never yourself). Returns its final text.";
     input_schema = schema;
     run }
