@@ -177,7 +177,9 @@
   (let* ((parsed (try (json/decode body) (catch e nil)))
          (err (if (map? parsed) (get parsed :error) nil))
          (msg (if (map? err) (get err :message) nil)))
-    (str "HTTP " status ": " (or msg (string/trim body)))))
+    ;; The transcript shows the provider's own message; the status only when
+    ;; there is none.
+    (if (and (string? msg) (not (= msg ""))) msg (str "HTTP " status ": " (string/trim body)))))
 
 ;; ----- streaming transport: curl under proc/spawn ----------------------------
 ;; curl reads its whole config — URL, headers (with the key), body and the
@@ -274,13 +276,15 @@
 
 (def TEXT-PREFIX "")
 (def TEXT-STARTED false)
+(def TEXT-BOL true)   ; the cursor is at column 0
 
 (defn emit-text (text)
   (when (not (= text ""))
     (when (not TEXT-STARTED)
       (display TEXT-PREFIX)
       (set! TEXT-STARTED true))
-    (display text)))
+    (display text)
+    (set! TEXT-BOL (string/ends-with? text "\n"))))
 
 (def OPENAI-INITIAL {:text "" :calls {} :order (list) :finish nil :usage nil :error nil})
 

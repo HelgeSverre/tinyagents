@@ -166,14 +166,16 @@
     (if (string/starts-with? p home) (str "~" (string/slice p (string/length home))) p)))
 
 (defn fmt-count (n)
-  ;; 0, 950, 12.3k, 200k, 1M. `/` on integers yields a rational in sema,
-  ;; hence the float divisor.
-  (let ((compact (fn (x unit)
-                   (let ((r (/ (round (* x 10)) 10.0)))
-                     (str (if (= r (int r)) (int r) r) unit)))))
-    (cond ((>= n 1000000) (compact (/ n 1000000.0) "M"))
-          ((>= n 1000) (compact (/ n 1000.0) "k"))
-          (else (str n)))))
+  ;; 0, 999, 1k, 1.2k, 12.3k, 1M, 1.5M; one decimal, half up, `.0` dropped.
+  ;; Integer tenths: sema's `round` is half-to-even.
+  (let ((compact (fn (unit-size suffix)
+                   (let ((tenths (quotient (+ (int n) (quotient unit-size 20)) (quotient unit-size 10))))
+                     (str (quotient tenths 10)
+                          (if (= (remainder tenths 10) 0) "" (str "." (remainder tenths 10)))
+                          suffix)))))
+    (cond ((>= n 1000000) (compact 1000000 "M"))
+          ((>= n 1000) (compact 1000 "k"))
+          (else (str (int n))))))
 
 (defn context-used (agent)
   (foldl (fn (acc e)

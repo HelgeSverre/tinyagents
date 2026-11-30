@@ -100,20 +100,11 @@
 ;; stderr before exec'ing the real command, because sema exposes no pid for a
 ;; handle and `proc/kill` only sends SIGKILL. Timeout or cancel: SIGTERM to
 ;; the group, SIGKILL (`proc/kill`, group-wide) after 2 s. stdout and stderr
-;; are drained by sema's reader threads, so neither pipe can fill up.
+;; are drained by sema's reader threads, so neither pipe can fill up. The
+;; output is collected for the result, never echoed (the transcript shows the
+;; call and result lines only).
 
 (def BASH-WRAPPER "printf '%s\\n' \"$$\" >&2; exec bash -c \"$1\" </dev/null")
-
-;; Output streams indented four spaces; this tracks whether the next chunk
-;; starts a line.
-(def OUT-BOL true)
-
-(defn show-tool-output (s)
-  (when (not (= s ""))
-    (let* ((ends? (string/ends-with? s "\n"))
-           (core (if ends? (string/slice s 0 (- (string/length s) 1)) s)))
-      (display (dim (str (if OUT-BOL "    " "") (string/replace core "\n" "\n    ") (if ends? "\n" ""))))
-      (set! OUT-BOL ends?))))
 
 (defn bash-absorb (st out err)
   ;; The first stderr line is the wrapper's pid; everything else is output.
@@ -128,7 +119,6 @@
                         ((= nl nil) "")
                         (else (string/slice errbuf (+ nl 1)))))
          (chunk (str out err-out)))
-    (show-tool-output chunk)
     (assoc st1 :out (str (get st1 :out) chunk))))
 
 (defn wait-exit (h ms-left)
@@ -178,7 +168,6 @@
           (if (= h nil)
               (tool-error "could not start bash")
               (let* ((_ (proc/close-stdin h))
-                     (_ (set! OUT-BOL true))
                      (st (bash-pump h {:pgid nil :errbuf "" :out ""}
                                     (+ (sys/elapsed) (* timeout-s 1000000000))))
                      (_ (proc/close h))
@@ -189,7 +178,6 @@
                                ((get st :cancelled) CANCELLED-RESULT)
                                (else (str "exit=" (get st :exit)))))
                      (body (nth capped 0)))
-                (when (not OUT-BOL) (newline))
                 ;; A non-zero exit is an answer, not an error: only timeout and
                 ;; cancel set is_error.
                 (tool-result (str body (if (or (= body "") (string/ends-with? body "\n")) "" "\n") status)

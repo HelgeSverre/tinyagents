@@ -515,3 +515,29 @@ Testing trap: `pgrep -f <binary path>` matched the backgrounded `( … ) &` subs
 - **Tools.** Task archive moved to `sessions/<ulid>/archive/`. `read_history` lines are `[<index>] <ts> <type> <who>: <preview>` (who = agent/role, agent/tool, from→to), `query` matches the rendered line, `expand_index` returns the compact JSON line. `task_list` is `# title` + `- [x] t1 text` lines or `no active task list`; `task_get_active` is the file verbatim or `null`. bash non-zero exit is `is_error: false`.
 - **Manifest** is the spec's one line; "dropped" means the safe-buffer budget left out some of the active agent's own entries (the fallback that keeps the newest user turn counts as dropping). A cut buffer now starts at its first user turn before the cutoff is computed, so the manifest's range matches what is sent.
 - **Transcript.** Refused delegate prints `  ∘ delegate(…)` (was `⊙`) + `    → error: …`; a delegate ended by cancel prints `∘ delegate → cancelled` (was `→ 19 chars`) and by error `∘ delegate → error: <first line, 80>`, live and in `--resume` replay (both derive it from the logged summary); a sub-agent provider error is now part of that summary. Loop cap prints `error: stopped after 50 model round-trips`.
+
+## 2026-11-30 — terminal-UI contract: line editor, cell-exact rendering
+
+`scripts/tui-test ./tinyagent-sema` passes 15/15; `scripts/smoke.sh ./tinyagent-sema full` passes 25/25.
+
+The old REPL read each TTY line through a child `bash read -r` in cooked mode, so Backspace over UTF-8 left half a character and arrows arrived as `ESC[…`. The step-1 note above ("no per-keystroke stdin read") is long out of date: Sema 2.0 has `io/tty-raw!`, `io/read-key(-timeout)`, `stream/read *stdin*`, `sys/term-size` and async tasks with channels. `../sema/sema-coder` (a raw-mode TUI agent in Sema) showed them in use.
+
+**What I took from sema-coder:** the reader-task shape from `terminal_input.sema` (one `async/spawn` task owns stdin, `stream/read` up to N bytes, chunks over a channel, the consumer keeps a byte buffer so UTF-8 and escape sequences split across reads just wait, and a lone ESC is timed with `time-ms` against 50 ms), its framing rules (CSI ends at a byte in 0x40–0x7E, bracketed paste is one event up to `ESC[201~`), and `io/tty-raw!` / restore as the raw-mode primitive. Not taken: its alt screen, kitty keys, mouse, frame diffing and keymap layer; the spec allows exactly one raw row.
+
+**Why not `io/read-key`:** it returns decoded maps, and the spec needs the bytes. `ESC[97u` (kitty) comes back as the key `a`, invalid UTF-8 as `?`, `ESC[1;1D` as plain Left; all three must be swallowed. The decoder in `editor.sema` is ~100 lines and follows the key table literally.
+
+**Traps found on the way**
+
+- `stream/available?` is always `#f` on `*stdin*` (it looks at a userspace buffer, not the fd), and `stream/read-byte` cannot time out. Hence the reader task. A `read` that started in canonical mode during a turn wakes as soon as raw mode returns, so nothing waits for a newline (probed before relying on it); a line typed during a turn arrives at the next prompt.
+- `proc/run` wraps its child in a "cooked mode" guard that saves and restores the termios, so `stty -echoctl` / `stty opost` under `proc/run` exit 0 and change nothing. Under `shell` the child is in a background process group and `stty <setting>` stops on SIGTTOU: the first tui-test run hung there. `trap '' TTOU; stty … </dev/tty` works. Reading (`stty -g`) is fine from the background.
+- `exit` is `std::process::exit`: no interpreter teardown, so the raw-mode guard never runs. Every exit path calls `restore-terminal!` itself (Ctrl-D, `/exit`, `fail`, a caught fatal error, the SIGTERM handler).
+- Rebuilding while a previous test run still had the binary open got the new binary SIGKILLed at exec (exit 137, no output) — macOS's cached code signature. `rm` first.
+- `round` is half-to-even, so `1250` printed `1.2k`; the status line now rounds integer tenths half up.
+
+**Terminal modes.** First prompt: one `shell` reads `stty -g` and sets `-echoctl` (the turn mode). Each prompt: `io/tty-raw!` from the turn mode (its token returns there) + `stty opost` + `ESC[?2004h`. Leaving: `ESC[?2004l` + restore token. Exit: also `stty <saved>`. Measured in a pty: the termios after Ctrl-D and after SIGTERM while editing equal the ones the process started with; SIGTERM exits 143. Startup to the raw prompt: ~30 ms (status line at ~19 ms).
+
+**Other conformance fixes in this pass:** status line printed after every provider turn (not after commands, empty lines or Ctrl-C) and before the `--resume` replay; colors per the spec table (agent prefixes, `⊙` yellow, `→` bright black or red, `∘` magenta, `error:` red, `[cancelled]` yellow); bash output no longer echoed; `error: <message>` uses the provider's `error.message` only; a sub-agent's provider error is printed once (in the `∘ delegate → error:` line) and ends the caller's turn; `[cancelled]` / `error:` start on a fresh line even when the streamed text already ended with a newline; `/help` prints exactly `/help`, `/exit`, `/quit`; commands and empty lines are matched on the trimmed line.
+
+**Left open:** no SIGHUP handler (`sys/on-signal` has `:winch`, `:int`, `:term` only); raw mode is cfmakeraw, which clears a few more input/control flags than the spec lists.
+
+**Metrics.** LOC 2209 across six files (editor 429, new). Binary 33.0 MB.

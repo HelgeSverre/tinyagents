@@ -5,6 +5,7 @@
 ;;   tools.sema      the seven tools, toolsets, transcript summaries
 ;;   providers.sema  provider resolution, openai + anthropic wire formats
 ;;   agents.sema     prompts, the agent loop, delegate, --debug-prompt
+;;   editor.sema     the prompt line editor: raw mode, key decoding, history
 ;;
 ;; `sema build` follows the `load`s and bundles every file; definitions are
 ;; global and late-bound, so the files may refer to each other freely.
@@ -17,37 +18,47 @@
 ;;   - `\xHH;` keeps its semicolon in output; use `\u00HH` for ESC.
 
 ;; ----------------------------------------------------------------------------
-;; Output. Color only when stdout is a TTY and NO_COLOR is unset or empty.
-;; Sema can only test stdin for a TTY (`sys/interactive?`); stdout is probed
-;; by handing the terminal to `sh -c '[ -t 1 ]'` with `proc/run`, which itself
-;; refuses to run without a TTY on stdin. No TTY on stdin → no color.
+;; Output. Color only when stdout is a TTY and NO_COLOR is unset or empty;
+;; the line editor only when stdin and stdout are both TTYs. Sema can test
+;; stdin (`sys/interactive?`) but has no isatty for stdout, so stdout is
+;; probed once by handing the terminal to `sh -c '[ -t 1 ]'` with `proc/run`,
+;; which itself refuses to run without a TTY on stdin. No TTY on stdin → the
+;; answer is "no".
 ;; ----------------------------------------------------------------------------
 
 (def ESC "\u001b")
 (def COLOR? false)
+(def TTY? false)   ; stdin and stdout are both terminals → line editor
 
 (defn stdout-tty? ()
   (try (= (proc/run (list "sh" "-c" "[ -t 1 ]")) 0)
        (catch e false)))
 
-(defn init-color! ()
+(defn init-terminal! ()
   (let ((nc (env "NO_COLOR")))
-    (set! COLOR? (if (and (or (= nc nil) (= nc "")) (sys/interactive?))
-                     (stdout-tty?)
-                     false))))
+    (set! TTY? (and (sys/interactive?) (stdout-tty?)))
+    (set! COLOR? (and TTY? (or (= nc nil) (= nc ""))))))
 
 (defn wrap (code s)
   (if COLOR? (str ESC "[" code "m" s ESC "[0m") s))
 
-(defn dim (s)   (wrap "2"  s))
-(defn bold (s)  (wrap "1"  s))
-(defn cyan (s)  (wrap "36" s))
-(defn green (s) (wrap "32" s))
+(defn bold (s) (wrap "1" s))
+
+;; SPECIFICATION.md → Colors
+(def AGENT-SGR {"coder" "1;36" "planner" "1;33" "explorer" "1;35"})
+(defn agent-tag (agent) (wrap (or (get AGENT-SGR agent) "1") (str "[" agent "]")))
+(defn tool-call-line (s) (str "  " (wrap "33" (str "⊙ " s))))
+(defn result-line (summary)
+  (str "    " (wrap (if (string/starts-with? summary "error: ") "31" "90") (str "→ " summary))))
+(defn delegate-line (s) (str "  " (wrap "35" (str "∘ " s))))
+(defn error-line (msg) (wrap "31" (str "error: " msg)))
+(defn cancelled-line () (wrap "33" "[cancelled]"))
 
 (defn say (s) (display s) (newline))
 (defn print-error (msg) (io/println-error (str "error: " msg)))
 
 (defn fail (code msg)
+  (restore-terminal!)
   (print-error msg)
   (exit code))
 
@@ -77,6 +88,7 @@
 (load "tools.sema")
 (load "providers.sema")
 (load "agents.sema")
+(load "editor.sema")
 
 ;; ----------------------------------------------------------------------------
 ;; One user turn, shared by `--prompt` and the REPL.
@@ -86,7 +98,7 @@
   (log-user-message text ACTIVE-AGENT)
   (clear-cancel!)
   (let ((r (run-agent ACTIVE-AGENT)))
-    (when (= (get r :stop-reason) "cancelled") (say "[cancelled]"))
+    (when (= (get r :stop-reason) "cancelled") (say (cancelled-line)))
     r))
 
 (defn headless-prompt (prompt)
@@ -111,51 +123,44 @@
            (let ((t (get e :type)))
              (cond
                ((and (= t "message") (= (get e :role) "user"))
-                (say (str (bold "> ") (blocks-text (get e :content)))) names)
+                (say (str (prompt-str) (blocks-text (get e :content)))) names)
                ((= t "message")
                 (let ((text (blocks-text (get e :content))))
-                  (when (not (= text "")) (say (str (green (str "[" (or (get e :agent) "coder") "] ")) text))))
+                  (when (not (= text "")) (say (str (agent-tag (or (get e :agent) "coder")) " " text))))
                 names)
                ((and (= t "tool_use") (not (= (get e :name) "delegate")))
                 (print-tool-call (get e :name) (or (get e :input) {}))
                 (assoc names (get e :call_id) (get e :name)))
                ((= t "tool_result")
                 (let ((name (get names (get e :call_id))))
-                  (when (not (= name nil)) (say (dim (str "    → " (result-summary name e))))))
+                  (when (not (= name nil)) (say (result-line (result-summary name e)))))
                 names)
                ((= t "delegate_start")
-                (say (dim (str "  ∘ delegate(" (get e :to) ", \"" (string/take (one-line (get e :brief)) 60) "\")")))
+                (say (delegate-line (str "delegate(" (get e :to) ", \"" (string/take (one-line (get e :brief)) 60) "\")")))
                 names)
                ((= t "delegate_end")
-                (say (dim (str "  ∘ delegate → " (delegate-end-summary (get e :to) (or (get e :summary) "")))))
+                (say (delegate-line (str "delegate → " (delegate-end-summary (get e :to) (or (get e :summary) "")))))
                 names)
                (else names))))
          {}
          (read-session-entries)))
 
 ;; ----------------------------------------------------------------------------
-;; REPL: print the status line, read a line, run the agent step, repeat.
-;;
-;; On a TTY each line is read by a child `bash` (`read -r`) that owns the
-;; terminal through `proc/run`. Sema's SIGINT handler is SA_RESTART, so a
-;; blocked `io/read-line` would swallow Ctrl-C at the idle prompt; the child
-;; dies on it instead, which we treat like Ctrl-D. With stdin not a TTY,
-;; plain `io/read-line`.
+;; REPL. On a TTY each line comes from the line editor (editor.sema), which
+;; restores the terminal before returning. Otherwise `io/read-line`: Sema's
+;; SIGINT handler is SA_RESTART, so Ctrl-C at a piped idle read is swallowed
+;; until the next line or EOF.
 ;; ----------------------------------------------------------------------------
 
-(def READ-SCRIPT
-  "umask 077; IFS= read -r line; rc=$?; [ $rc -ne 0 ] && [ -z \"$line\" ] && exit 3; printf '%s' \"$line\" > \"$1\"")
-
-(defn tty-read-line ()
-  (let* ((tmp (str (sys/temp-dir) "/tinyagent-sema-" (sys/pid) ".line"))
-         (code (try (proc/run (list "bash" "-c" READ-SCRIPT "tinyagent" tmp)) (catch e 3))))
-    (clear-cancel!)
-    (if (and (= code 0) (file/exists? tmp))
-        (let ((line (file/read tmp))) (file/delete tmp) line)
-        nil)))
-
 (defn read-input ()
-  (if (sys/interactive?) (tty-read-line) (io/read-line)))
+  ;; → the submitted line, or nil on Ctrl-D / EOF (cursor on a fresh line).
+  (if TTY?
+      (edit-line)
+      (begin
+        (display "> ")
+        (let ((line (io/read-line)))
+          (newline)
+          line))))
 
 (defn status-line ()
   (str (tilde-path SESSION-CWD)
@@ -164,10 +169,9 @@
        " · " (fmt-count (context-used ACTIVE-AGENT))
        "/" (fmt-count (context-window))))
 
-(def COMMANDS
-  (list "/help   list commands"
-        "/exit   exit (also /quit, Ctrl-D)"
-        "/quit   exit"))
+(defn status-line-styled () (wrap "90" (status-line)))
+
+(def COMMANDS (list "/help" "/exit" "/quit"))
 
 (defn repl-submit (line)
   ;; The key check runs before the first entry; the session file is created
@@ -175,27 +179,31 @@
   (when (= SESSION-ID nil)
     (check-all-keys)
     (open-new-session ACTIVE-AGENT (get (agent-spec ACTIVE-AGENT) :model)))
-  (user-turn line))
+  (user-turn line)
+  (say (status-line-styled)))
 
 (defn repl-loop ()
-  (say (cyan (status-line)))
-  (display (bold "> "))
-  (let ((line (read-input)))
-    (when (and (not (= line nil)) (not (sys/interactive?))) (newline))
-    (cond
-      ((= line nil) (newline) nil)
-      ((or (= line "/exit") (= line "/quit")) nil)
-      ((= line "/help") (for-each say COMMANDS) (repl-loop))
-      ((string/starts-with? line "/")
-       (say (str "unknown command: " line "  (try /help)"))
-       (repl-loop))
-      ((= (string/trim line) "") (repl-loop))
-      (else (repl-submit line) (repl-loop)))))
+  (let ((raw (read-input)))
+    (if (= raw nil)
+        nil
+        (let ((line (string/trim raw)))
+          (cond
+            ((or (= line "/exit") (= line "/quit")) nil)
+            (else
+             (cond
+               ((= line "") nil)
+               ((= line "/help") (for-each say COMMANDS))
+               ((string/starts-with? line "/") (say (str "unknown command: " line "  (try /help)")))
+               (else (repl-submit line)))
+             (repl-loop)))))))
 
 (defn run-repl (resumed?)
   (install-sigint!)
+  (when TTY? (install-sigterm!))
+  (say (status-line-styled))
   (when resumed? (replay-session))
-  (repl-loop)
+  (try (repl-loop) (catch e (restore-terminal!) (throw e)))
+  (restore-terminal!)
   (exit 0))
 
 ;; ----------------------------------------------------------------------------
@@ -255,7 +263,7 @@
       (exit 0))
     (when (not (= tool-test nil)) (run-tool-test (first tool-test) (nth tool-test 1)))
     (validate-providers)
-    (init-color!)
+    (init-terminal!)
     (let ((session-agent (if (= resume nil) nil (reopen-session resume))))
       (set! ACTIVE-AGENT (pick-agent (flag-1 opts "--agent") session-agent)))
     (cond

@@ -1,0 +1,429 @@
+;; editor.sema — the prompt line editor (SPECIFICATION.md → Prompt line editor).
+;;
+;; Active only when stdin and stdout are both TTYs. It owns one row while the
+;; user types and hands the terminal back, cooked, before anything else runs.
+;;
+;; Input is raw bytes, decoded here per the spec's key table, not
+;; `io/read-key`'s maps: those lose the bytes (`ESC[97u` and `a` decode alike,
+;; invalid UTF-8 becomes "?", `ESC[1;1D` becomes a plain Left), and the spec
+;; wants everything unlisted swallowed. One background task owns stdin and
+;; feeds a channel with whatever `stream/read` returns; the editor polls the
+;; channel between 5 ms `async/sleep`s, which is also what times a lone ESC.
+;; The pattern comes from sema-coder's terminal_input.sema.
+;;
+;; The reader lives for the whole process. During a turn (cooked mode) it sits
+;; in a canonical-mode `read`, so a line typed ahead arrives at the next prompt
+;; as bytes, Enter included; the kernel wakes that `read` when raw mode comes
+;; back, so no keystroke waits for a newline.
+
+;; ----------------------------------------------------------------------------
+;; Terminal mode. Three states:
+;;   saved  — the settings found at the first prompt (`stty -g`), restored
+;;            exactly on every exit path;
+;;   turn   — saved minus ECHOCTL (cooked, so SIGINT cancels, but the kernel
+;;            does not echo `^C` into the transcript);
+;;   raw    — while editing: `io/tty-raw!` from the turn state. That is
+;;            cfmakeraw + VMIN=1/VTIME=0, which clears every flag the spec
+;;            lists and also OPOST; `stty opost` puts OPOST back. Its restore
+;;            token returns to the turn state.
+;; `exit` is `std::process::exit` (no interpreter teardown), so every exit
+;; path calls `restore-terminal!` itself.
+;; ----------------------------------------------------------------------------
+
+(def SAVED-STTY nil)
+(def RAW-TOKEN nil)
+
+(defn out (s) (display s) (io/flush))
+
+(defn stty! (args)
+  ;; Not `proc/run`: it saves the termios around the child and puts it back,
+  ;; undoing whatever stty set. Under `shell` the child is in a background
+  ;; process group, where tcsetattr stops on SIGTTOU unless that is ignored.
+  (try (shell (str "trap '' TTOU; stty " args " </dev/tty")) (catch e nil)))
+
+(defn save-terminal! ()
+  ;; One fork: read the settings, then switch to the turn state.
+  (when (= SAVED-STTY nil)
+    (let* ((r (try (shell "stty -g </dev/tty && { trap '' TTOU; stty -echoctl </dev/tty; }") (catch e nil)))
+           (g (if (map? r) (string/trim (or (get r :stdout) "")) "")))
+      (set! SAVED-STTY (if (and (map? r) (= (get r :exit-code) 0) (not (= g ""))) g "")))))
+
+(defn enter-raw! ()
+  (save-terminal!)
+  (when (= RAW-TOKEN nil)
+    (set! RAW-TOKEN (io/tty-raw!))
+    (stty! "opost")
+    (out (str ESC "[?2004h"))))
+
+(defn leave-raw! ()
+  ;; Raw → turn state.
+  (when (not (= RAW-TOKEN nil))
+    (out (str ESC "[?2004l"))
+    (io/tty-restore! RAW-TOKEN)
+    (set! RAW-TOKEN nil)))
+
+(defn restore-terminal! ()
+  ;; Any state → the saved settings, exactly. For exit paths.
+  (leave-raw!)
+  (when (and (string? SAVED-STTY) (not (= SAVED-STTY "")))
+    (stty! SAVED-STTY)))
+
+(defn install-sigterm! ()
+  ;; Runs at the next `sys/check-signals`: the editor polls it every 5 ms,
+  ;; turns poll it between reads.
+  (sys/on-signal :term (fn () (restore-terminal!) (exit 143))))
+
+;; ----------------------------------------------------------------------------
+;; stdin reader task + byte buffer
+;; ----------------------------------------------------------------------------
+
+(def IN-CH nil)
+(def IN-BUF #u8())
+(def IN-EOF false)
+(def ESC-AT nil)
+(def ESC-WAIT-MS 50)
+
+(defn start-reader! ()
+  (when (= IN-CH nil)
+    (let ((ch (channel/new 64)))
+      (set! IN-CH ch)
+      (async/spawn
+        (fn ()
+          (let loop ()
+            (let ((chunk (try (stream/read *stdin* 4096) (catch e #u8()))))
+              (channel/send ch chunk)
+              (when (> (bytes/length chunk) 0) (loop)))))))))
+
+(defn fill-input! ()
+  (let ((chunk (channel/try-recv IN-CH)))
+    (when (and chunk (not IN-EOF))
+      (if (= (bytes/length chunk) 0)
+          (set! IN-EOF true)
+          (set! IN-BUF (bytevector/append IN-BUF chunk)))
+      (fill-input!))))
+
+;; ----------------------------------------------------------------------------
+;; Decoding. `parse-event` → (event used-bytes), or nil while the sequence is
+;; incomplete. Events: (:text "<string>") (:paste "<string>") (:ctrl <byte>)
+;; (:key <name>) (:ignore).
+;; ----------------------------------------------------------------------------
+
+(def PASTE-START (string/to-utf8 "\u001b[200~"))
+(def PASTE-END (string/to-utf8 "\u001b[201~"))
+
+(def CSI-KEYS
+  {"D" :left "C" :right "A" :up "B" :down
+   "1;5D" :word-left "1;5C" :word-right
+   "H" :home "1~" :home "7~" :home
+   "F" :end "4~" :end "8~" :end
+   "3~" :delete})
+
+(def SS3-KEYS {"D" :left "C" :right "A" :up "B" :down "H" :home "F" :end})
+
+(defn utf8-width (lead)
+  (cond ((and (>= lead 194) (<= lead 223)) 2)
+        ((and (>= lead 224) (<= lead 239)) 3)
+        ((and (>= lead 240) (<= lead 244)) 4)
+        (else 0)))
+
+(defn continuation-bytes? (buf from to)
+  (or (>= from to)
+      (and (= (bit/and (bytes/ref buf from) 192) 128)
+           (continuation-bytes? buf (+ from 1) to))))
+
+(defn parse-utf8 (buf at)
+  ;; One codepoint starting at `at`. → (string used) | (nil used) | nil
+  (let* ((n (bytes/length buf))
+         (w (utf8-width (bytes/ref buf at))))
+    (cond
+      ((= w 0) (list nil 1))
+      ((< (- n at) w) nil)
+      ((not (continuation-bytes? buf (+ at 1) (+ at w))) (list nil 1))
+      (else (list (try (bytes/->string buf at (+ at w)) (catch e nil)) w)))))
+
+(defn csi-end (buf i)
+  ;; Index of the final byte (0x40–0x7E), (:bad i) at a byte that cannot be
+  ;; part of a CSI, or nil when the sequence is still incomplete.
+  (if (>= i (bytes/length buf))
+      nil
+      (let ((b (bytes/ref buf i)))
+        (cond ((and (>= b 64) (<= b 126)) i)
+              ((or (< b 32) (> b 126)) (list :bad i))
+              (else (csi-end buf (+ i 1)))))))
+
+(defn bytes-prefix? (buf prefix)
+  (let ((m (bytes/length prefix)))
+    (and (>= (bytes/length buf) m)
+         (= (bytes/slice buf 0 m) prefix))))
+
+(defn parse-csi (buf)
+  (let ((end (csi-end buf 2)))
+    (cond
+      ((= end nil) nil)
+      ((list? end) (list (list :ignore) (nth end 1)))
+      ((bytes-prefix? buf PASTE-START)
+       (let ((stop (bytes/find buf PASTE-END (bytes/length PASTE-START))))
+         (if (number? stop)
+             (list (list :paste (decode-lossy (bytes/slice buf (bytes/length PASTE-START) stop)))
+                   (+ stop (bytes/length PASTE-END)))
+             nil)))
+      (else
+       (let ((name (get CSI-KEYS (bytes/->string buf 2 (+ end 1)))))
+         (list (if name (list :key name) (list :ignore)) (+ end 1)))))))
+
+(defn parse-escape (buf expired?)
+  (let ((n (bytes/length buf)))
+    (if (= n 1)
+        (if expired? (list (list :ignore) 1) nil)
+        (let ((b1 (bytes/ref buf 1)))
+          (cond
+            ((= b1 91) (parse-csi buf))                       ; ESC [
+            ((= b1 79)                                       ; ESC O
+             (if (< n 3)
+                 nil
+                 (let ((name (get SS3-KEYS (bytes/->string buf 2 3))))
+                   (list (if name (list :key name) (list :ignore)) 3))))
+            ((= b1 98) (list (list :key :word-left) 2))      ; ESC b
+            ((= b1 102) (list (list :key :word-right) 2))    ; ESC f
+            ((= b1 27) (list (list :ignore) 1))
+            ((< b1 128) (list (list :ignore) 2))
+            (else (let ((u (parse-utf8 buf 1)))
+                    (if (= u nil) nil (list (list :ignore) (+ 1 (nth u 1)))))))))))
+
+(defn parse-event (buf expired?)
+  (let ((b (bytes/ref buf 0)))
+    (cond
+      ((= b 27) (parse-escape buf expired?))
+      ((or (= b 127) (= b 8)) (list (list :key :backspace) 1))
+      ((or (= b 13) (= b 10)) (list (list :key :enter) 1))
+      ((< b 32) (list (list :ctrl b) 1))
+      ((< b 128) (list (list :text (string/from-codepoints (list b))) 1))
+      (else (let ((u (parse-utf8 buf 0)))
+              (cond ((= u nil) nil)
+                    ((= (first u) nil) (list (list :ignore) (nth u 1)))
+                    (else (list (list :text (first u)) (nth u 1)))))))))
+
+(defn decode-lossy (bytes)
+  ;; Pasted bytes → string; invalid UTF-8 is dropped byte by byte.
+  (let ((s (try (bytes/->string bytes) (catch e nil))))
+    (if s
+        s
+        (let loop ((at 0) (acc ""))
+          (if (>= at (bytes/length bytes))
+              acc
+              (let ((b (bytes/ref bytes at)))
+                (if (< b 128)
+                    (loop (+ at 1) (str acc (string/from-codepoints (list b))))
+                    (let ((u (parse-utf8 bytes at)))
+                      (cond ((= u nil) acc)
+                            ((= (first u) nil) (loop (+ at (nth u 1)) acc))
+                            (else (loop (+ at (nth u 1)) (str acc (first u)))))))))))))
+
+(defn next-event ()
+  ;; Blocks (cooperatively) until one event is decoded, or (:eof).
+  (sys/check-signals)
+  (fill-input!)
+  (let* ((n (bytes/length IN-BUF))
+         (lone? (and (= n 1) (= (bytes/ref IN-BUF 0) 27)))
+         (now (time-ms)))
+    (if lone? (when (= ESC-AT nil) (set! ESC-AT now)) (set! ESC-AT nil))
+    (let ((p (if (= n 0) nil (parse-event IN-BUF (and lone? (>= (- now ESC-AT) ESC-WAIT-MS))))))
+      (cond
+        (p (set! IN-BUF (bytes/slice IN-BUF (nth p 1)))
+           (set! ESC-AT nil)
+           (first p))
+        (IN-EOF (set! IN-BUF #u8()) (list :eof))
+        (else (async/sleep 5) (next-event))))))
+
+;; ----------------------------------------------------------------------------
+;; Display width and the horizontal-scroll window
+;; ----------------------------------------------------------------------------
+
+(def WIDE-RANGES
+  (list (list 4352 4447) (list 11904 12350) (list 12353 13311) (list 13312 19903)
+        (list 19968 40959) (list 40960 42191) (list 44032 55203) (list 63744 64255)
+        (list 65072 65103) (list 65280 65376) (list 65504 65510) (list 127744 128591)
+        (list 129280 129535) (list 131072 262141)))
+
+(def ZERO-RANGES (list (list 768 879) (list 8203 8207) (list 65024 65039)))
+
+(defn in-ranges? (cp ranges)
+  (any? (fn (r) (and (>= cp (first r)) (<= cp (nth r 1)))) ranges))
+
+(defn cp-width (cp)
+  (cond ((< cp 768) 1)
+        ((in-ranges? cp ZERO-RANGES) 0)
+        ((in-ranges? cp WIDE-RANGES) 2)
+        (else 1)))
+
+(def PROMPT-WIDTH 2)
+
+(defn term-cols ()
+  (let ((sz (sys/term-size)))
+    (if (and (map? sz) (number? (get sz :cols)) (> (get sz :cols) 0)) (get sz :cols) 80)))
+
+(defn sum (xs) (foldl + 0 xs))
+
+(defn scroll-start (ws pos cols start total)
+  ;; ws = widths from `start` on; total = w(start..pos). → (start total)
+  (if (and (>= (+ PROMPT-WIDTH total) cols) (< start pos))
+      (scroll-start (rest ws) pos cols (+ start 1) (- total (first ws)))
+      (list start total)))
+
+(defn scroll-end (rev-ws end start cols total)
+  ;; rev-ws = widths of start..end, last first; total = w(start..end).
+  (if (and (> (+ PROMPT-WIDTH total) cols) (> end start))
+      (scroll-end (rest rev-ws) (- end 1) start cols (- total (first rev-ws)))
+      end))
+
+(defn prompt-str () (bold "> "))
+
+(defn draw-line (buf pos)
+  (let* ((cols (term-cols))
+         (ws (map cp-width buf))
+         (s (scroll-start ws pos cols 0 (sum (take pos ws))))
+         (start (first s))
+         (tail (drop start ws))
+         (end (scroll-end (reverse tail) (length buf) start cols (sum tail)))
+         (col (+ PROMPT-WIDTH (nth s 1))))
+    (out (str "\r" (prompt-str)
+              (string/from-codepoints (take (- end start) (drop start buf)))
+              ESC "[0K\r"
+              (if (> col 0) (str ESC "[" col "C") "")))))
+
+(defn draw-full (buf suffix)
+  ;; The whole buffer, unscrolled (it may wrap), then `suffix`.
+  (out (str "\r" (prompt-str) (string/from-codepoints buf) ESC "[0K" suffix)))
+
+;; ----------------------------------------------------------------------------
+;; Editing
+;; ----------------------------------------------------------------------------
+
+(def HISTORY (list))   ; oldest first
+
+(defn count-while (pred xs)
+  (if (and (not (empty? xs)) (pred (first xs))) (+ 1 (count-while pred (rest xs))) 0))
+
+(defn space? (cp) (= cp 32))
+(defn non-space? (cp) (not (= cp 32)))
+
+(defn word-left-pos (buf pos)
+  (let* ((left (reverse (take pos buf)))
+         (spaces (count-while space? left)))
+    (- pos spaces (count-while non-space? (drop spaces left)))))
+
+(defn word-right-pos (buf pos)
+  (let* ((right (drop pos buf))
+         (spaces (count-while space? right)))
+    (+ pos spaces (count-while non-space? (drop spaces right)))))
+
+(defn sanitize-paste (s)
+  ;; CR, LF and Tab become one space each; other control characters drop.
+  (filter (fn (cp) (and (>= cp 32) (not (= cp 127))))
+          (map (fn (cp) (if (or (= cp 13) (= cp 10) (= cp 9)) 32 cp)) (string/codepoints s))))
+
+(defn ed-insert (st cps)
+  (let ((buf (get st :buf)) (pos (get st :pos)))
+    (assoc (assoc st :buf (append (take pos buf) cps (drop pos buf)))
+           :pos (+ pos (length cps)))))
+
+(defn ed-delete (st from to)
+  ;; Remove codepoints from..to-1; the cursor lands on `from`.
+  (let ((buf (get st :buf)))
+    (assoc (assoc st :buf (append (take from buf) (drop to buf))) :pos from)))
+
+(defn ed-move (st pos) (assoc st :pos (max 0 (min pos (length (get st :buf))))))
+
+(defn ed-recall (st idx)
+  ;; idx = nil → the draft, else a history entry; cursor to the end.
+  (let ((buf (if (= idx nil) (get st :draft) (string/codepoints (nth HISTORY idx)))))
+    (assoc (assoc (assoc st :hidx idx) :buf buf) :pos (length buf))))
+
+(defn ed-history-up (st)
+  (let ((idx (get st :hidx)) (n (length HISTORY)))
+    (cond ((= n 0) st)
+          ((= idx nil) (ed-recall (assoc st :draft (get st :buf)) (- n 1)))
+          ((> idx 0) (ed-recall st (- idx 1)))
+          (else st))))
+
+(defn ed-history-down (st)
+  (let ((idx (get st :hidx)))
+    (cond ((= idx nil) st)
+          ((< idx (- (length HISTORY) 1)) (ed-recall st (+ idx 1)))
+          (else (ed-recall st nil)))))
+
+(def EMPTY-EDIT {:buf (list) :pos 0 :hidx nil :draft (list)})
+
+(defn ed-key (st name)
+  (let ((buf (get st :buf)) (pos (get st :pos)))
+    (cond
+      ((= name :backspace) (if (> pos 0) (ed-delete st (- pos 1) pos) st))
+      ((= name :delete) (if (< pos (length buf)) (ed-delete st pos (+ pos 1)) st))
+      ((= name :left) (ed-move st (- pos 1)))
+      ((= name :right) (ed-move st (+ pos 1)))
+      ((= name :word-left) (ed-move st (word-left-pos buf pos)))
+      ((= name :word-right) (ed-move st (word-right-pos buf pos)))
+      ((= name :home) (ed-move st 0))
+      ((= name :end) (ed-move st (length buf)))
+      ((= name :up) (ed-history-up st))
+      ((= name :down) (ed-history-down st))
+      (else st))))
+
+(def CTRL-KEYS
+  {1 :home 2 :left 5 :end 6 :right 14 :down 16 :up})
+
+(defn ed-ctrl (st b)
+  (let ((buf (get st :buf)) (pos (get st :pos)))
+    (cond
+      ((= b 21) (ed-delete st 0 pos))                                   ; Ctrl-U
+      ((= b 11) (assoc st :buf (take pos buf)))                         ; Ctrl-K
+      ((= b 23) (ed-delete st (word-left-pos buf pos) pos))             ; Ctrl-W
+      ((= b 4) (ed-key st :delete))                                     ; Ctrl-D, non-empty
+      ((get CTRL-KEYS b) (ed-key st (get CTRL-KEYS b)))
+      (else st))))
+
+(defn edit-loop (st)
+  ;; → the submitted line, or nil for Ctrl-D on an empty line / EOF.
+  (let* ((ev (next-event))
+         (kind (first ev))
+         (arg (if (> (length ev) 1) (nth ev 1) nil))
+         (blank? (empty? (get st :buf))))
+    (cond
+      ((or (= kind :eof) (and (= kind :ctrl) (= arg 4) blank?))
+       (out "\r\n")
+       nil)
+      ((and (= kind :key) (= arg :enter))
+       (draw-full (get st :buf) "\r\n")
+       (string/from-codepoints (get st :buf)))
+      ((and (= kind :ctrl) (= arg 3))                                  ; Ctrl-C
+       (draw-full (get st :buf) "^C\r\n")
+       (draw-line (list) 0)
+       (edit-loop EMPTY-EDIT))
+      ((and (= kind :ctrl) (= arg 12))                                 ; Ctrl-L
+       (out (str ESC "[H" ESC "[2J" (status-line-styled) "\r\n"))
+       (draw-line (get st :buf) (get st :pos))
+       (edit-loop st))
+      (else
+       (let ((st2 (cond ((= kind :text) (ed-insert st (string/codepoints arg)))
+                        ((= kind :paste) (ed-insert st (sanitize-paste arg)))
+                        ((= kind :key) (ed-key st arg))
+                        ((= kind :ctrl) (ed-ctrl st arg))
+                        (else st))))
+         (draw-line (get st2 :buf) (get st2 :pos))
+         (edit-loop st2))))))
+
+(defn remember! (line)
+  (when (and (not (= line ""))
+             (or (empty? HISTORY) (not (= line (last HISTORY)))))
+    (set! HISTORY (append HISTORY (list line)))))
+
+(defn edit-line ()
+  ;; One prompt: raw mode on, edit, raw mode off. → line | nil
+  (start-reader!)
+  (enter-raw!)
+  (draw-line (list) 0)
+  (let ((line (try (edit-loop EMPTY-EDIT)
+                   (catch e (restore-terminal!) (throw e)))))
+    (leave-raw!)
+    (when line (remember! line))
+    line))

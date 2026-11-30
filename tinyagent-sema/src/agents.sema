@@ -37,13 +37,14 @@
 ;; ----------------------------------------------------------------------------
 
 (defn print-tool-call (name input)
-  (say (dim (str "  ⊙ " name "(" (arg-summary name input) ")"))))
+  (say (tool-call-line (str name "(" (arg-summary name input) ")"))))
 
 (defn run-tools (tool-uses agent)
   ;; Sequentially, in the order the model emitted them.
-  ;; → true when every tool ran, false when SIGINT cancelled one.
+  ;; → :ok when every tool ran, :cancelled when SIGINT cancelled one,
+  ;; :error when a delegated sub-agent hit a provider error.
   (if (empty? tool-uses)
-      true
+      :ok
       (let* ((tu (first tool-uses))
              (name (get tu :name))
              (input (or (get tu :input) {}))
@@ -57,8 +58,11 @@
                (cancel? (cancelled?))
                (result (if cancel? (tool-error CANCELLED-RESULT) raw)))
           (log-tool-result id result agent)
-          (when (not delegate?) (say (dim (str "    → " (result-summary name result)))))
-          (if cancel? false (run-tools (rest tool-uses) agent))))))
+          (when (not delegate?) (say (result-line (result-summary name result))))
+          (cond (cancel? :cancelled)
+                ;; A sub-agent's provider error ends the caller's turn too.
+                (DELEGATE-FAILED (set! DELEGATE-FAILED false) :error)
+                (else (run-tools (rest tool-uses) agent)))))))
 
 (defn run-agent (agent)
   (run-agent-step (agent-spec agent) {:turns 0 :tools 0 :in 0 :out 0 :text ""}))
@@ -68,15 +72,16 @@
 
 (defn run-agent-step (spec totals)
   (if (>= (get totals :turns) AGENT-MAX-TURNS)
-      (begin (say (str "error: stopped after " AGENT-MAX-TURNS " model round-trips"))
+      (begin (say (error-line (str "stopped after " AGENT-MAX-TURNS " model round-trips")))
              (stop-with totals "loop_cap"))
       (let* ((agent (get spec :agent))
              (conv (build-conversation agent))
              (system (str (system-prompt agent (get spec :model)) "\n\n" (history-manifest conv)))
-             (_ (set! TEXT-PREFIX (green (str "[" agent "] "))))
+             (_ (set! TEXT-PREFIX (str (agent-tag agent) " ")))
              (_ (set! TEXT-STARTED false))
+             (_ (set! TEXT-BOL true))
              (turn (provider-turn spec system (get conv :msgs))))
-        (when TEXT-STARTED (newline))
+        (when (not TEXT-BOL) (newline))
         (cond
           ((get turn :cancelled)
            ;; Keep non-empty partial text; nothing is logged before the first token.
@@ -86,7 +91,8 @@
                                  agent))
            (stop-with totals "cancelled"))
           ((get turn :error)
-           (say (str "error: " (get turn :error)))
+           ;; A sub-agent's error is printed once, in the `∘ delegate → error:` line.
+           (when (= DELEGATE-DEPTH 0) (say (error-line (get turn :error))))
            (assoc (stop-with totals "error") :error (get turn :error)))
           (else
            (let* ((tool-uses (filter tool-use-block? (get turn :content)))
@@ -99,10 +105,12 @@
              ;; A provider error or an empty reply never writes a message.
              (when (not (empty? (get turn :content)))
                (log-assistant-turn turn agent))
-             (cond
-               ((empty? tool-uses) (stop-with after (get turn :stop-reason)))
-               ((run-tools tool-uses agent) (run-agent-step spec after))
-               (else (stop-with after "cancelled")))))))))
+             (if (empty? tool-uses)
+                 (stop-with after (get turn :stop-reason))
+                 (let ((ran (run-tools tool-uses agent)))
+                   (cond ((= ran :ok) (run-agent-step spec after))
+                         ((= ran :error) (stop-with after "error"))
+                         (else (stop-with after "cancelled")))))))))))
 
 ;; ----------------------------------------------------------------------------
 ;; delegate(agent, brief). The sub-agent's entries are tagged with its own
@@ -111,13 +119,15 @@
 ;; ----------------------------------------------------------------------------
 
 (def DELEGATE-TARGETS (list "explorer" "planner"))
+(def DELEGATE-DEPTH 0)
+(def DELEGATE-FAILED false)
 
 (defn delegate-rejected (args msg)
   ;; No sub-agent ran: the start line, then the error, and no delegate entries.
   (let ((r (tool-error msg)))
-    (say (dim (str "  ∘ delegate(" (or (get args :agent) "") ", \""
-                   (string/take (one-line (or (get args :brief) "")) 60) "\")")))
-    (say (dim (str "    → " (result-summary "delegate" r))))
+    (say (delegate-line (str "delegate(" (or (get args :agent) "") ", \""
+                             (string/take (one-line (or (get args :brief) "")) 60) "\")")))
+    (say (result-line (result-summary "delegate" r)))
     r))
 
 (defn delegate-end-summary (target summary)
@@ -138,10 +148,12 @@
        (delegate-rejected args (str "unknown delegate agent \"" target "\" (expected explorer or planner)")))
       ((or (not (string? brief)) (= (string/trim brief) "")) (delegate-rejected args "missing required arg \"brief\""))
       (else
-       (say (dim (str "  ∘ delegate(" target ", \"" (string/take (one-line brief) 60) "\")")))
+       (say (delegate-line (str "delegate(" target ", \"" (string/take (one-line brief) 60) "\")")))
        (append-entry (entry "delegate_start" {:from caller :to target :parent_call_id call-id :brief brief}))
        (log-user-message brief target)
-       (let* ((r (run-agent target))
+       (set! DELEGATE-DEPTH (+ DELEGATE-DEPTH 1))
+       (let* ((r (try (run-agent target) (catch e (set! DELEGATE-DEPTH (- DELEGATE-DEPTH 1)) (throw e))))
+              (_ (set! DELEGATE-DEPTH (- DELEGATE-DEPTH 1)))
               (ok? (get r :ok))
               (summary (cond ((= (get r :stop-reason) "cancelled") CANCELLED-RESULT)
                              (ok? (get r :text))
@@ -149,7 +161,8 @@
                                         (if (get r :error) (str "error: " (get r :error)) (get r :stop-reason)) ")"
                                         (if (= (get r :text) "") "" (str ": " (get r :text))))))))
          (append-entry (entry "delegate_end" {:from caller :to target :parent_call_id call-id :summary summary}))
-         (say (dim (str "  ∘ delegate → " (delegate-end-summary target summary))))
+         (say (delegate-line (str "delegate → " (delegate-end-summary target summary))))
+         (when (= (get r :stop-reason) "error") (set! DELEGATE-FAILED true))
          (if ok? (tool-ok summary) (tool-error summary)))))))
 
 ;; ----------------------------------------------------------------------------
