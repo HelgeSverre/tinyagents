@@ -26,7 +26,6 @@ private const val MAX_ROUND_TRIPS = 50
 interface TurnObserver {
     fun text(agent: String, chunk: String)
     fun toolCall(name: String, input: JsonObject)
-    fun toolOutput(chunk: String)
     fun toolDone(name: String, result: ToolResult)
     /** A delegate that started has ended: `<n> chars`, `cancelled` or `error: <message>`. */
     fun delegateEnd(outcome: String)
@@ -128,13 +127,17 @@ class AgentRuntime(
                     delegate(kind, call.callId, target, brief)
                 }
                 val result = try {
-                    runTool(call.name, call.input, ctx) { observer.toolOutput(it) }
+                    runTool(call.name, call.input, ctx)   // tool output is not echoed
                 } catch (ce: CancellationException) {
                     withContext(NonCancellable) {
                         if (!delegated) observer.toolDone(call.name, ToolResult.CANCELLED)
                         log.append(resultEntry(agent, call.callId, ToolResult.CANCELLED))
                     }
                     throw ce
+                } catch (df: DelegateFailed) {
+                    // The sub-agent's provider error ends this turn too; answer the call first so the log stays paired.
+                    log.append(resultEntry(agent, call.callId, ToolResult.error(df.summary)))
+                    throw df
                 }
                 if (!delegated) observer.toolDone(call.name, result)
                 log.append(resultEntry(agent, call.callId, result))
@@ -165,10 +168,15 @@ class AgentRuntime(
         } catch (ce: CancellationException) {
             withContext(NonCancellable) { observer.delegateEnd("cancelled") }
             throw ce
+        } catch (e: DelegateFailed) {
+            // A nested delegate already printed its line; this span ends with the same error.
+            summary = e.summary
+            observer.delegateEnd("error: ${e.message}")
+            throw DelegateFailed(e.message.orEmpty(), "${to.id} failed: ${e.message}")
         } catch (e: Exception) {
             summary = "${to.id} failed: ${errorMessage(e)}"
             observer.delegateEnd("error: ${errorMessage(e)}")
-            return ToolResult.error(summary)
+            throw DelegateFailed(errorMessage(e), summary)
         } finally {
             withContext(NonCancellable) {
                 stamp().let { (id, ts) -> log.append(Entry.DelegateEnd(id, ts, from.id, to.id, parentCallId, summary)) }
@@ -176,6 +184,13 @@ class AgentRuntime(
         }
     }
 }
+
+/**
+ * SPEC §Transcript format: a sub-agent's provider error ends the caller's
+ * turn too. Its `∘ delegate → error: <message>` line is the only place the
+ * error is printed, so the REPL and `--prompt` catch this without printing.
+ */
+class DelegateFailed(message: String, val summary: String) : RuntimeException(message)
 
 /** `error.message` for provider errors, the exception message otherwise. */
 fun errorMessage(e: Throwable): String = when (e) {

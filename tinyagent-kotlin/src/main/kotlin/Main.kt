@@ -128,6 +128,9 @@ private fun runPrompt(settings: Settings, agent: AgentKind, resumeId: String?, t
                 } catch (_: CancellationException) {
                     renderer.cancelled()
                     1
+                } catch (_: DelegateFailed) {
+                    renderer.endText()
+                    1
                 } catch (e: Exception) {
                     renderer.error(errorMessage(e))
                     1
