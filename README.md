@@ -2,10 +2,10 @@
 
 [![license](https://img.shields.io/badge/license-MIT-1a7f37?style=flat-square&labelColor=24292f)](LICENSE)
 [![complete](https://img.shields.io/badge/complete-8%20of%208-8250df?style=flat-square&labelColor=24292f)](#implementations)
-[![planned](https://img.shields.io/badge/planned-49-57606a?style=flat-square&labelColor=24292f)](#planned-languages)
+[![planned](https://img.shields.io/badge/planned-52-57606a?style=flat-square&labelColor=24292f)](#planned-languages)
 [![spec](https://img.shields.io/badge/spec-SPECIFICATION.md-9a6700?style=flat-square&labelColor=24292f)](SPECIFICATION.md)
 
-A minimal AI coding agent with an inline-TUI — specified once, reimplemented in many languages to compare how each language expresses the same problem.
+A minimal AI coding agent with a scrollback transcript and a one-line prompt editor — specified once, reimplemented in many languages to compare how each language expresses the same problem.
 
 One authoritative specification ([`SPECIFICATION.md`](SPECIFICATION.md)). Many parallel implementations under `tinyagent-<lang>/`. Identical feature set, identical command surface, identical on-disk JSONL format. Different idioms, different tradeoffs, different shapes.
 
@@ -32,16 +32,95 @@ Per-track detail — progress, build notes, deviations, tradeoffs — lives in e
 
 _Not started. These get picked up once the spec and the reference tracks are tight enough that an agent can take one from an empty directory to a passing step 8 on its own._
 
-| Language        | Status         | Language       | Status         | Language           | Status         |
-| --------------- | -------------- | -------------- | -------------- | ------------------ | -------------- |
-| Rust            | ⬜ Not started | Go             | ⬜ Not started | Zig                | ⬜ Not started |
-| C               | ⬜ Not started | C++            | ⬜ Not started | Odin               | ⬜ Not started |
-| Gleam           | ⬜ Not started | Elixir         | ⬜ Not started | Erlang             | ⬜ Not started |
-| Haskell         | ⬜ Not started | Clojure        | ⬜ Not started | Common Lisp        | ⬜ Not started |
-| Racket          | ⬜ Not started | Crystal        | ⬜ Not started | Ruby               | ⬜ Not started |
-| Python          | ⬜ Not started | TypeScript/Bun | ⬜ Not started | PHP                | ⬜ Not started |
-| Lua             | ⬜ Not started | Java           | ⬜ Not started | C#                 | ⬜ Not started |
-| Scala           | ⬜ Not started | Julia          | ⬜ Not started | Roc                | ⬜ Not started |
+_Chosen for paradigm contrast rather than for convenience: every entry below is ⬜ not started, and every one of them has to clear the same axioms — one binary, prompts embedded at build time, no alternate screen, cold start under 300 ms. A few (PowerShell, Smalltalk, Julia) land outside that last budget by construction; the build-file runners (Make, Just, Jake) land outside the one-binary axiom entirely. Closing those gaps, or documenting precisely why they can't be closed, is part of the result. Directory naming is always `tinyagent-<lang>/`._
+
+#### Systems & low-level
+
+| Language                                  | What it stresses                                                          |
+| ----------------------------------------- | ------------------------------------------------------------------------- |
+| [Rust](https://www.rust-lang.org)         | Ownership, `tokio`/`reqwest`; the obvious reference for the 300 ms budget |
+| [Go](https://go.dev)                      | Goroutines, `net/http` streaming, one static binary for free              |
+| [Zig](https://ziglang.org)                | Comptime, manual allocation, `std.http`, error unions everywhere          |
+| [C](https://en.cppreference.com/w/c)      | The floor: no deps at all, hand-rolled JSON and SSE, deliberate footguns  |
+| [C++](https://isocpp.org)                 | RAII + `<format>`; how much stdlib before the comparison stops meaning something |
+| [Odin](https://odin-lang.org)             | Data-oriented, explicit allocators, `core:` stdlib, no OOP to hide behind |
+| [D](https://dlang.org)                    | CTFE and mixins do the codegen; GC vs `@nogc`, ranges, `ldc2`             |
+| [Ada](https://ada-lang.io)                | Contracts, strong typing and tasking; a safety-critical posture           |
+| [Hare](https://harelang.org)              | No runtime, no generics, small stdlib; C's discipline, modern spelling    |
+| [C3](https://c3-lang.org)                 | C evolution: modules, contracts, optionals, slices                        |
+| [Hylo](https://hylo-lang.org)             | Mutable value semantics and lifetimes without a borrow checker            |
+
+#### Functional & type-theoretic
+
+| Language                                    | What it stresses                                                       |
+| ------------------------------------------- | ---------------------------------------------------------------------- |
+| [Haskell](https://www.haskell.org)          | Laziness and monad transformers, then strictness annotations to hit 300 ms |
+| [Gleam](https://gleam.run)                  | BEAM concurrency with a Rust-ish type system; OTP supervises delegates |
+| [Elixir](https://elixir-lang.org)           | Actors, `Task`/`GenServer`, config as data; the script-vs-release gap  |
+| [Erlang](https://www.erlang.org)            | The purest actor story; records vs maps vs binaries as the data model  |
+| [Clojure](https://clojure.org)              | Transducers and `deps.edn`; JVM cold start is the fight                |
+| [Common Lisp](https://common-lisp.net)      | Macros all the way down; image vs dumped executable                    |
+| [Racket](https://racket-lang.org)           | `#lang`, contracts, typed/untyped module boundaries                    |
+| [Roc](https://roc-lang.org)                 | Platform/application split; how much of the agent lives in the host    |
+| [Standard ML](https://sml-family.org)       | MLton's whole-program optimisation, functors, zero FFI ceremony        |
+| [Koka](https://koka-lang.github.io)         | Algebraic effect handlers + Perceus reference counting, compiles to C  |
+| [Lean 4](https://lean-lang.org)             | Dependent types, `do`-notation IO, its own runtime and `lake`          |
+| [ReScript](https://rescript-lang.org)       | OCaml semantics, JS output, near-instant compiler, tiny runtime        |
+
+#### JVM, .NET & managed
+
+| Language                                             | What it stresses                                                   |
+| ---------------------------------------------------- | ------------------------------------------------------------------ |
+| [Java](https://dev.java)                             | Virtual threads vs one thread per stream; `jlink` and native-image budget |
+| [C#](https://dot.net)                                | `async`/`await`, `System.Text.Json`, NativeAOT vs JIT startup      |
+| [Scala](https://www.scala-lang.org)                  | `given`s, case classes, and how much sbt weighs before hello world |
+| [Groovy](https://groovy-lang.org)                    | Dynamic by default, `@CompileStatic` when it hurts, Gradle-native  |
+| [PowerShell](https://microsoft.com/powershell)       | Object pipelines instead of text; `pwsh` on macOS, startup as a feature |
+
+#### Scripting & dynamic
+
+| Language                              | What it stresses                                                    |
+| ------------------------------------- | ------------------------------------------------------------------- |
+| [Python](https://www.python.org)      | `asyncio`/`httpx`; 300 ms takes real care                           |
+| [Ruby](https://www.ruby-lang.org)     | Blocks, Fibers, stdlib `Net::HTTP`; gem hygiene                     |
+| [Lua](https://www.lua.org)            | Tiny runtime, `io.popen` + curl, no batteries whatsoever            |
+| [PHP](https://www.php.net)            | Generators and `curl` streaming; a cold start you get almost for free |
+| [Bun](https://bun.sh)                 | Bun's HTTP server plus a single-binary compile of TypeScript        |
+| [Crystal](https://crystal-lang.org)   | Ruby feel with static types, fibers, `--release` binaries           |
+| [Tcl](https://www.tcl-lang.org)       | Everything is a string; event loop instead of async; `package require http` |
+| [Raku](https://raku.org)              | Grammars for the SSE/JSON parsing, built-in concurrency             |
+| [Wren](https://wren.io)               | Tiny class-based VM with fibers; `wren-cli` plus a curl subprocess  |
+| [Janet](https://janet-lang.org)       | ~1 MB embeddable Lisp, fibers/event loop, PEGs for the wire format  |
+| [Mojo](https://www.modular.com/mojo)  | Python syntax with ownership; MLIR, and a language still moving    |
+
+#### Declarative, array & scientific
+
+| Language                                        | What it stresses                                              |
+| ----------------------------------------------- | ------------------------------------------------------------- |
+| [Julia](https://julialang.org)                  | Multiple dispatch, JIT warm-up vs `--compile=min`             |
+| [Fortran](https://fortran-lang.org)             | Array syntax, `do concurrent`, coarrays; gfortran as the whole toolchain |
+| [Prolog](https://www.swi-prolog.org)            | Unification and backtracking — can it stream a response at all? |
+| [BQN](https://mlochbaum.github.io/BQN)          | Tacit array code for reshaping JSON; CBQN as the runtime      |
+
+#### Paradigm probes
+
+| Language                                              | What it stresses                                                |
+| ----------------------------------------------------- | --------------------------------------------------------------- |
+| [Pony](https://www.ponylang.io)                       | Actors plus reference capabilities; data-race freedom by types  |
+| [Zed](https://github.com/zedlanguage/zed)             | Reactive dataflow where the program is a value DAG              |
+| [Zerolang](https://zerolang.ai)                       | Graph-is-the-program, agent-checked patches, readable projections |
+| [Unison](https://www.unison-lang.org)                 | Content-addressed code; no build-or-link step in the usual sense |
+| [Pharo](https://pharo.org)                            | Live image and message passing; where the "single binary" goes  |
+| [Forth](https://gforth.org)                           | Stack machine and immediate words; the smallest possible runtime |
+| [Make](https://www.gnu.org/software/make)             | The original dependency engine: pattern rules, `$(shell …)` at expansion time, `$(MAKE)` for delegation. No JSON, no state, no error model beyond the recipe line — the most hostile of the three, and the best story for file-backed sessions |
+| [Just](https://just.systems)                          | A task runner with real interpolation, parameters and shebang recipes — the loophole being that a `#!/usr/bin/env bash` recipe is a whole program with arguments passed in. It also runs this repo's own Justfile, which makes it the control case for the family |
+| [Jakefile](https://jakefile.dev)                      | A task graph as the agent loop: one `turn` task, one task per tool, `@if` for provider selection, session state in files, `jq` for JSON, `curl -N` for SSE. It has no data structures and no in-process state, so the honest question it asks is where the shell ends and the language begins. |
+
+_First three to start with, if the choice is free: **Pony**, **Koka** and **Unison** — none of the three has a covered analogue among the eight complete tracks._
+
+**On the build-file tracks (Make, Just, Jake).** None of these are here as a joke. All three can express the loop: a `turn` target that runs the next model call, a target per tool, provider selection at the top of the file, session state in files, and `jq` standing in for the data model a language would have given you. The differences worth measuring are real — Make is the most hostile (string-only, one shell per line, tabs) and the most interesting for exactly that reason; Just gives real parameters and shebang recipes, so a whole program fits inside one recipe; Jake adds conditionals, namespaced imports and typo-corrected diagnostics. What none of them can do is hold state between targets, so the REPL loop, the SSE parser and the safe buffer fall into shell: the artifact becomes a build file plus `jq`, `curl` and the shell, not one binary. Three things to settle before any of them starts, and to judge all three by equally: (1) the harness assumes a binary (`scripts/track.sh bin`, `smoke.sh <binary>`), so each track ships a three-line wrapper script as its "binary"; (2) prompts get inlined into the build file at "build" time, since there is no compile step to embed anything in; (3) the axiom-4 line editor is not expressible in any of the three — either it stays a helper and is recorded as a deviation, or the track shells out to a shared editor process, which [`../ledix`](../ledix) specs as a standalone Rust utility (`ledix -p '> '`, line on stdout, terminal restored before the turn). A build-file track that passes steps 1–8 with those deviations documented is a better result than one quietly scored against different rules.
+
+_Considered and left off for now: V, Free Pascal, Perl 5, Idris 2, Agda, PureScript, Fennel, Grain, Bosque, Objective-C — plus Elm (browser-only), Solidity (no general IO) and Nix (no HTTP client in the language)._
 
 ---
 
@@ -57,7 +136,8 @@ just nim                    # build the Nim track and open its REPL in the curre
 just ocaml "summarize this repo"           # one headless turn (--prompt)
 just dart --resume last --prompt "and now?"  # flags pass straight through
 just smoke kotlin           # smoke-test one track against the real providers
-just test                   # smoke-test all eight in parallel
+just tui swift              # render-check one track's terminal UI against the goldens
+just test                   # smoke + TUI-test all eight in parallel
 ```
 
 To run an agent on another project, call the Justfile from there: `cd ~/code/my-project && just -f ~/code/tinyagent/Justfile swift`. Each `tinyagent-<lang>/` also keeps its own `just dev [path]`, `build`, `install`.
@@ -110,7 +190,7 @@ A session is an **append-only JSONL log** plus two small sibling files. One of t
 ```mermaid
 flowchart LR
   U([User])
-  T["Inline TUI<br/>(fixed footer + terminal scrollback)"]
+  T["Scrollback transcript<br/>+ one-line prompt editor"]
   A{{"Active agent<br/>explorer · planner · coder"}}
   X["Tools<br/>bash · grep · read · write<br/>read_history · task_* · delegate"]
   L[("&lt;ulid&gt;.jsonl<br/>append-only session log")]
@@ -153,9 +233,10 @@ _Where to look for what. Every `tinyagent-<lang>/` has the same shape on the out
 tinyagent/
 ├── README.md              – this file
 ├── SPECIFICATION.md                – authoritative design contract
-├── Justfile               – `just <lang> [prompt]`, `just smoke <lang>`, `just test`
-├── scripts/               – smoke.sh (conformance check), track.sh (build + launch any track)
-├── tui/                   – reference ANSI/DECSTBM prototypes for the footer pattern
+├── Justfile               – `just <lang> [prompt]`, `just smoke <lang>`, `just tui <lang>`, `just test`
+├── scripts/               – smoke.sh (conformance check), tui-test (screen goldens), track.sh (build + launch any track)
+├── tests/tui/             – keystroke scripts + expected screens, one pair per scenario
+├── tui/                   – reference prototypes and design notes for the line editor and scrollback
 │
 ├── tinyagent-ocaml/       – OCaml    · dune, stdlib-only
 ├── tinyagent-fsharp/      – F#       · .NET 10
@@ -193,6 +274,7 @@ _The `Justfile` recipes every track exposes. Learn them once; they work everywhe
 | `just clean`         | Remove build artefacts                                                 |
 | `just install`       | Release build, then copy to `~/.local/bin/tinyagent-<lang>`            |
 | `just uninstall`     | Remove the installed binary                                            |
+| `just tui [scenes]`  | Render-check the terminal UI against `tests/tui/*.screen` goldens      |
 
 Override the install location with **`LOCAL_BIN=/path/to/bin`**.
 
@@ -222,9 +304,10 @@ to see the shape of a finished track. Do NOT port that track's file layout — p
 is idiomatic to [LANGUAGE/FRAMEWORK].
 
 Work one step at a time, following SPECIFICATION.md → "Implementation sequence" (steps 1–8).
-Begin with step 1: a "Hello TUI" that renders the inline four-line footer with
-DECSTBM (scroll region) + cursor save/restore on raw stdin, with normal terminal
-scrollback above. Do not enter the alternate screen buffer.
+Begin with step 1: a "Hello REPL" — the prompt line editor (backspace, arrows,
+history, word kills, bracketed paste) plus a hardcoded status line, with output
+streaming into the terminal's normal scrollback. Never enter the alternate screen
+buffer and never draw a footer. `scripts/tui-test` must pass on the shared goldens.
 
 Ground rules:
 - Justfile target set must match the other tracks exactly.
