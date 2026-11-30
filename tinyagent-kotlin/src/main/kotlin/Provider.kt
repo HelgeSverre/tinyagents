@@ -47,7 +47,11 @@ import kotlinx.serialization.json.putJsonObject
 // The OpenAI provider converts on request build; the Anthropic provider
 // sends it nearly verbatim (minus blocks the API would reject).
 
+/** Output budget for agent turns. */
 const val MAX_OUTPUT_TOKENS = 32_000
+
+/** `--debug-prompt` budget: Anthropic rejects large `max_tokens` on non-streaming requests. */
+const val DEBUG_OUTPUT_TOKENS = 1024
 
 /** Non-2xx response, or an in-stream `error` payload. `detail` is `error.message` when present. */
 class ProviderHttpError(val status: Int, val body: String) : RuntimeException() {
@@ -74,6 +78,9 @@ sealed class Provider(
     protected val json = Json { encodeDefaults = false; ignoreUnknownKeys = true }
     private val http = HttpClient(CIO)
 
+    /** `TINYAGENT_DEBUG_REQUEST=1` dumps every request body (never headers, so never the key) to stderr. */
+    var dumpRequests: Boolean = false
+
     abstract val endpoint: String
     protected abstract fun HeadersBuilder.auth()
 
@@ -99,6 +106,7 @@ sealed class Provider(
         model: String,
     ): Flow<Delta> = flow {
         val body = buildBody(messages, tools, system, model, stream = true)
+        if (dumpRequests) System.err.println("[request] $endpoint ${json.encodeToString(JsonObject.serializer(), body)}")
         http.prepareRequest {
             method = HttpMethod.Post
             url(endpoint)
@@ -120,6 +128,7 @@ sealed class Provider(
         model: String,
     ): String {
         val body = buildBody(messages, tools, system, model, stream = false)
+        if (dumpRequests) System.err.println("[request] $endpoint ${json.encodeToString(JsonObject.serializer(), body)}")
         return http.prepareRequest {
             method = HttpMethod.Post
             url(endpoint)
@@ -136,14 +145,15 @@ sealed class Provider(
     override fun close() = http.close()
 
     companion object {
-        /** Read the key + base URL for `kind`. Throws [MissingKeyError] — call at first request, not startup. */
-        fun open(kind: ProviderKind, env: (String) -> String? = System::getenv): Provider {
-            val key = env(kind.keyVar)?.takeIf { it.isNotBlank() } ?: throw MissingKeyError(kind.keyVar)
-            val baseUrl = env(kind.baseUrlVar)?.takeIf { it.isNotBlank() } ?: kind.defaultBaseUrl
+        /** Read the key + base URL for `kind`. Call after [Settings.requireKeys]; throws [ConfigError] otherwise. */
+        fun open(kind: ProviderKind, env: Env = processEnv): Provider {
+            val key = env(kind.keyVar) ?: throw ConfigError("${kind.keyVar} not set")
+            val baseUrl = env(kind.baseUrlVar) ?: kind.defaultBaseUrl
             return when (kind) {
-                ProviderKind.OPENAI -> OpenAi(key, baseUrl, env("OPENAI_REASONING_EFFORT") ?: "none")
+                // Empty OPENAI_REASONING_EFFORT means "omit the field", so read it raw.
+                ProviderKind.OPENAI -> OpenAi(key, baseUrl, System.getenv("OPENAI_REASONING_EFFORT") ?: "none")
                 ProviderKind.ANTHROPIC -> Anthropic(key, baseUrl)
-            }
+            }.also { it.dumpRequests = env("TINYAGENT_DEBUG_REQUEST") != null }
         }
     }
 
@@ -169,7 +179,7 @@ sealed class Provider(
                 put("stream", true)
                 putJsonObject("stream_options") { put("include_usage", true) }
             }
-            put("max_completion_tokens", MAX_OUTPUT_TOKENS)
+            put("max_completion_tokens", if (stream) MAX_OUTPUT_TOKENS else DEBUG_OUTPUT_TOKENS)
             if (reasoningEffort.isNotEmpty()) put("reasoning_effort", reasoningEffort)
             put("messages", toWire(messages, system))
             if (tools.isNotEmpty()) put("tools", buildJsonArray {
@@ -218,7 +228,9 @@ sealed class Provider(
                         for (r in blocks.filter { it.type() == "tool_result" }) addJsonObject {
                             put("role", "tool")
                             put("tool_call_id", r.str("tool_use_id"))
-                            put("content", r.resultText())
+                            // Chat Completions has no error flag.
+                            val isError = (r["is_error"] as? JsonPrimitive)?.contentOrNull == "true"
+                            put("content", if (isError) "Error: " + r.resultText() else r.resultText())
                         }
                         val text = blocks.textOf()
                         if (text.isNotEmpty()) addJsonObject { put("role", "user"); put("content", text) }
@@ -304,16 +316,20 @@ sealed class Provider(
             stream: Boolean,
         ) = buildJsonObject {
             put("model", model)
-            // Non-streaming calls with a large max_tokens are rejected by the API.
-            put("max_tokens", if (stream) MAX_OUTPUT_TOKENS else 1024)
+            put("max_tokens", if (stream) MAX_OUTPUT_TOKENS else DEBUG_OUTPUT_TOKENS)
             if (stream) put("stream", true)
             if (system != null) put("system", system)
             put("messages", toWire(messages))
             if (tools.isNotEmpty()) put("tools", buildJsonArray { for (t in tools) add(t.schema()) })
         }
 
-        /** History is already Anthropic-shaped; drop empty text and unsigned thinking blocks the API rejects. */
-        private fun toWire(messages: List<JsonObject>) = buildJsonArray {
+        /**
+         * History is already Anthropic-shaped. Drop empty text and thinking
+         * blocks the API rejects, then merge consecutive same-role messages
+         * (repair rule 5) with tool results ahead of any text.
+         */
+        private fun toWire(messages: List<JsonObject>): JsonArray {
+            val merged = mutableListOf<Pair<String, MutableList<JsonObject>>>()
             for (m in messages) {
                 val kept = m.blocks().filter {
                     when (it.type()) {
@@ -323,9 +339,13 @@ sealed class Provider(
                     }
                 }
                 if (kept.isEmpty()) continue
-                addJsonObject {
-                    put("role", m.role())
-                    put("content", JsonArray(kept))
+                val last = merged.lastOrNull()
+                if (last != null && last.first == m.role()) last.second += kept else merged += m.role() to kept.toMutableList()
+            }
+            return buildJsonArray {
+                for ((role, blocks) in merged) addJsonObject {
+                    put("role", role)
+                    put("content", JsonArray(blocks.sortedBy { if (it.type() == "tool_result") 0 else 1 }))
                 }
             }
         }
@@ -337,6 +357,8 @@ sealed class Provider(
             var inTok = 0
             var outTok = 0
             var cached = 0
+            var reason: String? = null
+            var stopped = false
             readSse(channel) { event, data ->
                 val root = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: return@readSse true
                 val idx = root["index"]?.jsonPrimitive?.intOrNull ?: 0
@@ -376,13 +398,19 @@ sealed class Provider(
                     }
                     "message_delta" -> {
                         (root["usage"] as? JsonObject)?.let { outTok = it.int("output_tokens") }
-                        val reason = (root["delta"] as? JsonObject)?.get("stop_reason")?.jsonPrimitive?.contentOrNull
-                        emit(Delta.Stop(reason, inTok, outTok, cached))
+                        (root["delta"] as? JsonObject)?.get("stop_reason")?.jsonPrimitive?.contentOrNull?.let { reason = it }
+                    }
+                    // Stop at message_stop, not message_delta: the latter carries the output-token count.
+                    "message_stop" -> {
+                        stopped = true
+                        return@readSse false
                     }
                     "error" -> throw ProviderHttpError(200, data)
                 }
                 true
             }
+            if (!stopped && reason == null) throw ProviderHttpError(200, """{"error":{"message":"stream ended before message_stop"}}""")
+            emit(Delta.Stop(reason, inTok, outTok, cached))
         }
 
         override fun extractReply(body: String): Reply = runCatching {

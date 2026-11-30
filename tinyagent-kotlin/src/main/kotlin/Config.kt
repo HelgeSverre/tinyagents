@@ -1,4 +1,4 @@
-// SPEC §Providers → Resolution.
+// SPEC §Configuration + §Providers → Resolution.
 //
 // Every agent resolves its own (provider, model) pair from the environment:
 //   provider: TINYAGENT_<AGENT>_PROVIDER → TINYAGENT_PROVIDER → openai
@@ -7,6 +7,14 @@
 // Two enums + one data class. The defaults table is an exhaustive `when`
 // over both enums, so adding a provider or agent fails to compile until the
 // table is filled in. `env` is injected so resolution is a pure function.
+
+typealias Env = (String) -> String?
+
+/** Process environment where an empty value counts as unset (SPEC §Configuration). */
+val processEnv: Env = { name -> System.getenv(name)?.takeIf { it.isNotEmpty() } }
+
+/** Usage or configuration error — every entrypoint maps it to exit 2. */
+class ConfigError(message: String) : RuntimeException(message)
 
 enum class AgentKind {
     EXPLORER, PLANNER, CODER;
@@ -40,30 +48,52 @@ enum class ProviderKind(
     }
 }
 
-/** Unknown `TINYAGENT_*_PROVIDER` value — a startup error. */
-class UnknownProviderError(val variable: String, val value: String) :
-    RuntimeException("unknown provider '$value' in $variable (expected openai | anthropic)")
-
-/** API key for a resolved provider is unset — raised at the first request. */
-class MissingKeyError(val variable: String) : RuntimeException("$variable not set")
-
 data class AgentConfig(val agent: AgentKind, val provider: ProviderKind, val model: String) {
     companion object {
-        fun resolve(agent: AgentKind, env: (String) -> String? = System::getenv): AgentConfig {
+        fun resolve(agent: AgentKind, env: Env = processEnv): AgentConfig {
             fun lookup(vararg names: String): Pair<String, String>? =
-                names.firstNotNullOfOrNull { n -> env(n)?.takeIf { it.isNotBlank() }?.let { n to it } }
+                names.firstNotNullOfOrNull { n -> env(n)?.let { n to it } }
 
             val upper = agent.name
             val provider = lookup("TINYAGENT_${upper}_PROVIDER", "TINYAGENT_PROVIDER")
-                ?.let { (name, value) -> ProviderKind.parse(value) ?: throw UnknownProviderError(name, value) }
+                ?.let { (name, value) ->
+                    ProviderKind.parse(value)
+                        ?: throw ConfigError("unknown provider '$value' in $name (expected openai | anthropic)")
+                }
                 ?: ProviderKind.OPENAI
             val model = lookup("TINYAGENT_${upper}_MODEL", "TINYAGENT_MODEL")?.second
                 ?: provider.defaultModel(agent)
             return AgentConfig(agent, provider, model)
         }
+    }
+}
 
-        /** Resolve all three agents up front so a bad provider value fails at startup. */
-        fun resolveAll(env: (String) -> String? = System::getenv): Map<AgentKind, AgentConfig> =
-            AgentKind.entries.associateWith { resolve(it, env) }
+/** Everything read from the environment at startup. Keys are not part of it. */
+data class Settings(
+    val agents: Map<AgentKind, AgentConfig>,
+    val contextWindow: Int,
+) {
+    operator fun get(agent: AgentKind): AgentConfig = agents.getValue(agent)
+
+    /**
+     * SPEC §Providers: before the first request and before anything is
+     * written, check the key of every provider any agent resolves to.
+     */
+    fun requireKeys(env: Env = processEnv) {
+        val missing = agents.values.map { it.provider }.distinct().firstOrNull { env(it.keyVar) == null }
+        if (missing != null) {
+            val who = agents.values.filter { it.provider == missing }.joinToString(", ") { it.agent.id }
+            throw ConfigError("${missing.keyVar} not set ($who resolves to provider '${missing.id}')")
+        }
+    }
+
+    companion object {
+        fun load(env: Env = processEnv): Settings {
+            val window = env("TINYAGENT_CONTEXT_WINDOW")?.let {
+                it.toIntOrNull()?.takeIf { n -> n > 0 }
+                    ?: throw ConfigError("TINYAGENT_CONTEXT_WINDOW must be a positive integer, got '$it'")
+            } ?: 1_000_000
+            return Settings(AgentKind.entries.associateWith { AgentConfig.resolve(it, env) }, window)
+        }
     }
 }

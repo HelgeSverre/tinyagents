@@ -1,30 +1,18 @@
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.add
-import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 
-// Step 5: Tool catalog.
-//
-// SPEC §Tool catalog — four tools (`read`, `write`, `bash`, `grep`) with a
-// uniform `ToolResult` shape and JSON schemas ready to publish via the
-// Anthropic `messages.create` `tools` field (wired at step 6).
-//
-// Language bet: sealed-class ADT + `when`. `Tool` enumerates the four known
-// tools; `ToolRunner.run(name, args)` dispatches by name and returns a
-// `ToolResult`. Keeping the ADT + dispatch split across two files (`Tool.kt`
-// for types/schemas, `ToolRunner.kt` for side-effecting implementations)
-// lets step 6 depend on `Tool.kt` without pulling in the subprocess +
-// filesystem code paths.
+// SPEC §Tool catalog — the four tools implemented so far (`read`, `write`,
+// `bash`, `grep`). Sealed-class ADT + `when`: this file holds names, schemas
+// and the result shape; `ToolRunner.kt` holds the side-effecting bodies.
 
 // ---------- Sealed ADT ----------
 
 /**
- * Known tools. Each object carries its own JSON schema builder so the catalog
- * list is `Tool.all.map { it.schema() }` — no registry, no reflection.
+ * Known tools. Each object carries its own JSON schema builder — no registry, no reflection.
  */
 sealed class Tool {
     abstract val toolName: String
@@ -151,9 +139,6 @@ sealed class Tool {
     }
 
     companion object {
-        /** All tools, in catalog order. Wired into the Messages API `tools` field at step 6. */
-        val all: List<Tool> = listOf(Read, Write, Bash, Grep)
-
         /** Lookup by name. Returns null for unknown names. */
         fun byName(name: String): Tool? = when (name) {
             Read.toolName -> Read
@@ -168,11 +153,6 @@ sealed class Tool {
             AgentKind.EXPLORER -> listOf(Bash, Grep, Read)
             AgentKind.PLANNER -> listOf(Grep, Read)
             AgentKind.CODER -> listOf(Bash, Grep, Read, Write)
-        }
-
-        /** Full catalog as a JSON array — ready to drop into the request body. */
-        fun catalogJson(): JsonElement = buildJsonArray {
-            for (t in all) add(t.schema())
         }
     }
 }

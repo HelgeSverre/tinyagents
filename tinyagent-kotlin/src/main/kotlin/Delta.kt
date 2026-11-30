@@ -33,7 +33,4 @@ sealed class Delta {
         val outputTokens: Int,
         val cacheRead: Int = 0,
     ) : Delta()
-    // Unrecognized SSE frame — emitted so the consumer can tally/skip without
-    // the parser silently swallowing data. Nothing in step 3 inspects it.
-    data object Ignore : Delta()
 }

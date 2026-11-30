@@ -12,27 +12,49 @@ repositories {
 }
 
 dependencies {
-    // Step 1: coroutines + Channel drive the input/render loops.
+    // Structured concurrency: one Job per turn, cancelled from the SIGINT handler.
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")
 
-    // Step 2: provider client. Ktor CIO (pure Kotlin, no native deps, good
-    // GraalVM story) + kotlinx.serialization for @Serializable request body.
-    // Step 3 layers SSE streaming over the same CIO engine using
-    // `HttpStatement.execute { }` + `ByteReadChannel.readUTF8Line` — no SSE
-    // plugin needed; the Anthropic SSE framing is trivial to parse by hand
-    // (4 line types, blank-line separator) and staying close to the bytes
-    // keeps cancellation semantics obvious.
+    // Both wire formats are hand-rolled over Ktor CIO (pure Kotlin, no native
+    // deps) with one SSE line reader; JSON is kotlinx.serialization's tree API.
     implementation("io.ktor:ktor-client-core:3.3.0")
     implementation("io.ktor:ktor-client-cio:3.3.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
 
-    // Silence Ktor's SLF4J warnings on stderr so the `--stream-prompt`
-    // `[usage]` line is the only thing there on success.
+    // Silence Ktor's SLF4J warnings on stderr.
     implementation("org.slf4j:slf4j-nop:2.0.16")
 }
 
 kotlin {
     jvmToolchain(21)
+}
+
+// SPEC §Prompt templates: prompts/*.md are compiled into the binary. Each file
+// becomes a `const val` on a generated `EmbeddedPrompts` object, so there is
+// no runtime resource lookup (and nothing for native-image to configure).
+val generatePrompts by tasks.registering {
+    val src = layout.projectDirectory.dir("prompts")
+    val out = layout.buildDirectory.dir("generated/prompts")
+    inputs.dir(src)
+    outputs.dir(out)
+    doLast {
+        val body = src.asFile.listFiles { f -> f.extension == "md" }!!.sortedBy { it.name }.joinToString("") { f ->
+            val literal = f.readText()
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+                .replace("$", "\\$")
+                .replace("\n", "\\n")
+            "    const val ${f.nameWithoutExtension.uppercase()} = \"$literal\"\n"
+        }
+        val dir = out.get().asFile.apply { mkdirs() }
+        dir.resolve("EmbeddedPrompts.kt").writeText(
+            "// Generated from prompts/*.md by the generatePrompts task. Do not edit.\n\nobject EmbeddedPrompts {\n$body}\n"
+        )
+    }
+}
+
+kotlin.sourceSets.main {
+    kotlin.srcDir(generatePrompts)
 }
 
 application {

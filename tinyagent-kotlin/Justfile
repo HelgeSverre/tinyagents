@@ -4,7 +4,7 @@ set dotenv-load
 bin_name := "tinyagent-kotlin"
 local_bin := env_var_or_default("LOCAL_BIN", env_var("HOME") + "/.local/bin")
 project_dir := justfile_directory()
-built_jar := project_dir + "/build/libs/tinyagent-kotlin.jar"
+launcher := project_dir + "/build/install/tinyagent-kotlin/bin/tinyagent-kotlin"
 
 default:
     @just --list
@@ -12,11 +12,11 @@ default:
 # Build + run. Optional path is used as the session's starting cwd.
 dev path=".":
     @just build
-    cd "{{path}}" && gradle -q -p "{{project_dir}}" run
+    cd "{{path}}" && "{{launcher}}"
 
-# Build the JVM jar (debug profile).
+# Build the JVM launcher (build/install/tinyagent-kotlin/bin/tinyagent-kotlin).
 build:
-    cd "{{project_dir}}" && gradle -q assemble
+    cd "{{project_dir}}" && gradle -q installDist
 
 # Release build. nativeCompile added at step 1.
 build-release:

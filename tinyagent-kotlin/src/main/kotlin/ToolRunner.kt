@@ -1,302 +1,236 @@
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.future.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
-import java.io.BufferedReader
+import java.io.File
+import java.io.FilterInputStream
+import java.io.InputStream
 import java.io.InputStreamReader
-import java.nio.charset.MalformedInputException
+import java.nio.charset.CharacterCodingException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
-import java.nio.file.Paths
 import java.util.concurrent.TimeUnit
 
-// Step 5: Tool implementations.
+// Tool implementations. `runTool` is the single entry point; it dispatches
+// with an exhaustive `when` over the sealed `Tool`, so a new tool fails to
+// compile until it has an implementation.
 //
-// Every implementation is `suspend` so it can run off `Dispatchers.IO`
-// without parking the caller thread (read/write/bash/grep all hit the
-// filesystem or a subprocess). `runTool(name, args)` is the single entry
-// point — `when`-dispatches on the `Tool` sealed class, so adding a fifth
-// tool fails the compile check until every branch handles it.
+// The JVM cannot chdir, so every tool takes the session's working directory
+// explicitly: relative paths resolve against it and subprocesses start in it.
+// That is what lets `--resume` honour the `cwd` recorded in `session_start`.
 
-private const val BASH_MAX_BYTES: Long = 100L * 1024L  // 100 KB
-private const val BASH_MAX_LINES: Int = 2000
-private const val READ_DEFAULT_LIMIT: Int = 2000
+private const val MAX_BYTES = 100 * 1024
+private const val MAX_LINES = 2000
+private const val READ_DEFAULT_LIMIT = 2000
+private val DEV_NULL = File("/dev/null")
 
-/**
- * Dispatch a tool invocation by name. Unknown names yield an `isError`
- * result rather than throwing — keeps the agent loop from blowing up on a
- * hallucinated tool call.
- */
-suspend fun runTool(name: String, args: JsonObject): ToolResult {
-    val tool = Tool.byName(name) ?: return ToolResult(
-        content = "unknown tool: $name",
-        isError = true,
-    )
+/** Where tool output goes while it runs. `bash` streams; the others report once. */
+fun interface ToolOutput {
+    fun chunk(text: String)
+}
+
+suspend fun runTool(name: String, args: JsonObject, cwd: Path, out: ToolOutput = ToolOutput {}): ToolResult {
+    val tool = Tool.byName(name) ?: return ToolResult("unknown tool: $name", isError = true)
     return when (tool) {
-        Tool.Read -> runRead(args)
-        Tool.Write -> runWrite(args)
-        Tool.Bash -> runBash(args)
-        Tool.Grep -> runGrep(args)
+        Tool.Read -> runRead(args, cwd)
+        Tool.Write -> runWrite(args, cwd)
+        Tool.Bash -> runBash(args, cwd, out)
+        Tool.Grep -> runGrep(args, cwd)
     }
 }
 
-// ---------- read ----------
+private fun JsonObject.str(k: String) = this[k]?.jsonPrimitive?.contentOrNull
+private fun JsonObject.int(k: String) = this[k]?.jsonPrimitive?.intOrNull
 
-private suspend fun runRead(args: JsonObject): ToolResult = withContext(Dispatchers.IO) {
-    val path = args["path"]?.jsonPrimitive?.contentOrNull
-        ?: return@withContext ToolResult("read: missing required arg 'path'", isError = true)
-    val offset = (args["offset"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0)
-    val limit = (args["limit"]?.jsonPrimitive?.intOrNull ?: READ_DEFAULT_LIMIT).coerceAtLeast(0)
+// ---------- read / write ----------
 
-    val p: Path = Paths.get(path)
+private suspend fun runRead(args: JsonObject, cwd: Path): ToolResult = withContext(Dispatchers.IO) {
+    val path = args.str("path") ?: return@withContext ToolResult("read: missing required arg 'path'", isError = true)
+    val offset = (args.int("offset") ?: 0).coerceAtLeast(0)
+    val limit = (args.int("limit") ?: READ_DEFAULT_LIMIT).coerceAtLeast(0)
+    val p = cwd.resolve(path)
     try {
         val full = Files.readString(p, StandardCharsets.UTF_8)
-        val originalBytes = full.toByteArray(StandardCharsets.UTF_8).size.toLong()
-        val allLines = full.split("\n")
-        val totalLines = allLines.size
-        val start = offset.coerceAtMost(totalLines)
-        val end = (start + limit).coerceAtMost(totalLines)
-        val slice = allLines.subList(start, end)
-        val truncated = start > 0 || end < totalLines
-        val content = slice.joinToString("\n")
+        val lines = full.split("\n")
+        val start = offset.coerceAtMost(lines.size)
+        val end = (start + limit).coerceAtMost(lines.size)
         ToolResult(
-            content = content,
-            isError = false,
-            truncated = truncated,
-            originalBytes = originalBytes,
+            content = lines.subList(start, end).joinToString("\n"),
+            truncated = start > 0 || end < lines.size,
+            originalBytes = Files.size(p),
         )
     } catch (_: NoSuchFileException) {
         ToolResult("read: file not found: $path", isError = true)
-    } catch (_: MalformedInputException) {
-        val size = try { Files.size(p) } catch (_: Throwable) { -1L }
-        ToolResult(
-            content = "binary file: $path ($size bytes)",
-            isError = true,
-            originalBytes = if (size > 0) size else 0L,
-        )
-    } catch (e: java.nio.charset.CharacterCodingException) {
-        val size = try { Files.size(p) } catch (_: Throwable) { -1L }
-        ToolResult(
-            content = "binary file: $path ($size bytes)",
-            isError = true,
-            originalBytes = if (size > 0) size else 0L,
-        )
-    } catch (e: Throwable) {
+    } catch (_: CharacterCodingException) {
+        ToolResult("read: binary file rejected: $path (${runCatching { Files.size(p) }.getOrDefault(-1)} bytes)", isError = true)
+    } catch (e: Exception) {
         ToolResult("read: ${e.message ?: e.javaClass.simpleName}", isError = true)
     }
 }
 
-// ---------- write ----------
-
-private suspend fun runWrite(args: JsonObject): ToolResult = withContext(Dispatchers.IO) {
-    val path = args["path"]?.jsonPrimitive?.contentOrNull
-        ?: return@withContext ToolResult("write: missing required arg 'path'", isError = true)
-    val content = args["content"]?.jsonPrimitive?.contentOrNull
-        ?: return@withContext ToolResult("write: missing required arg 'content'", isError = true)
+private suspend fun runWrite(args: JsonObject, cwd: Path): ToolResult = withContext(Dispatchers.IO) {
+    val path = args.str("path") ?: return@withContext ToolResult("write: missing required arg 'path'", isError = true)
+    val content = args.str("content") ?: return@withContext ToolResult("write: missing required arg 'content'", isError = true)
     try {
-        val p = Paths.get(path)
+        val p = cwd.resolve(path)
         p.parent?.let { Files.createDirectories(it) }
-        Files.writeString(p, content, StandardCharsets.UTF_8)
-        val bytes = content.toByteArray(StandardCharsets.UTF_8).size.toLong()
-        ToolResult(
-            content = """{"bytes_written":$bytes}""",
-            isError = false,
-            truncated = false,
-            originalBytes = bytes,
-        )
-    } catch (e: Throwable) {
+        val bytes = content.toByteArray(StandardCharsets.UTF_8)
+        Files.write(p, bytes)
+        ToolResult("""{"bytes_written":${bytes.size}}""", originalBytes = bytes.size.toLong())
+    } catch (e: Exception) {
         ToolResult("write: ${e.message ?: e.javaClass.simpleName}", isError = true)
     }
 }
 
-// ---------- bash ----------
+// ---------- bounded output capture ----------
 
-private suspend fun runBash(args: JsonObject): ToolResult = withContext(Dispatchers.IO) {
-    val command = args["command"]?.jsonPrimitive?.contentOrNull
-        ?: return@withContext ToolResult("bash: missing required arg 'command'", isError = true)
-    val timeoutS = args["timeout_s"]?.jsonPrimitive?.intOrNull ?: 120
+/** Keeps the first 100 KB / 2000 lines; keeps draining past the cap or the child blocks. */
+private class Capture {
+    private val sb = StringBuilder()
+    private var lines = 0
+    @Volatile var bytes = 0L
+    @Volatile var truncated = false
+        private set
 
-    val pb = ProcessBuilder("bash", "-c", command).redirectErrorStream(true)
-    val process = try {
-        pb.start()
-    } catch (e: Throwable) {
-        return@withContext ToolResult(
-            "bash: failed to spawn: ${e.message ?: e.javaClass.simpleName}",
-            isError = true,
-        )
+    /** Append what fits; returns the part that was kept (to echo). */
+    @Synchronized
+    fun add(text: String): String {
+        if (truncated) return ""
+        for ((i, c) in text.withIndex()) {
+            if (sb.length >= MAX_BYTES || lines >= MAX_LINES) {
+                truncated = true
+                return text.substring(0, i)
+            }
+            sb.append(c)
+            if (c == '\n') lines++
+        }
+        return text
     }
 
-    // Close stdin so commands that try to read block immediately with EOF.
-    try { process.outputStream.close() } catch (_: Throwable) { /* best effort */ }
+    @Synchronized
+    fun text(): String = sb.toString() + if (truncated) "\n[truncated at 100KB/2000 lines]" else ""
 
-    // Read merged stdout+stderr in a dedicated thread so the main coroutine
-    // can wait on timeouts. Bounded at 100 KB / 2000 lines — anything beyond
-    // is dropped and the result flagged as `truncated`.
-    val sb = StringBuilder()
-    var producedBytes = 0L
-    var producedLines = 0
-    var truncated = false
-    val reader = BufferedReader(InputStreamReader(process.inputStream, StandardCharsets.UTF_8))
-    val pumpThread = Thread({
-        try {
-            reader.use { r ->
+    /** Output followed by a status line (`exit=<n>`, `killed after …`) on its own line. */
+    fun withTrailer(line: String): String = text().let { if (it.isEmpty() || it.endsWith("\n")) "$it$line" else "$it\n$line" }
+}
+
+/** Pump a stream into `capture` on a daemon thread, echoing kept text to `out`. */
+private fun pump(input: InputStream, capture: Capture, out: ToolOutput): Thread {
+    val counting = object : FilterInputStream(input) {
+        override fun read(b: ByteArray, off: Int, len: Int): Int =
+            super.read(b, off, len).also { if (it > 0) capture.bytes += it }
+    }
+    return Thread({
+        runCatching {
+            InputStreamReader(counting, StandardCharsets.UTF_8).use { r ->
                 val buf = CharArray(4096)
                 while (true) {
                     val n = r.read(buf)
                     if (n < 0) break
-                    for (i in 0 until n) {
-                        val c = buf[i]
-                        producedBytes += if (c.code < 0x80) 1 else c.toString().toByteArray(StandardCharsets.UTF_8).size.toLong()
-                        if (!truncated) {
-                            sb.append(c)
-                            if (c == '\n') {
-                                producedLines++
-                                if (producedLines >= BASH_MAX_LINES) truncated = true
-                            }
-                            if (sb.length >= BASH_MAX_BYTES) truncated = true
-                        }
-                    }
+                    capture.add(String(buf, 0, n)).takeIf { it.isNotEmpty() }?.let(out::chunk)
                 }
             }
-        } catch (_: Throwable) {
-            // Stream closed on process kill — expected.
         }
-    }, "bash-pump")
-    pumpThread.isDaemon = true
-    pumpThread.start()
+    }, "tool-pump").apply { isDaemon = true; start() }
+}
 
-    val finished = process.waitFor(timeoutS.toLong(), TimeUnit.SECONDS)
-    if (!finished) {
-        // Kill tree: destroy() first, brief grace period, then destroyForcibly().
-        try {
-            process.descendants().forEach { it.destroy() }
-        } catch (_: Throwable) { /* ProcessHandle may be unavailable */ }
-        process.destroy()
-        if (!process.waitFor(500, TimeUnit.MILLISECONDS)) {
-            try {
-                process.descendants().forEach { it.destroyForcibly() }
-            } catch (_: Throwable) { /* ignore */ }
-            process.destroyForcibly()
-            process.waitFor(500, TimeUnit.MILLISECONDS)
-        }
-        pumpThread.join(500)
-        return@withContext ToolResult(
-            content = sb.toString() + "\n[bash: timed out after ${timeoutS}s — killed]",
-            isError = true,
-            truncated = truncated,
-            originalBytes = producedBytes,
-        )
+// ---------- bash ----------
+
+/**
+ * SPEC §Platform notes: `bash -c` with stdin = /dev/null, stdout+stderr merged
+ * (so nothing can deadlock on an undrained pipe), and on timeout *or*
+ * cancellation the whole tree is killed: the JVM has no setpgid, so the tree
+ * is snapshotted with `ProcessHandle.descendants()` before anything dies
+ * (children of a dead bash re-parent to launchd and drop out of the tree),
+ * SIGTERM'd with `destroy()`, and SIGKILL'd with `destroyForcibly()` after 2 s.
+ */
+private suspend fun runBash(args: JsonObject, cwd: Path, out: ToolOutput): ToolResult {
+    val command = args.str("command") ?: return ToolResult("bash: missing required arg 'command'", isError = true)
+    val timeoutS = (args.int("timeout_s") ?: 120).coerceAtLeast(1)
+    val process = try {
+        ProcessBuilder("bash", "-c", command)
+            .directory(cwd.toFile())
+            .redirectInput(ProcessBuilder.Redirect.from(DEV_NULL))
+            .redirectErrorStream(true)
+            .start()
+    } catch (e: Exception) {
+        return ToolResult("bash: failed to spawn: ${e.message}", isError = true)
     }
-    pumpThread.join(2000)
-    val exit = process.exitValue()
-    val suffix = if (truncated) "\n[truncated at ${BASH_MAX_BYTES / 1024}KB/${BASH_MAX_LINES} lines]" else ""
-    ToolResult(
-        content = sb.toString() + suffix,
-        isError = exit != 0,
-        truncated = truncated,
-        originalBytes = producedBytes,
-    )
+    val capture = Capture()
+    val pumper = pump(process.inputStream, capture, out)
+    try {
+        val exited = withTimeoutOrNull(timeoutS * 1000L) { process.onExit().await() }
+        if (exited == null) {
+            withContext(NonCancellable + Dispatchers.IO) { killTree(process); pumper.join(1000) }
+            return ToolResult(capture.withTrailer("killed after ${timeoutS}s timeout"), isError = true,
+                truncated = capture.truncated, originalBytes = capture.bytes)
+        }
+        withContext(Dispatchers.IO) { pumper.join(2000) }
+        val exit = process.exitValue()
+        return ToolResult(capture.withTrailer("exit=$exit"), isError = exit != 0,
+            truncated = capture.truncated, originalBytes = capture.bytes)
+    } finally {
+        // Cancellation (SIGINT) lands here with the process still running.
+        if (process.isAlive) withContext(NonCancellable + Dispatchers.IO) { killTree(process) }
+    }
+}
+
+private fun killTree(process: Process) {
+    val tree = process.descendants().toList() + process.toHandle()
+    tree.forEach { it.destroy() }
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+    for (h in tree) {
+        val left = deadline - System.nanoTime()
+        if (left > 0) runCatching { h.onExit().get(left, TimeUnit.NANOSECONDS) }
+    }
+    tree.filter { it.isAlive }.forEach { it.destroyForcibly() }
 }
 
 // ---------- grep ----------
 
-private suspend fun runGrep(args: JsonObject): ToolResult = withContext(Dispatchers.IO) {
-    val pattern = args["pattern"]?.jsonPrimitive?.contentOrNull
-        ?: return@withContext ToolResult("grep: missing required arg 'pattern'", isError = true)
-    val path = args["path"]?.jsonPrimitive?.contentOrNull
-    val glob = args["glob"]?.jsonPrimitive?.contentOrNull
-    val caseInsensitive = args["case_insensitive"]?.jsonPrimitive?.booleanOrNull ?: false
+private suspend fun runGrep(args: JsonObject, cwd: Path): ToolResult = withContext(Dispatchers.IO) {
+    val pattern = args.str("pattern") ?: return@withContext ToolResult("grep: missing required arg 'pattern'", isError = true)
+    val path = args.str("path")
+    val glob = args.str("glob")
+    val ci = args["case_insensitive"]?.jsonPrimitive?.booleanOrNull ?: false
 
-    // Prefer `rg` for .gitignore awareness. Fall back to `grep -R` if `rg`
-    // is missing or fails to spawn. Exit codes 0 (matches) and 1 (no
-    // matches) both count as success for both tools.
-    val rgCmd = buildList {
-        add("rg")
-        add("--color=never")
-        add("--no-heading")
-        add("-n")
-        if (caseInsensitive) add("--ignore-case")
-        if (glob != null) {
-            add("--glob")
-            add(glob)
-        }
-        add("--")
-        add(pattern)
+    val rg = buildList {
+        addAll(listOf("rg", "--color=never", "--no-heading", "-n"))
+        if (ci) add("--ignore-case")
+        if (glob != null) addAll(listOf("--glob", glob))
+        addAll(listOf("--", pattern))
         if (path != null) add(path)
     }
-
-    val rgResult = try {
-        runSearchProcess(rgCmd)
-    } catch (e: Throwable) {
-        null
+    val grep = buildList {
+        addAll(listOf("grep", "-rn"))
+        if (ci) add("-i")
+        if (glob != null) add("--include=$glob")
+        addAll(listOf("--", pattern, path ?: "."))
     }
-    if (rgResult != null) return@withContext rgResult
-
-    val grepCmd = buildList {
-        add("grep")
-        add("-rn")
-        if (caseInsensitive) add("-i")
-        add("--")
-        add(pattern)
-        add(path ?: ".")
-    }
-    try {
-        runSearchProcess(grepCmd) ?: ToolResult("grep: fallback failed to spawn", isError = true)
-    } catch (e: Throwable) {
-        ToolResult("grep: ${e.message ?: e.javaClass.simpleName}", isError = true)
-    }
+    search(rg, cwd) ?: search(grep, cwd) ?: ToolResult("grep: neither rg nor grep could be started", isError = true)
 }
 
-/**
- * Run a search subprocess (`rg` or `grep`) with the 100 KB / 2000 line cap
- * applied. Returns null if the binary couldn't be spawned (caller falls
- * back); exits 0 and 1 are both "success" since 1 means "no matches".
- */
-private fun runSearchProcess(cmd: List<String>): ToolResult? {
-    val pb = ProcessBuilder(cmd).redirectErrorStream(true)
+/** Run `rg`/`grep`; null when the binary is missing. Exit 1 means "no matches", not an error. */
+private fun search(cmd: List<String>, cwd: Path): ToolResult? {
     val process = try {
-        pb.start()
+        ProcessBuilder(cmd).directory(cwd.toFile())
+            .redirectInput(ProcessBuilder.Redirect.from(DEV_NULL))
+            .redirectErrorStream(true)
+            .start()
     } catch (_: java.io.IOException) {
-        return null  // binary not on PATH
+        return null
     }
-    try { process.outputStream.close() } catch (_: Throwable) {}
-
-    val sb = StringBuilder()
-    var producedBytes = 0L
-    var producedLines = 0
-    var truncated = false
-    val reader = BufferedReader(InputStreamReader(process.inputStream, StandardCharsets.UTF_8))
-    reader.use { r ->
-        val buf = CharArray(4096)
-        while (true) {
-            val n = r.read(buf)
-            if (n < 0) break
-            for (i in 0 until n) {
-                val c = buf[i]
-                producedBytes += if (c.code < 0x80) 1 else c.toString().toByteArray(StandardCharsets.UTF_8).size.toLong()
-                if (!truncated) {
-                    sb.append(c)
-                    if (c == '\n') {
-                        producedLines++
-                        if (producedLines >= BASH_MAX_LINES) truncated = true
-                    }
-                    if (sb.length >= BASH_MAX_BYTES) truncated = true
-                }
-            }
-        }
-    }
+    val capture = Capture()
+    pump(process.inputStream, capture) {}.join()
     val exit = process.waitFor()
-    val isError = exit != 0 && exit != 1
-    val suffix = if (truncated) "\n[truncated at ${BASH_MAX_BYTES / 1024}KB/${BASH_MAX_LINES} lines]" else ""
-    return ToolResult(
-        content = sb.toString() + suffix,
-        isError = isError,
-        truncated = truncated,
-        originalBytes = producedBytes,
-    )
+    val body = capture.text().ifEmpty { if (exit == 1) "no matches" else "" }
+    return ToolResult(body, isError = exit > 1, truncated = capture.truncated, originalBytes = capture.bytes)
 }

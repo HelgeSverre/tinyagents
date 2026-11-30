@@ -17,6 +17,8 @@ _tbd_
 | 3    | 875        | 54               |
 | 4    | 1674       | 54               |
 | 5    | 2216       | 54               |
+| 6    | 2883       | 54               |
+| 6 (2026-11-30 spec tightening) | 1901 | 76 |
 
 ## Startup
 
@@ -468,3 +470,52 @@ Cross-provider resume works in both directions: Anthropic accepts `call_…` ids
 
 **LOC.** Kotlin sources 2708 → 2883 (+175). `Provider.kt` 332 → 446 with two wire formats; `Main.kt` 758 → 677 after deleting the dead step-3 `streamInTui` and the hand-parsed Anthropic reply.
 
+## 2026-11-30 — Spec tightening: plain REPL, embedded prompts, log repair
+
+The spec (commit 3c5472d) dropped the inline footer TUI for a plain line REPL and pinned down the log format, request repair, key checks and platform traps. This track was still on the step-1 raw-mode footer and sent no system prompt at all.
+
+**Prompts.** A Gradle task (`generatePrompts`) turns each `prompts/*.md` into a `const val` on a generated `EmbeddedPrompts` object under `build/generated/prompts`, registered as a Kotlin source dir. That beats JVM resources here: there is no runtime lookup, and nothing for native-image to configure later. `renderSystemPrompt` folds the template variables over the text; `{{tools}}` is one bullet per tool from the sealed `Tool` catalog, `{{task}}` is "none" until step 8.
+
+**REPL.** `Tui.kt`, `Terminal.kt` (the `stty` wrapper) and `Event.kt` are gone. `Repl.kt` prints a status line, reads a line, and runs the turn as an `async` inside `runBlocking`. A `sun.misc.Signal` handler for INT cancels that Job when one is in flight and exits otherwise. Cancellation then does the rest: the cold `Flow` closes its socket, and `bash` waits with `withTimeoutOrNull { process.onExit().await() }`, so its `finally` kills the process tree when the Job dies. The same `Renderer` (a `TurnObserver`) writes both the REPL and `--prompt` output. Mordant was never actually in the build; the README just claimed it.
+
+**Log and request building.** `runTurn` no longer keeps a running message list. Every round trip rebuilds the request from the JSONL with `buildHistory`, which applies repair rules 1–4 (delegate spans dropped, synthetic results for unanswered calls, orphan results dropped, first `call_id` wins), and `Anthropic.toWire` does rule 5 (merge same-role messages, tool results first). Because the log is the only state, a cancelled turn, a crash and a cross-provider resume all go through the same code. `tool_result` gained `agent`; `.meta.json` is gone; `session_start` carries `git_branch`; timestamps are fixed-width milliseconds; `~/.tinyagent/sessions` is 0700. No assistant message is written on a provider error or when a turn produced nothing.
+
+**JVM-specific traps.**
+
+- `user.home` on macOS comes from the password database, not `$HOME`. The old code ignored a scratch `HOME`, so earlier smoke runs wrote to the real `~/.tinyagent`.
+- The JVM cannot chdir, so resuming in a session's `cwd` means every tool takes a `cwd: Path` and resolves against it.
+- Children of a killed `bash` re-parent to launchd and drop out of `descendants()`, so the tree is snapshotted before the first `destroy()`.
+- JDK 18+ encodes `System.out` per locale; a pipe without `LANG` gets US-ASCII. Output goes through an explicit UTF-8 `PrintStream`.
+- `sh -c 'cmd &'` starts the JVM with SIGINT ignored, and HotSpot then refuses `Signal.handle`. The first automated cancel test "passed" with the handler silently missing; the test now resets the disposition with a perl `exec` wrapper, and the REPL warns.
+
+**Smoke (real APIs, headless, scratch `HOME`):**
+
+```
+A   --debug-prompt hello                               exit 0  gpt-6-luna "Hello! How can I help?", prompt_tokens 794 (system prompt + tools)
+P   TINYAGENT_DEBUG_REQUEST=1 --debug-prompt "what agent are you?"
+                                                       request has messages[0].role=system "# Identity\n\nYou are the coder…", reply "coder"
+P'  same on anthropic / claude-haiku-5-5               max_tokens 1024, system "# Identity…", reply "Coder"
+G   OPENAI_BASE_URL=https://api.openai.com/v1/         exit 0
+H   OPENAI_API_KEY= --prompt hi                        exit 2  error: OPENAI_API_KEY not set (explorer, planner, coder resolves to provider 'openai')
+N2  … and TINYAGENT_EXPLORER_PROVIDER=anthropic ANTHROPIC_API_KEY=   exit 2, session count 0 → 0
+B   --prompt "create hello.txt … read it back" openai  exit 0  write → read, round_trips=3 tool_calls=2, file "hi"
+B   … anthropic / claude-haiku-5-5                     exit 0  same
+R   --resume <openai session> --prompt on anthropic    exit 0  "I used the `write` tool … and the `read` tool"
+R   --resume <anthropic session> --prompt on openai    exit 0  same
+N3  --resume last --prompt "cat hello.txt" from another dir
+                                                       exit 0  bash ran in session_start's cwd → "hi"; 0 .meta.json files
+N4  jq: message/tool_use/tool_result without agent     0
+N1  --prompt … > file, | cat                           0 ESC bytes; under script(1): 2 SGR sequences, with NO_COLOR=1: 0
+N5  --tool-test bash sleep 30, timeout_s 2             "start\nkilled after 2s timeout", 2.5 s wall, pgrep empty
+N5  LLM-driven, same                                   tool_result "killed after 2s timeout", model saw "Error: killed…", pgrep empty
+N6  printf 'say hi\n' | tinyagent-kotlin               status line, "[coder] Hi!", second status line, exit 0, 0 ESC bytes
+N7  REPL on a fifo, bash "/bin/sleep 30", SIGINT       sleep gone within 1 s, "[cancelled]", tool_result "[cancelled by user]", next prompt "pong"
+N7  SIGINT mid-stream (counting to 400)                "[cancelled]", partial text logged with stop_reason "cancelled"
+N7  SIGINT at the idle prompt                          exit 0
+Rep hand-written log: unanswered call, duplicate result, orphan result, delegate span, duplicate call_id
+                                                       anthropic + openai both exit 0; request shows synthetic result, orphan/dup/delegate dropped
+```
+
+**Startup.** `printf '' | tinyagent-kotlin` (JVM, status line + EOF): ~110 ms.
+
+**LOC.** Kotlin sources 2883 → 1901 (−982): `Main.kt` 677 → 133, `Session.kt` 517 → 296, the TUI files (−231) deleted. `build.gradle.kts` 54 → 76 for the prompt generator.
