@@ -110,6 +110,7 @@ STYLE = {  # (fg, bold) → letter; see SPECIFICATION.md → Colors
     ("default", False): ".", ("default", True): "B", ("brightblack", False): "K",
     ("cyan", True): "C", ("yellow", True): "Y", ("magenta", True): "M",
     ("yellow", False): "y", ("red", False): "r", ("magenta", False): "m",
+    ("brown", False): "y", ("brown", True): "Y",  # pyte names SGR 33 "brown"
 }
 
 
@@ -296,7 +297,7 @@ def user_messages(home: Path) -> list[str]:
                 e = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if e.get("type") == "message" and e.get("role") == "user":
+            if e.get("type") == "message" and e.get("role") == "user" and e.get("agent", "coder") == "coder":
                 c = e.get("content")
                 msgs.append("".join(b.get("text", "") for b in c) if isinstance(c, list) else str(c))
     return msgs

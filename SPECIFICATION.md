@@ -388,7 +388,7 @@ Rendered output must match **cell for cell** across implementations — same cha
 
 Active when **both stdin and stdout are TTYs**. Otherwise read plain lines (`--prompt`, pipes, the smoke test) with no echo handling and no escape sequences.
 
-**Terminal mode.** Save the termios settings, then while editing: clear `ICANON`, `ECHO`, `ISIG`, `IEXTEN`, `IXON`, `ICRNL`, `BRKINT`; keep `OPOST`; `VMIN=1`, `VTIME=0`. Enable bracketed paste (`ESC[?2004h`). Restore the saved settings and disable bracketed paste (`ESC[?2004l`) **before** the turn runs, and on every exit path — Ctrl-D, `/exit`, fatal error, SIGTERM, SIGHUP. A crash that leaves the terminal raw is a bug.
+**Terminal mode.** Save the termios settings, then while editing: clear `ICANON`, `ECHO`, `ISIG`, `IEXTEN`, `IXON`, `ICRNL`, `BRKINT`; keep `OPOST`; `VMIN=1`, `VTIME=0`. Enable bracketed paste (`ESC[?2004h`). Before a turn runs, restore the saved settings **with `ECHOCTL` cleared** and disable bracketed paste (`ESC[?2004l`) — cooked mode, so SIGINT cancels the turn, but without the kernel echoing `^C` into the transcript. Commands and empty lines don't run a turn and may stay in raw mode. On every exit path — Ctrl-D, `/exit`, fatal error, SIGTERM, SIGHUP — restore the saved settings exactly. A crash that leaves the terminal raw is a bug.
 
 **Rendering.** The prompt is `> `. After every key: carriage return, prompt, the visible slice of the buffer, erase to end of line (`ESC[0K`), then place the cursor. Only this one row is ever touched while editing.
 
@@ -432,7 +432,7 @@ draw buffer[start..end];  cursor column = P + w(start..pos)
 
 A *word* is a maximal run of non-space codepoints.
 
-**Submit.** Redraw the full buffer without scrolling (`\r`, prompt, whole buffer, `ESC[0K`), print `\r\n`, restore the terminal mode, then act: an empty or all-space line just shows a fresh prompt; a `/…` line runs a command; anything else is a turn. Leading and trailing spaces are trimmed from the submitted text.
+**Submit.** Redraw the full buffer without scrolling (`\r`, prompt, whole buffer, `ESC[0K`), print `\r\n`, then act: an empty or all-space line just shows a fresh prompt; a `/…` line runs a command; anything else is a turn. Leading and trailing spaces are trimmed from the submitted text.
 
 **History.** Session-local, in memory: every submitted non-empty line, skipping a line equal to the previous entry. Up from the live buffer saves it as a draft; Down past the newest entry restores the draft. Editing a recalled entry edits a copy.
 
