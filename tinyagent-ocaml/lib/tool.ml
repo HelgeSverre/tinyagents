@@ -3,12 +3,13 @@
 type run_ctx = {
   session  : Session.t;
   agent    : Config.agent_kind;
-  cwd      : string;
   (* Callback invoked when a tool *within* a turn triggers a delegate.
      For `delegate`, this is set by Runtime. Other tools leave it alone. *)
   run_delegate : (Config.agent_kind -> string -> string) option;
-  (* Hooks for streaming long outputs to the TUI. *)
+  (* Tool output as it is produced (bash streams through this). *)
   on_stream : (string -> unit);
+  (* Set by the SIGINT handler: abort and kill the process group. *)
+  cancel : bool ref;
 }
 
 type t = {

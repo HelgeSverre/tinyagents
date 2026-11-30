@@ -1,5 +1,5 @@
-(* Core data types. ADTs + hand-rolled JSON codecs because the
-   adjacent-tag encoding from ppx_yojson_conv doesn't match Anthropic's
+(* Core data types. ADTs + hand-rolled JSON codecs: derived codecs default
+   to an adjacent-tag encoding that doesn't match Anthropic's
    `{"type":"text",...}` internal-tag convention. *)
 
 type role = User | Assistant
@@ -98,18 +98,30 @@ let usage_of_yojson j =
     output_tokens = get "output_tokens";
     cache_read    = get "cache_read_input_tokens" }
 
+(* The log's neutral shape: {"in","out","cache_read"}. *)
+let usage_of_log j =
+  let open Yojson.Safe.Util in
+  let get k = try member k j |> to_int with _ -> 0 in
+  { input_tokens = get "in"; output_tokens = get "out"; cache_read = get "cache_read" }
+
 let usage_to_yojson u : Yojson.Safe.t =
   `Assoc [ "in", `Int u.input_tokens;
            "out", `Int u.output_tokens;
            "cache_read", `Int u.cache_read ]
 
-type stop_reason = End_turn | Tool_use | Max_tokens | Stop_sequence | Unknown of string
+type stop_reason =
+  | End_turn | Tool_use | Max_tokens | Stop_sequence
+  | Loop_cap                      (* 50 round-trips in one agent loop *)
+  | Cancelled                     (* SIGINT *)
+  | Unknown of string
 
 let stop_reason_of_string = function
   | "end_turn" -> End_turn
   | "tool_use" -> Tool_use
   | "max_tokens" -> Max_tokens
   | "stop_sequence" -> Stop_sequence
+  | "loop_cap" -> Loop_cap
+  | "cancelled" -> Cancelled
   | s -> Unknown s
 
 let stop_reason_to_string = function
@@ -117,6 +129,8 @@ let stop_reason_to_string = function
   | Tool_use -> "tool_use"
   | Max_tokens -> "max_tokens"
   | Stop_sequence -> "stop_sequence"
+  | Loop_cap -> "loop_cap"
+  | Cancelled -> "cancelled"
   | Unknown s -> s
 
 (* Result from a tool. *)

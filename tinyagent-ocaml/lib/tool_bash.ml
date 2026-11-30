@@ -1,5 +1,11 @@
-(* bash(command, timeout_s?) — stream stdout+stderr, cap at 100KB / 2000 lines,
-   kill on timeout. Uses /bin/bash -lc to inherit PATH + aliases not needed. *)
+(* bash(command, timeout_s?) — SPEC → Platform notes:
+   - `bash -c <command>` with stdin = /dev/null, stdout and stderr on one pipe
+     (merged, so there is nothing to drain concurrently);
+   - the child calls setsid() before exec, so it leads its own process group
+     and the terminal's Ctrl-C reaches only us; on timeout or cancel we kill
+     the whole group: SIGTERM, then SIGKILL after 2 s;
+   - output is streamed through [ctx.on_stream] and captured up to
+     100 KB / 2000 lines. *)
 
 let schema : Yojson.Safe.t = `Assoc [
   "type", `String "object";
@@ -15,104 +21,121 @@ let schema : Yojson.Safe.t = `Assoc [
 let max_bytes = 100 * 1024
 let max_lines = 2000
 
+(* fork + setsid + exec: Unix.create_process can't start a new group.
+   Safe here: the program never spawns domains. *)
+let spawn cmd out_fd =
+  match Unix.fork () with
+  | 0 ->
+      (try
+         ignore (Unix.setsid ());
+         Sys.set_signal Sys.sigpipe Sys.Signal_default;   (* we ignore it; exec keeps that *)
+         let null = Unix.openfile "/dev/null" [ Unix.O_RDONLY ] 0 in
+         Unix.dup2 null Unix.stdin;
+         Unix.dup2 out_fd Unix.stdout;
+         Unix.dup2 out_fd Unix.stderr;
+         Unix.execvp "bash" [| "bash"; "-c"; cmd |]
+       with _ -> Unix._exit 127)
+  | pid -> pid
+
+let reap pid =
+  match Unix.waitpid [ Unix.WNOHANG ] pid with
+  | 0, _ -> None
+  | _, Unix.WEXITED c -> Some c
+  | _, (Unix.WSIGNALED s | Unix.WSTOPPED s) -> Some (128 + abs s)
+  | exception Unix.Unix_error (Unix.ECHILD, _, _) -> Some (-1)
+  | exception Unix.Unix_error (Unix.EINTR, _, _) -> None
+
+let group_alive pgid =
+  match Unix.kill (-pgid) 0 with
+  | () -> true
+  | exception Unix.Unix_error (Unix.ESRCH, _, _) -> false
+  | exception Unix.Unix_error _ -> false
+
+(* SIGTERM the group, wait up to 2 s for it to empty, then SIGKILL. *)
+let kill_group pgid =
+  (try Unix.kill (-pgid) Sys.sigterm with Unix.Unix_error _ -> ());
+  let deadline = Unix.gettimeofday () +. 2.0 in
+  let rec wait () =
+    ignore (reap pgid);
+    if group_alive pgid then
+      if Unix.gettimeofday () < deadline then (ignore (Unix.select [] [] [] 0.05); wait ())
+      else (try Unix.kill (-pgid) Sys.sigkill with Unix.Unix_error _ -> ())
+  in
+  (try wait () with Unix.Unix_error _ -> ());
+  let rec final () =
+    match Unix.waitpid [] pgid with
+    | _ -> ()
+    | exception Unix.Unix_error (Unix.EINTR, _, _) -> final ()
+    | exception Unix.Unix_error _ -> ()
+  in
+  final ()
+
+type ending = Exited of int | Timed_out | Cancelled
+
 let run (ctx : Tool.run_ctx) (input : Yojson.Safe.t) : Types.tool_result =
-  let _ = ctx in
   let open Yojson.Safe.Util in
-  try
-    let cmd = member "command" input |> to_string in
-    let timeout = try member "timeout_s" input |> to_int with _ -> 120 in
-    begin
-      let (r, w) = Unix.pipe () in
-      Unix.set_nonblock r;
-      (* 2>&1 merge streams for simplicity. *)
-      let argv = [| "/bin/bash"; "-lc"; cmd ^ " 2>&1" |] in
-      (* stdin is the user's terminal (or a pipe in --prompt mode): never hand it over. *)
-      let null = Unix.openfile "/dev/null" [ Unix.O_RDONLY ] 0 in
-      let pid = Unix.create_process "/bin/bash" argv null w w in
-      Unix.close null;
+  match member "command" input with
+  | `String cmd ->
+      let timeout = match member "timeout_s" input with `Int n when n > 0 -> n | _ -> 120 in
+      let r, w = Unix.pipe ~cloexec:true () in
+      let pid = spawn cmd w in
       Unix.close w;
-      let buf = Buffer.create 4096 in
-      let chunk = Bytes.create 8192 in
-      let lines = ref 0 in
-      let bytes_read = ref 0 in
-      let truncated = ref false in
-      let start = Unix.gettimeofday () in
-      let running = ref true in
-      let timed_out = ref false in
-      while !running do
-        if Unix.gettimeofday () -. start > float_of_int timeout then begin
-          (try Unix.kill pid Sys.sigkill with _ -> ());
-          timed_out := true;
-          running := false
-        end else begin
-          let (rs, _, _) = try Unix.select [r] [] [] 0.1 with _ -> ([],[],[]) in
-          if rs <> [] then begin
-            let n = try Unix.read r chunk 0 (Bytes.length chunk)
-                    with Unix.Unix_error ((Unix.EAGAIN|Unix.EWOULDBLOCK), _, _) -> -1 in
-            if n = 0 then running := false
-            else if n > 0 then begin
-              let piece = Bytes.sub_string chunk 0 n in
-              ctx.on_stream piece;
-              if !bytes_read < max_bytes then begin
-                let remaining = max_bytes - !bytes_read in
-                let take = min n remaining in
-                Buffer.add_substring buf piece 0 take;
-                bytes_read := !bytes_read + take;
-                if take < n then truncated := true;
-                for i = 0 to take - 1 do
-                  if piece.[i] = '\n' then incr lines
-                done;
-                if !lines >= max_lines then begin
-                  truncated := true;
-                  bytes_read := max_bytes  (* stop capturing further *)
-                end
-              end else truncated := true
-            end
-          end;
-          (match try Unix.waitpid [Unix.WNOHANG] pid with _ -> (0, Unix.WEXITED 0) with
-           | (0, _) -> ()
-           | _ ->
-               (* Drain. *)
-               (try
-                 Unix.clear_nonblock r;
-                 let rec drain () =
-                   let n = Unix.read r chunk 0 (Bytes.length chunk) in
-                   if n > 0 then begin
-                     let piece = Bytes.sub_string chunk 0 n in
-                     ctx.on_stream piece;
-                     if !bytes_read < max_bytes then begin
-                       let remaining = max_bytes - !bytes_read in
-                       let take = min n remaining in
-                       Buffer.add_substring buf piece 0 take;
-                       bytes_read := !bytes_read + take;
-                       if take < n then truncated := true
-                     end else truncated := true;
-                     drain ()
-                   end
-                 in drain ()
-               with _ -> ());
-               running := false)
-        end
-      done;
-      (try Unix.close r with _ -> ());
-      let content = Buffer.contents buf in
-      let content =
-        if !timed_out
-        then content ^ Printf.sprintf "\n[timed out after %ds]" timeout
-        else content
+      Unix.set_nonblock r;
+      let buf = Buffer.create 4096 and chunk = Bytes.create 8192 in
+      let seen = ref 0 and lines = ref 0 and truncated = ref false in
+      let capture piece =
+        ctx.on_stream piece;
+        seen := !seen + String.length piece;
+        String.iter (fun c ->
+          if !truncated then ()
+          else if Buffer.length buf >= max_bytes || !lines >= max_lines then truncated := true
+          else begin
+            Buffer.add_char buf c;
+            if c = '\n' then incr lines
+          end) piece
       in
-      { Types.content;
-        is_error = !timed_out;
-        truncated = !truncated;
-        original_bytes = String.length content }
-    end
-  with
-  | Yojson.Safe.Util.Type_error (msg, _) -> Types.err_result ("bad input: " ^ msg)
-  | e -> Types.err_result (Printexc.to_string e)
+      (* Read what is available now; false once the pipe hit EOF. *)
+      let rec drain () =
+        match Unix.read r chunk 0 (Bytes.length chunk) with
+        | 0 -> false
+        | n -> capture (Bytes.sub_string chunk 0 n); drain ()
+        | exception Unix.Unix_error ((Unix.EAGAIN | Unix.EWOULDBLOCK | Unix.EINTR), _, _) -> true
+      in
+      let deadline = Unix.gettimeofday () +. float_of_int timeout in
+      let rec loop () =
+        if !(ctx.cancel) then (kill_group pid; Cancelled)
+        else if Unix.gettimeofday () > deadline then (kill_group pid; Timed_out)
+        else begin
+          let open_ =
+            match Unix.select [ r ] [] [] 0.1 with
+            | [], _, _ -> true
+            | _ -> drain ()
+            | exception Unix.Unix_error (Unix.EINTR, _, _) -> true
+          in
+          match reap pid with
+          | Some code -> ignore (drain ()); Exited code   (* leftovers; don't wait on grandchildren *)
+          | None when open_ -> loop ()
+          | None ->
+              (* EOF but still running (closed its stdout): just wait. *)
+              ignore (Unix.select [] [] [] 0.05); loop ()
+        end
+      in
+      let ending = loop () in
+      Unix.close r;
+      let out = Buffer.contents buf in
+      let sep = if out = "" || Util.ends_with ~suffix:"\n" out then "" else "\n" in
+      let trailer, is_error = match ending with
+        | Exited c -> (Printf.sprintf "exit=%d" c, c <> 0)
+        | Timed_out -> (Printf.sprintf "killed after %ds timeout" timeout, true)
+        | Cancelled -> ("cancelled by user (process group killed)", true)
+      in
+      { Types.content = out ^ sep ^ trailer; is_error; truncated = !truncated;
+        original_bytes = !seen }
+  | _ -> Types.err_result "bad input: `command` must be a string"
 
 let tool : Tool.t = {
   name = "bash";
-  description = "Run a shell command via /bin/bash -lc. Streams stdout+stderr, truncates at 100KB/2000 lines.";
+  description = "Run a shell command via `bash -c`. Streams stdout+stderr, truncates at 100KB/2000 lines, reports exit=<n>.";
   input_schema = schema;
   run;
 }

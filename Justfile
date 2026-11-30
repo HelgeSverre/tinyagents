@@ -28,3 +28,7 @@ dev project:
     echo "Running 'dev' inside $DIR..."
 
     just --justfile $DIR/Justfile --working-directory $DIR dev
+
+# Headless smoke test against the real providers: just smoke tinyagent-nim/tinyagent [full|partial]
+smoke bin level="full":
+    scripts/smoke.sh "{{ bin }}" "{{ level }}"

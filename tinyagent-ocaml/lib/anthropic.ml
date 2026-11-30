@@ -27,10 +27,10 @@ let tools_out tools : Yojson.Safe.t =
              "description", `String desc;
              "input_schema", schema ]) tools)
 
-let build_body (req : Types.request) ~stream : Yojson.Safe.t =
+let build_body (req : Types.request) ~stream ~max_tokens : Yojson.Safe.t =
   `Assoc (List.concat [
     [ "model", `String req.model;
-      "max_tokens", `Int Config.max_output_tokens;
+      "max_tokens", `Int max_tokens;
       "system", `String req.system;
       "messages", messages_out req.messages ];
     (if req.tools = [] then [] else [ "tools", tools_out req.tools ]);
@@ -50,17 +50,18 @@ let usage_of j : Types.usage =
     output_tokens = get "output_tokens";
     cache_read = get "cache_read_input_tokens" }
 
-let create_once (req : Types.request) : Http.response =
+let create_once ~max_tokens (req : Types.request) : Http.response =
   Http.post ~url:(url ()) ~headers:(headers ())
-    ~body:(Yojson.Safe.to_string (build_body req ~stream:false)) ()
+    ~body:(Yojson.Safe.to_string (build_body req ~stream:false ~max_tokens)) ()
 
 let stream (req : Types.request) ~on_delta ~cancel : Http.response =
   let headers = ("accept", "text/event-stream") :: headers () in
-  let body = Yojson.Safe.to_string (build_body req ~stream:true) in
+  let body = Yojson.Safe.to_string (build_body req ~stream:true ~max_tokens:Config.max_output_tokens) in
   (* content_block index → tool_use id, for routing input_json_delta. *)
   let ids : (int, string) Hashtbl.t = Hashtbl.create 4 in
-  (* message_start carries input usage, message_delta the output usage. *)
-  let usage = ref Types.zero_usage in
+  (* message_start carries input usage, message_delta the output usage and
+     stop_reason; the final Stop goes out at message_stop. *)
+  let usage = ref Types.zero_usage and stop = ref Types.End_turn in
   let handle_event (ev : Sse.event) =
     let open Yojson.Safe.Util in
     match Yojson.Safe.from_string ev.data with
@@ -96,9 +97,11 @@ let stream (req : Types.request) ~on_delta ~cancel : Http.response =
             usage := { output_tokens = u.output_tokens;
                        input_tokens = max !usage.input_tokens u.input_tokens;
                        cache_read = max !usage.cache_read u.cache_read };
-            on_delta (Types.D_message_stop {
-              stop_reason = Types.stop_reason_of_string (str "stop_reason" (member "delta" j));
-              usage = !usage })
+            (match str "stop_reason" (member "delta" j) with
+             | "" -> ()
+             | r -> stop := Types.stop_reason_of_string r)
+        | "message_stop" ->
+            on_delta (Types.D_message_stop { stop_reason = !stop; usage = !usage })
         | "error" ->
             on_delta (Types.D_error
                         (try member "error" j |> member "message" |> to_string

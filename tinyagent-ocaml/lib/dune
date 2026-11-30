@@ -1,7 +1,6 @@
 (library
  (name tinyagent_lib)
- (libraries unix yojson str)
- (preprocess (pps ppx_yojson_conv)))
+ (libraries unix yojson str))
 
 (rule
  (targets prompts.ml)

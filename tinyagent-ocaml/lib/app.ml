@@ -1,142 +1,126 @@
-(* Top-level app — CLI parsing + dispatch to TUI / debug modes. *)
+(* Top-level app — CLI parsing + dispatch to the REPL / headless modes.
+   Exit codes (SPEC → Configuration): 0 success, 1 runtime failure,
+   2 usage or configuration error. *)
 
 type args = {
-  mutable agent : Config.agent_kind;
-  mutable resume : string option;     (* id or "last" *)
-  mutable cwd : string;
-  mutable debug_prompt : string option;
-  mutable help : bool;
-  mutable non_tty_oneshot : string option;  (* --prompt: one headless turn, then exit *)
-}
-
-let default_args () : args = {
-  agent = Config.Coder;
-  resume = None;
-  cwd = Sys.getcwd ();
-  debug_prompt = None;
-  help = false;
-  non_tty_oneshot = None;
+  agent : Config.agent_kind option;
+  resume : string option;               (* id or "last" *)
+  cwd : string option;
+  debug_prompt : string option;
+  prompt : string option;               (* --prompt: one headless turn, then exit *)
+  help : bool;
 }
 
 let usage () =
-  print_endline "tinyagent-ocaml — minimal AI coding agent";
-  print_endline "";
-  print_endline "Usage: tinyagent-ocaml [options]";
-  print_endline "";
-  print_endline "Options:";
-  print_endline "  --agent <explorer|planner|coder>   Start in a specific agent (default: coder)";
-  print_endline "  --resume <id|last>                 Resume a prior session";
-  print_endline "  --cwd <path>                       Set working directory";
-  print_endline "  --debug-prompt <text>              One non-streaming request (coder's provider); raw JSON to stderr";
-  print_endline "  --prompt <text>                    Run one headless turn, print session path to stderr";
-  print_endline "  -h, --help                         Show this help"
+  print_string {|tinyagent-ocaml — minimal AI coding agent
+
+Usage: tinyagent-ocaml [options]
+
+Options:
+  --agent <explorer|planner|coder>   Start in a specific agent (default: coder)
+  --resume <id|last>                 Resume a prior session (with --prompt: append one turn)
+  --cwd <path>                       Working directory for a new session
+  --prompt <text>                    Run one headless turn, print session path to stderr
+  --debug-prompt <text>              One non-streaming request (coder); raw JSON to stderr
+  -h, --help                         Show this help
+|}
+
+let die fmt = Printf.ksprintf (fun s -> prerr_endline ("tinyagent: " ^ s); exit 2) fmt
 
 let parse_args argv =
-  let a = default_args () in
-  let i = ref 1 in
-  let n = Array.length argv in
-  while !i < n do
-    let arg = argv.(!i) in
-    (match arg with
-     | "--agent" when !i + 1 < n ->
-         incr i;
-         (match Config.agent_kind_of_string argv.(!i) with
-          | Some k -> a.agent <- k
-          | None -> Printf.eprintf "unknown agent: %s\n" argv.(!i); exit 2)
-     | "--resume" when !i + 1 < n ->
-         incr i; a.resume <- Some argv.(!i)
-     | "--cwd" when !i + 1 < n ->
-         incr i; a.cwd <- argv.(!i)
-     | "--debug-prompt" when !i + 1 < n ->
-         incr i; a.debug_prompt <- Some argv.(!i)
-     | "--prompt" when !i + 1 < n ->
-         incr i; a.non_tty_oneshot <- Some argv.(!i)
-     | "-h" | "--help" -> a.help <- true
-     | other ->
-         Printf.eprintf "unknown arg: %s\n" other; exit 2);
-    incr i
-  done;
-  a
+  let rec go a = function
+    | [] -> a
+    | ("-h" | "--help") :: rest -> go { a with help = true } rest
+    | "--agent" :: v :: rest ->
+        (match Config.agent_kind_of_string v with
+         | Some k -> go { a with agent = Some k } rest
+         | None -> die "unknown agent: %s" v)
+    | "--resume" :: v :: rest -> go { a with resume = Some v } rest
+    | "--cwd" :: v :: rest -> go { a with cwd = Some v } rest
+    | "--debug-prompt" :: v :: rest -> go { a with debug_prompt = Some v } rest
+    | "--prompt" :: v :: rest -> go { a with prompt = Some v } rest
+    | other :: _ -> die "unknown or incomplete argument: %s" other
+  in
+  go { agent = None; resume = None; cwd = None; debug_prompt = None; prompt = None; help = false }
+    (List.tl (Array.to_list argv))
 
-let session_for (a : args) (spec : Agent.spec) : Session.t =
-  let resume id =
-    match Session.resume id with Some s -> s | None -> failwith ("no session " ^ id) in
-  match a.resume with
-  | None -> Session.create ~cwd:a.cwd ~agent:(Config.agent_kind_to_string a.agent)
-              ~model:spec.model ()
-  | Some "last" ->
-      (match Session.find_last () with
-       | Some id -> resume id
-       | None -> failwith "no prior sessions")
-  | Some id -> resume id
+let check_keys ?agents () =
+  try Config.check_keys ?agents () with Config.Missing_key var -> die "%s is not set" var
 
-let missing_key var =
-  Printf.eprintf "tinyagent: %s is not set\n" var;
-  exit 2
+(* --resume: everything comes from the .jsonl; the session's cwd becomes ours. *)
+let resume_session id =
+  let id = match id with
+    | "last" -> (match Session.find_last () with Some id -> id | None -> die "no session to resume")
+    | id -> id in
+  match Session.resume id with
+  | None -> die "no session %s" id
+  | Some s ->
+      (try Sys.chdir s.cwd with Sys_error _ ->
+         Printf.eprintf "tinyagent: session cwd %s is gone; staying in %s\n%!" s.cwd (Sys.getcwd ()));
+      s
 
-(* --- debug-prompt: one non-streaming request to the coder's provider. --- *)
-let do_debug_prompt text =
+let agent_for (a : args) (resumed : Session.t option) =
+  match a.agent, resumed with
+  | Some k, _ -> k
+  | None, Some s -> Option.value ~default:Config.Coder
+                      (Config.agent_kind_of_string (Session.last_user_agent s))
+  | None, None -> Config.Coder
+
+(* --debug-prompt: one non-streaming request with the coder's prompt + tools.
+   Writes no session file. *)
+let debug_prompt text =
   let spec = Agent.coder_spec () in
-  let fake_session : Session.t = {
-    id = "debug"; path = "/dev/null"; meta_path = "/dev/null";
-    cwd = Sys.getcwd (); created_at = Util.iso_now (); updated_at = Util.iso_now ();
-    last_agent = "coder"; last_model = spec.model; entry_count = 0;
-    tokens = Types.zero_usage;
-  } in
+  check_keys ~agents:[ Config.Coder ] ();
   let req : Types.request = {
-    system = Agent.render_prompt spec ~session:fake_session ~manifest:"" ~task_md:"none";
+    system = Agent.render_prompt spec ~cwd:(Sys.getcwd ()) ~manifest:"" ~task_md:"none";
     messages = [ { role = User; agent = Coder; content = [ Types.Text text ] } ];
     tools = Tool.to_wire spec.tools;
     model = spec.model;
   } in
-  match Provider.create_once spec.provider req with
-  | exception Config.Missing_key var -> missing_key var
-  | resp ->
-      prerr_endline resp.body;
-      (match Provider.error_message resp with
-       | None -> exit 0
-       | Some msg -> Printf.eprintf "tinyagent: %s\n" msg; exit 1)
+  let resp = Provider.create_once spec.provider ~max_tokens:Config.debug_max_output_tokens req in
+  prerr_endline resp.body;
+  match Provider.error_message resp with
+  | None -> exit 0
+  | Some msg -> Printf.eprintf "tinyagent: %s\n" msg; exit 1
 
-(* --- --prompt: exactly one headless turn through the full agent loop. --- *)
-let do_oneshot (a : args) text =
-  let spec = Agent.spec_for a.agent in
-  let session = session_for a spec in
+(* --prompt: exactly one headless turn. Keys are checked before the session
+   file exists. Never touches the terminal. *)
+let headless (a : args) text =
+  check_keys ();
+  let resumed = Option.map resume_session a.resume in
+  let spec = Agent.spec_for (agent_for a resumed) in
+  let session = match resumed with
+    | Some s -> s
+    | None -> Session.create ~cwd:(Sys.getcwd ())
+                ~agent:(Config.agent_kind_to_string spec.kind) ~model:spec.model () in
   Printf.eprintf "session: %s\n%!" session.path;
-  let prior = Session.reconstruct_messages session in
-  let cb : Runtime.callbacks = {
-    on_text = (fun s -> print_string s; flush stdout);
-    on_tool_start = (fun name input ->
-      Printf.printf "\n[tool_use %s %s]\n%!" name
-        (Util.truncate_preview ~max_bytes:120 (Yojson.Safe.to_string input)));
-    on_tool_end = (fun name r ->
-      Printf.printf "[tool_end %s %s]\n%!" name (if r.is_error then "ERR" else "ok"));
-    on_agent_switch = (fun k ->
-      Printf.printf "\n[agent=%s]\n%!" (Config.agent_kind_to_string k));
-    on_status = ignore;
-    cancel = ref false;
-  } in
-  match Runtime.user_turn session spec prior text cb with
-  | Types.End_turn -> print_newline (); exit 0
+  Repl.install_sigint ();
+  Repl.in_flight := true;
+  let prior = Session.reconstruct_messages ~agent:spec.kind session in
+  match Runtime.user_turn session spec prior text (Repl.callbacks ()) with
+  | Types.End_turn -> Repl.fresh_line (); exit 0
   | stop ->
-      Printf.eprintf "\ntinyagent: turn ended with %s\n" (Types.stop_reason_to_string stop);
+      Repl.fresh_line ();
+      Printf.eprintf "tinyagent: turn ended with %s\n" (Types.stop_reason_to_string stop);
       exit 1
-  | exception Config.Missing_key var -> missing_key var
   | exception Types.Provider_error msg ->
-      Printf.eprintf "\ntinyagent: %s\n" msg;
+      Repl.fresh_line ();
+      Printf.eprintf "tinyagent: %s\n" msg;
       exit 1
 
-(* --- full TUI session --- *)
-let do_tui (a : args) =
-  let spec = Agent.spec_for a.agent in
-  Tui.run ~session:(session_for a spec) ~start_agent:spec
+let interactive (a : args) =
+  let resumed = Option.map resume_session a.resume in
+  let spec = Agent.spec_for (agent_for a resumed) in
+  Repl.run ~session:resumed ~spec ~cwd:(Sys.getcwd ())
 
 let main () =
+  Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
   let a = parse_args Sys.argv in
   if a.help then (usage (); exit 0);
-  (try Config.validate () with Config.Unknown_provider p ->
-     Printf.eprintf "tinyagent: unknown provider %S (expected openai or anthropic)\n" p;
-     exit 2);
-  match a.debug_prompt, a.non_tty_oneshot with
-  | Some text, _ -> do_debug_prompt text
-  | None, Some text -> do_oneshot a text
-  | None, None -> do_tui a
+  (try Config.validate () with Config.Unknown_provider { var; value } ->
+     die "unknown provider %S in %s (expected openai or anthropic)" value var);
+  Option.iter (fun d -> try Sys.chdir d with Sys_error e -> die "--cwd: %s" e) a.cwd;
+  match a.debug_prompt, a.prompt with
+  | Some text, _ -> debug_prompt text
+  | None, Some text -> headless a text
+  | None, None -> interactive a

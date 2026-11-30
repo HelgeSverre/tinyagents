@@ -58,8 +58,7 @@ let spec_for = function
   | Config.Coder    -> coder_spec ()
 
 (* Render the system prompt by substituting template variables. *)
-let render_prompt (s : spec) ~session ~(manifest : string) ~(task_md : string) : string =
-  let cwd = session.Session.cwd in
+let render_prompt (s : spec) ~(cwd : string) ~(manifest : string) ~(task_md : string) : string =
   let branch = Util.git_branch () in
   let tools_desc = Tool.render_list s.tools in
   s.prompt_template

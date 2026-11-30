@@ -21,15 +21,14 @@ type provider = Openai | Anthropic
 
 let provider_to_string = function Openai -> "openai" | Anthropic -> "anthropic"
 
-exception Unknown_provider of string
+exception Unknown_provider of { var : string; value : string }
 exception Missing_key of string           (* carries the env var name *)
 
 (* An env var that is set but empty counts as unset, except where the spec
    gives the empty string a meaning (OPENAI_REASONING_EFFORT). *)
-let env_nonempty name =
-  match Sys.getenv_opt name with Some "" | None -> None | Some v -> Some v
+let env_nonempty = Util.env_nonempty
 
-let first_some = List.find_map (fun f -> f ())
+let first_set vars = List.find_map (fun v -> Option.map (fun x -> (v, x)) (env_nonempty v)) vars
 
 let agent_var kind suffix =
   Printf.sprintf "TINYAGENT_%s_%s"
@@ -37,11 +36,10 @@ let agent_var kind suffix =
 
 (* TINYAGENT_<AGENT>_PROVIDER → TINYAGENT_PROVIDER → openai *)
 let provider_for kind =
-  match first_some [ (fun () -> env_nonempty (agent_var kind "PROVIDER"));
-                     (fun () -> env_nonempty "TINYAGENT_PROVIDER") ] with
-  | None | Some "openai" -> Openai
-  | Some "anthropic" -> Anthropic
-  | Some other -> raise (Unknown_provider other)
+  match first_set [ agent_var kind "PROVIDER"; "TINYAGENT_PROVIDER" ] with
+  | None | Some (_, "openai") -> Openai
+  | Some (_, "anthropic") -> Anthropic
+  | Some (var, value) -> raise (Unknown_provider { var; value })
 
 let default_model provider kind =
   match provider, kind with
@@ -51,9 +49,8 @@ let default_model provider kind =
 
 (* TINYAGENT_<AGENT>_MODEL → TINYAGENT_MODEL → provider default *)
 let model_for kind =
-  match first_some [ (fun () -> env_nonempty (agent_var kind "MODEL"));
-                     (fun () -> env_nonempty "TINYAGENT_MODEL") ] with
-  | Some m -> m
+  match first_set [ agent_var kind "MODEL"; "TINYAGENT_MODEL" ] with
+  | Some (_, m) -> m
   | None -> default_model (provider_for kind) kind
 
 (* Fail at startup on a typo'd provider, not halfway through a delegate. *)
@@ -64,9 +61,11 @@ let strip_trailing_slash s =
 
 let base_url = function
   | Openai ->
-      strip_trailing_slash (Util.env ~default:"https://api.openai.com/v1" "OPENAI_BASE_URL")
+      strip_trailing_slash
+        (Option.value ~default:"https://api.openai.com/v1" (env_nonempty "OPENAI_BASE_URL"))
   | Anthropic ->
-      strip_trailing_slash (Util.env ~default:"https://api.anthropic.com" "ANTHROPIC_BASE_URL")
+      strip_trailing_slash
+        (Option.value ~default:"https://api.anthropic.com" (env_nonempty "ANTHROPIC_BASE_URL"))
 
 let key_var = function Openai -> "OPENAI_API_KEY" | Anthropic -> "ANTHROPIC_API_KEY"
 
@@ -75,6 +74,14 @@ let key_var = function Openai -> "OPENAI_API_KEY" | Anthropic -> "ANTHROPIC_API_
 let api_key provider =
   let var = key_var provider in
   match env_nonempty var with Some k -> k | None -> raise (Missing_key var)
+
+(* Check the key of every provider any agent resolves to, before the first
+   request and before anything is written: a missing explorer key fails the
+   turn up front, not halfway through a delegate. *)
+let check_keys ?(agents = all_agents) () =
+  List.map provider_for agents
+  |> List.sort_uniq compare
+  |> List.iter (fun p -> ignore (api_key p))
 
 let anthropic_version = "2023-06-01"
 
@@ -86,7 +93,10 @@ let reasoning_effort () =
   | Some "" -> None
   | Some v -> Some v
 
+(* Agent turns get 32000; --debug-prompt's non-streaming request 1024
+   (Anthropic rejects large max_tokens without streaming). *)
 let max_output_tokens = 32_000
+let debug_max_output_tokens = 1024
 
 let context_window () =
   match Option.bind (env_nonempty "TINYAGENT_CONTEXT_WINDOW") int_of_string_opt with

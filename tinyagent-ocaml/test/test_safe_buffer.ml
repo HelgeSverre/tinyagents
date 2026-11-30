@@ -1,23 +1,25 @@
-(* Synthetic safe-buffer eviction + read_history smoke test. *)
+(* Non-LLM assertions: safe-buffer eviction, read_history, request repair,
+   ids and timestamps. Runs against a throwaway HOME, never the real one. *)
 open Tinyagent_lib
 
 let make_msg agent role text : Types.message =
   { role; agent; content = [ Types.Text text ] }
 
-let () =
-  (* Craft a fake session by writing JSONL entries, then call read_history
-     through Session.load_entries to verify the manifest path works. *)
-  let session =
-    Session.create ~cwd:"/tmp" ~agent:"coder"
-      ~model:"gpt-6-luna" () in
-  (* 50 pseudo-turns of ~50k chars each. Total ~5MB / ~1.25M tokens.
-     Budget is 30% of TINYAGENT_CONTEXT_WINDOW (default 1M = 300k tokens). We expect massive eviction. *)
+let tmp_home () =
+  let dir = Filename.temp_file "tinyagent-test" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o700;
+  Unix.putenv "HOME" dir;
+  dir
+
+let test_safe_buffer_and_history () =
+  let session = Session.create ~cwd:"/tmp" ~agent:"coder" ~model:"gpt-6-luna" () in
+  (* 50 pseudo-turns of ~50k chars each: ~1.25M tokens against a 300k budget. *)
   let huge = String.make 50_000 'x' in
   let msgs = ref [] in
   for i = 1 to 50 do
     let user_text = Printf.sprintf "Question %d %s" i huge in
     let asst_text = Printf.sprintf "Answer %d %s" i huge in
-    (* Log user message. *)
     Session.append session (Msg {
       role = "user"; agent = "coder";
       content = `List [ Types.content_block_to_yojson (Types.Text user_text) ];
@@ -29,46 +31,76 @@ let () =
       usage = Some { input_tokens = 1000; output_tokens = 300; cache_read = 0 };
       stop_reason = Some "end_turn";
     });
-    msgs := !msgs @ [
-      make_msg Config.Coder User user_text;
-      make_msg Config.Coder Assistant asst_text;
-    ]
+    msgs := !msgs @ [ make_msg Config.Coder User user_text; make_msg Config.Coder Assistant asst_text ]
   done;
   let budget = Config.safe_buffer_budget () in
-  let (kept, evicted) = Runtime.apply_safe_buffer ~budget !msgs in
-  Printf.printf "budget tokens: %d\n" budget;
-  Printf.printf "total msgs   : %d\n" (List.length !msgs);
-  Printf.printf "kept         : %d\n" (List.length kept);
-  Printf.printf "evicted      : %d\n" (List.length evicted);
-  let manifest = Runtime.build_manifest evicted in
-  Printf.printf "manifest.len : %d\n" (String.length manifest);
-  assert (List.length evicted > 0);
-  assert (List.length kept > 0);
-  Printf.printf "\nmanifest preview:\n%s\n"
-    (if String.length manifest > 600
-     then String.sub manifest 0 600 ^ "…" else manifest);
-  (* Now test read_history tool. *)
+  let kept, evicted = Runtime.apply_safe_buffer ~budget !msgs in
+  Printf.printf "budget %d tokens; %d msgs, %d kept, %d evicted\n"
+    budget (List.length !msgs) (List.length kept) (List.length evicted);
+  assert (evicted <> [] && kept <> []);
+  assert (List.length kept + List.length evicted = List.length !msgs);
+  let manifest = Runtime.build_manifest ~log_entries:101 evicted in
+  assert (Util.starts_with ~prefix:"The oldest" manifest);
   let ctx : Tool.run_ctx = {
-    session; agent = Coder; cwd = session.cwd;
-    run_delegate = None; on_stream = (fun _ -> ());
+    session; agent = Coder; run_delegate = None; on_stream = ignore; cancel = ref false;
   } in
   let r = Tool_read_history.run ctx (`Assoc [
-    "offset", `Int 0;
-    "limit",  `Int 5;
-    "types",  `List [ `String "message" ];
-    "query",  `String "Question 3"
-  ]) in
-  Printf.printf "\nread_history result (error=%b):\n%s\n"
-    r.is_error
-    (if String.length r.content > 600
-     then String.sub r.content 0 600 ^ "…" else r.content);
-  assert (not r.is_error);
-  assert (String.length r.content > 0);
-  (* Also expand_index. *)
-  let r2 = Tool_read_history.run ctx (`Assoc [
-    "expand_index", `Int 3
-  ]) in
-  Printf.printf "\nexpand_index=3 (length %d):\n%s\n"
-    (String.length r2.content)
-    (String.sub r2.content 0 (min 200 (String.length r2.content)));
-  print_endline "\nOK"
+    "offset", `Int 0; "limit", `Int 5;
+    "types", `List [ `String "message" ]; "query", `String "Question 3" ]) in
+  assert (not r.is_error && String.length r.content > 0);
+  let r2 = Tool_read_history.run ctx (`Assoc [ "expand_index", `Int 3 ]) in
+  assert (not r2.is_error);
+  (* resume works from the .jsonl alone *)
+  let files = Sys.readdir (Util.sessions_dir ()) |> Array.to_list in
+  assert (List.for_all (fun f -> not (Util.ends_with ~suffix:".meta.json" f)) files);
+  match Session.resume session.id with
+  | Some s -> assert (s.cwd = "/tmp" && s.last_usage.output_tokens = 300)
+  | None -> assert false
+
+let tu id : Types.content_block = Types.mk_tool_use ~call_id:id ~name:"bash" ~input:(`Assoc [])
+let tr id : Types.content_block = Types.mk_tool_result ~call_id:id ~content:"ok" ~is_error:false
+let msg role content : Types.message = { role; agent = Coder; content }
+
+let results (m : Types.message) =
+  List.filter_map (function
+    | Types.Tool_result { call_id; is_error; _ } -> Some (call_id, is_error) | _ -> None) m.content
+
+let test_repair () =
+  let open Types in
+  (* rule 2: dangling tool_use gets a synthetic error result *)
+  (match Provider.sanitize [ msg User [ Text "hi" ]; msg Assistant [ tu "a" ] ] with
+   | [ _; _; last ] -> assert (results last = [ ("a", true) ])
+   | _ -> assert false);
+  (* rule 3: orphan result removed; rule 4: duplicate call ids keep the first *)
+  let out = Provider.sanitize [
+    msg User [ tr "zz"; Text "hi" ];
+    msg Assistant [ tu "a" ]; msg User [ tr "a"; tr "a" ];
+    msg Assistant [ tu "a"; tu "b" ]; msg User [ tr "b" ] ] in
+  (match out with
+   | [ u; _; r1; a2; r2 ] ->
+       assert (results u = []);
+       assert (results r1 = [ ("a", false) ]);
+       assert (List.length a2.content = 1);
+       assert (results r2 = [ ("b", false) ])
+   | l -> Printf.printf "got %d messages\n" (List.length l); assert false);
+  (* rule 5: same-role messages merge, tool results lead *)
+  (match Provider.sanitize [
+     msg User [ Text "q" ]; msg Assistant [ tu "c" ];
+     msg User [ Text "also" ]; msg User [ tr "c" ] ] with
+   | [ _; _; m ] ->
+       (match m.content with Tool_result _ :: Text _ :: [] -> () | _ -> assert false)
+   | _ -> assert false)
+
+let test_ids () =
+  let id = Util.ulid () in
+  assert (String.length id = 26 && Util.starts_with ~prefix:"01" id);
+  let ts = Util.iso_now () in
+  assert (String.length ts = 24 && ts.[19] = '.' && ts.[23] = 'Z')
+
+let () =
+  let home = tmp_home () in
+  test_safe_buffer_and_history ();
+  test_repair ();
+  test_ids ();
+  ignore (Sys.command (Printf.sprintf "rm -rf %s" (Filename.quote home)));
+  print_endline "OK"

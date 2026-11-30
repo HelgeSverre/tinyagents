@@ -210,3 +210,72 @@ on `anthropic`/`claude-haiku-5-5`, coder on OpenAI with the explorer on
 Anthropic, `--resume` of an OpenAI session on Anthropic and the reverse, a
 trailing-slash base URL, and a missing key (exit 2). LOC went from 2707 to
 2695.
+
+## 2026-11-30 — Conformance pass against the tightened spec
+
+The spec (3c5472d) dropped the footer TUI and the `.meta.json` sidecar and
+turned a set of cross-track traps into requirements. This pass audits the
+track against each point.
+
+- **The TUI is gone.** `tui.ml` (raw mode, DECSTBM scroll region, redrawn
+  footer, `stty size` polling) is replaced by `repl.ml`: print a status line,
+  `input_line stdin`, stream the turn, repeat. It also works with piped stdin,
+  which the old TUI refused. The inline rendering (`⊙ bash(…)`, `→ exit=0`,
+  streamed tool output) is shared with `--prompt`, and color only appears
+  when stdout is a TTY and `NO_COLOR` is empty. 263 lines of terminal code
+  became 141.
+- **SIGINT without raw mode.** One `Sys.Signal_handle`: while a request or
+  tool is in flight it flips a `cancel` ref, at the idle prompt it raises an
+  exception that exits cleanly. OCaml runs the handler when the blocking
+  `select`/`read` returns `EINTR`, so the 50–100 ms poll loops in `http.ml`
+  and `tool_bash.ml` pick the flag up without threads. A cancelled stream
+  logs only the text that arrived (half-received tool calls are dropped), a
+  cancelled tool still logs a result, so the next turn's history is valid.
+- **Process groups.** `Unix.create_process` can't start a new group and OCaml
+  5.2's `Unix` has no `setpgid`, but it has `setsid`. The bash tool now forks,
+  calls `setsid ()` in the child, wires `/dev/null` / the pipe, and
+  `execvp "bash" [| "bash"; "-c"; cmd |]` (was `bash -lc`). Timeout or cancel
+  sends SIGTERM to `-pgid`, polls `kill(-pgid, 0)` for 2 s, then SIGKILL; a
+  `(sleep 37 & sleep 37)` leaves nothing behind. Forking is fine because the
+  program never spawns a domain. Gotcha: the agent ignores SIGPIPE, and an
+  ignored disposition survives `exec`, so the child resets it first.
+  The old code also appended ` 2>&1` to the command string, which only
+  redirected the last command of a `;` chain; stdout and stderr are now the
+  same fd. Results end in `exit=<n>` or `killed after <n>s timeout`.
+- **No key on curl's command line.** The `-H "Authorization: …"` argv was
+  visible in `ps`. URL and headers now go to `curl -K -` on stdin; the body is
+  a 0600 temp file. Checked with `ps -axo args` during a request.
+- **No `.meta.json`.** `Session.t` shrank to id, path, cwd, start agent and
+  the latest usage; `--resume` reads `session_start` and folds the rest, and
+  moves to the session's cwd. `tool_result` and `delegate_start` gained
+  `agent` and `parent_call_id`, and reconstruction filters by the active
+  agent.
+- **Request repair** follows the spec's five rules: a dangling `tool_use` now
+  gets a synthetic error result instead of being silently dropped, results
+  are only kept right after their assistant turn, duplicates keep the first.
+  Unit-tested in `test/test_safe_buffer.ml`, which now runs under a temp
+  `HOME` instead of writing into the real `~/.tinyagent`.
+- **Smaller fixes found by the audit:** tools run whenever a turn has calls,
+  whatever `stop_reason` says; 50-round cap → `loop_cap`; key check for every
+  resolved provider before the session file (interactive: before the first
+  user message; the session file itself is now created lazily); Anthropic's
+  `Stop` moved from `message_delta` to `message_stop`; `--debug-prompt` uses
+  1024 output tokens; an empty `OPENAI_BASE_URL` no longer yields
+  `/chat/completions`; the unknown-provider error names the variable; a
+  2xx response cut off mid-stream (curl exit ≠ 0) is an error; timestamps
+  have milliseconds; ULIDs are canonical (26 chars, uppercase Crockford,
+  80 random bits from `/dev/urandom` instead of re-seeding `Random` per id);
+  `~/.tinyagent/sessions` is 0700 and session files 0600; `replace_all` no
+  longer goes through `Str.global_replace`, which treats `\1` in the
+  replacement as a group reference. The safe-buffer walk also kept older
+  messages after skipping one that didn't fit; it now stops at the first.
+- `ppx_yojson_conv` left `lib/dune`: nothing used it.
+
+Verified headless against both real APIs: `--debug-prompt` (OpenAI and
+Anthropic), write+read, delegate, `read_history`, the same on
+`claude-haiku-5-5`, explorer on Anthropic under an OpenAI coder, resuming an
+OpenAI session on Anthropic, trailing-slash base URL, missing key (exit 2, no
+session file), piped/`NO_COLOR` output with zero ESC bytes, the JSONL shape
+via `jq`, a bash timeout that leaves no `sleep` behind, the piped REPL, and
+SIGINT via a fifo-driven REPL (during a tool, during a stream, at idle).
+Source LOC went from 2727 to 2603; `--help` cold start is 3 ms.

@@ -57,7 +57,7 @@ let tools_out tools : Yojson.Safe.t =
                                   "description", `String desc;
                                   "parameters", schema ] ]) tools)
 
-let build_body (req : Types.request) ~stream : Yojson.Safe.t =
+let build_body (req : Types.request) ~stream ~max_tokens : Yojson.Safe.t =
   let system = `Assoc [ "role", `String "system"; "content", `String req.system ] in
   let opt cond fields = if cond then fields else [] in
   `Assoc (List.concat [
@@ -65,7 +65,7 @@ let build_body (req : Types.request) ~stream : Yojson.Safe.t =
     opt stream [ "stream", `Bool true;
                  "stream_options", `Assoc [ "include_usage", `Bool true ] ];
     (* never "max_tokens": current OpenAI models reject it *)
-    [ "max_completion_tokens", `Int Config.max_output_tokens ];
+    [ "max_completion_tokens", `Int max_tokens ];
     (match Config.reasoning_effort () with
      | Some e -> [ "reasoning_effort", `String e ]
      | None -> []);
@@ -92,7 +92,7 @@ let usage_of j : Types.usage =
 
 let stream (req : Types.request) ~on_delta ~cancel : Http.response =
   let headers = ("Accept", "text/event-stream") :: headers () in
-  let body = Yojson.Safe.to_string (build_body req ~stream:true) in
+  let body = Yojson.Safe.to_string (build_body req ~stream:true ~max_tokens:Config.max_output_tokens) in
   (* tool_calls are keyed by `index`; only the first chunk carries the id. *)
   let ids : (int, string) Hashtbl.t = Hashtbl.create 4 in
   let stop = ref Types.End_turn and usage = ref Types.zero_usage in
@@ -147,6 +147,6 @@ let stream (req : Types.request) ~on_delta ~cancel : Http.response =
   let p = Sse.create ~on_event in
   Http.post ~url:(url ()) ~headers ~body ~on_chunk:(Sse.feed p) ~cancel ()
 
-let create_once (req : Types.request) : Http.response =
+let create_once ~max_tokens (req : Types.request) : Http.response =
   Http.post ~url:(url ()) ~headers:(headers ())
-    ~body:(Yojson.Safe.to_string (build_body req ~stream:false)) ()
+    ~body:(Yojson.Safe.to_string (build_body req ~stream:false ~max_tokens)) ()

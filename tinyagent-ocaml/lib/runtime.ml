@@ -4,25 +4,19 @@
    - on tool_use: execute, append, resume
    - delegate support: push/pop agent stack, run sub-agent, return its text *)
 
-(* ~~~~~~~~~~~~~~~~~~~~ Callbacks & options ~~~~~~~~~~~~~~~~~~~~ *)
+(* ~~~~~~~~~~~~~~~~~~~~ Callbacks ~~~~~~~~~~~~~~~~~~~~ *)
 
 type callbacks = {
-  on_text : string -> unit;          (* assistant text tokens *)
+  on_text : string -> unit;                         (* assistant text tokens *)
   on_tool_start : string -> Yojson.Safe.t -> unit;
+  on_tool_output : string -> unit;                  (* streamed tool output *)
   on_tool_end   : string -> Types.tool_result -> unit;
   on_agent_switch : Config.agent_kind -> unit;
-  on_status : string -> unit;        (* footer activity *)
-  cancel : bool ref;                 (* set to true to cancel streaming *)
+  cancel : bool ref;                                (* set by SIGINT *)
 }
 
-let null_callbacks () : callbacks = {
-  on_text = (fun _ -> ());
-  on_tool_start = (fun _ _ -> ());
-  on_tool_end = (fun _ _ -> ());
-  on_agent_switch = (fun _ -> ());
-  on_status = (fun _ -> ());
-  cancel = ref false;
-}
+(* Model round-trips per agent loop before stopping with "loop_cap". *)
+let max_rounds = 50
 
 (* Rough token estimate: 4 chars/token.  Good enough for eviction. *)
 let rough_tokens (m : Types.message) : int =
@@ -40,26 +34,26 @@ let rough_tokens (m : Types.message) : int =
 let apply_safe_buffer ~budget (msgs : Types.message list) : Types.message list * Types.message list =
   let arr = Array.of_list msgs in
   let n = Array.length arr in
-  let used = ref 0 in
-  let start = ref n in
-  for i = n - 1 downto 0 do
-    let t = rough_tokens arr.(i) in
-    if !used + t <= budget then begin
-      used := !used + t;
-      start := i
-    end
-  done;
+  (* newest first; stop at the first message that doesn't fit *)
+  let rec fit i used =
+    if i < 0 then 0
+    else
+      let used = used + rough_tokens arr.(i) in
+      if used > budget then i + 1 else fit (i - 1) used
+  in
+  let start = ref (fit (n - 1) 0) in
   let kept = Array.sub arr !start (n - !start) |> Array.to_list in
   let evicted = Array.sub arr 0 !start |> Array.to_list in
   (kept, evicted)
 
-(* Build the manifest describing evicted entries. *)
-let build_manifest (evicted : Types.message list) : string =
+(* The manifest for messages that fell out of the safe buffer. Previews are
+   labelled by role only: read_history indexes JSONL entries, not
+   messages, so message positions would be misleading as indices. *)
+let build_manifest ~log_entries (evicted : Types.message list) : string =
   match evicted with
   | [] -> ""
   | _ ->
-      let n = List.length evicted in
-      let previews = List.mapi (fun i (m : Types.message) ->
+      let previews = List.map (fun (m : Types.message) ->
         let text = List.filter_map (function
           | Types.Text s -> Some s
           | Types.Tool_use { name; _ } -> Some (Printf.sprintf "(tool_use %s)" name)
@@ -68,15 +62,17 @@ let build_manifest (evicted : Types.message list) : string =
           | _ -> None) m.content
           |> String.concat " "
         in
-        Printf.sprintf "  %d [%s/%s]: %s" i
+        Printf.sprintf "  - [%s/%s] %s"
           (Config.agent_kind_to_string m.agent)
           (Types.role_to_string m.role)
           (Util.truncate_preview ~max_bytes:120 text)
       ) evicted |> String.concat "\n" in
       Printf.sprintf
-        "Entries 0..%d have been evicted from the safe buffer.\n\
-         Call `read_history` to fetch any of them.\n\
-         Previews:\n%s" (n - 1) previews
+        "The oldest %d messages of this conversation are no longer in context.\n\
+         The session log has entries 0..%d; call `read_history` (offset/limit, \
+         types, role, query) to fetch summaries, `expand_index` for one full entry.\n\
+         Previews of the evicted messages, oldest first:\n%s"
+        (List.length evicted) (max 0 (log_entries - 1)) previews
 
 (* ~~~~~~~~~~~~~~~~~~~~ Delta accumulator ~~~~~~~~~~~~~~~~~~~~ *)
 
@@ -139,108 +135,112 @@ let run_one_round (spec : Agent.spec) (session : Session.t)
                   (history : Types.message list)
                   (cb : callbacks) : Types.message * Types.stop_reason =
   let (kept, evicted) = apply_safe_buffer ~budget:(Config.safe_buffer_budget ()) history in
-  let manifest = build_manifest evicted in
+  let manifest =
+    if evicted = [] then ""
+    else build_manifest ~log_entries:(List.length (Session.load_entries session)) evicted in
   let task_md = match Tasks.find_active session.id with
     | Some t -> Tasks.render_markdown t
     | None -> "none" in
   let req : Types.request = {
-    system = Agent.render_prompt spec ~session ~manifest ~task_md;
+    system = Agent.render_prompt spec ~cwd:session.cwd ~manifest ~task_md;
     messages = kept;
     tools = Tool.to_wire spec.tools;
     model = spec.model;
   } in
   let a = new_acc () in
-  cb.on_status "streaming";
   let resp = Provider.stream spec.provider req
     ~on_delta:(fun d -> handle_delta a cb d) ~cancel:cb.cancel in
-  cb.on_status "idle";
   (* A failed request is not part of the conversation: report it and abort
      the turn without logging an assistant message. *)
   (match Provider.error_message resp, a.err with
    | Some msg, _ | None, Some msg -> raise (Types.Provider_error msg)
    | None, None -> ());
-  let blocks = acc_to_blocks a in
-  let stop = if !(cb.cancel) then Types.Unknown "cancelled" else a.stop in
+  let blocks, stop =
+    if resp.cancelled then
+      (* keep streamed text; drop half-received tool calls *)
+      (List.filter (function Types.Text _ -> true | _ -> false) (acc_to_blocks a), Types.Cancelled)
+    else (acc_to_blocks a, a.stop) in
   let msg : Types.message = { role = Assistant; agent = spec.kind; content = blocks } in
-  Session.append session (Msg {
-    role = "assistant"; agent = Config.agent_kind_to_string spec.kind;
-    content = `List (List.map Types.content_block_to_yojson blocks);
-    usage = Some a.usage;
-    stop_reason = Some (Types.stop_reason_to_string stop);
-  });
+  (* never log an empty assistant message *)
+  if blocks <> [] then
+    Session.append session (Msg {
+      role = "assistant"; agent = Config.agent_kind_to_string spec.kind;
+      content = `List (List.map Types.content_block_to_yojson blocks);
+      usage = Some a.usage;
+      stop_reason = Some (Types.stop_reason_to_string stop);
+    });
   (msg, stop)
 
 (* ~~~~~~~~~~~~~~~~~~~~ Tool execution ~~~~~~~~~~~~~~~~~~~~ *)
 
+(* Every logged tool_use gets a result, also after a cancel. *)
 let execute_tool_uses (spec : Agent.spec) (session : Session.t)
-                      (msg : Types.message) (cb : callbacks)
+                      (calls : (string * string * Yojson.Safe.t) list) (cb : callbacks)
                       ~(run_delegate : parent_call_id:string -> Config.agent_kind -> string -> string)
                       : Types.message =
-  let results = List.filter_map (fun (cb_block : Types.content_block) ->
-    match cb_block with
-    | Types.Tool_use { call_id; name; input } ->
-        let agent_s = Config.agent_kind_to_string spec.kind in
-        Session.append session (Tool_use { call_id; name; input; agent = agent_s });
+  let agent = Config.agent_kind_to_string spec.kind in
+  let results = List.map (fun (call_id, name, input) ->
+    Session.append session (Tool_use { agent; call_id; name; input });
+    let result =
+      if !(cb.cancel) then Types.err_result "cancelled by user before it ran"
+      else begin
         cb.on_tool_start name input;
-        cb.on_status (Printf.sprintf "%s(…)" name);
         let ctx : Tool.run_ctx = {
           session;
           agent = spec.kind;
-          cwd = session.cwd;
           run_delegate = Some (run_delegate ~parent_call_id:call_id);
-          on_stream = (fun _ -> ());  (* tool_bash already handles streaming to TUI via this, but we keep scrollback uncluttered *)
+          on_stream = cb.on_tool_output;
+          cancel = cb.cancel;
         } in
-        let result =
+        let r =
           match Tool.find spec.tools name with
-          | None ->
-              Types.err_result ("unknown tool: " ^ name)
+          | None -> Types.err_result ("unknown tool: " ^ name)
           | Some t ->
               (try t.run ctx input with
                | (Types.Provider_error _ | Config.Missing_key _) as e -> raise e
                | e -> Types.err_result ("tool crashed: " ^ Printexc.to_string e))
         in
-        Session.append session (Tool_result {
-          call_id;
-          is_error = result.is_error;
-          content = result.content;
-          truncated = result.truncated;
-          original_bytes = result.original_bytes;
-        });
-        cb.on_tool_end name result;
-        cb.on_status "idle";
-        Some (Types.mk_tool_result ~call_id ~content:result.content
-                ~is_error:result.is_error)
-    | _ -> None
-  ) msg.content in
+        cb.on_tool_end name r;
+        r
+      end
+    in
+    Session.append session (Tool_result {
+      agent; call_id;
+      is_error = result.is_error;
+      content = result.content;
+      truncated = result.truncated;
+      original_bytes = result.original_bytes;
+    });
+    Types.mk_tool_result ~call_id ~content:result.content ~is_error:result.is_error
+  ) calls in
   { role = User; agent = spec.kind; content = results }
 
 (* ~~~~~~~~~~~~~~~~~~~~ Agent loop ~~~~~~~~~~~~~~~~~~~~ *)
 
-(* Runs [spec] until it stops asking for tools. Returns its final text and
+(* Runs [spec] until a round has no tool calls. Returns its final text and
    the stop reason that ended the loop. *)
 let rec run_agent (session : Session.t) (spec : Agent.spec)
                   (initial_history : Types.message list)
                   (cb : callbacks) : string * Types.stop_reason =
   cb.on_agent_switch spec.kind;
+  let from_ = Config.agent_kind_to_string spec.kind in
   let run_delegate ~parent_call_id (target : Config.agent_kind) (brief : string) =
-    Session.append session (Delegate_start {
-      from_ = Config.agent_kind_to_string spec.kind;
-      to_ = Config.agent_kind_to_string target;
-      brief;
-    });
+    let to_ = Config.agent_kind_to_string target in
+    Session.append session (Delegate_start { from_; to_; parent_call_id; brief });
     (* The sub-agent starts clean: just the brief. *)
     let sub_history : Types.message list =
       [ { role = User; agent = target; content = [ Text brief ] } ] in
     let close summary =
-      Session.append session (Delegate_end { parent_call_id; summary });
+      Session.append session (Delegate_end { from_; to_; parent_call_id; summary });
       cb.on_agent_switch spec.kind
     in
     match run_agent session (Agent.spec_for target) sub_history cb with
     | (summary, _) -> close summary; summary
     | exception e -> close ("[delegate failed: " ^ Printexc.to_string e ^ "]"); raise e
   in
-  let rec loop history final_text =
-    if !(cb.cancel) then (final_text, Types.Unknown "cancelled")
+  let rec loop round history final_text =
+    if !(cb.cancel) then (final_text, Types.Cancelled)
+    else if round >= max_rounds then (final_text, Types.Loop_cap)
     else
       let (asst_msg, stop) = run_one_round spec session history cb in
       let final_text =
@@ -250,19 +250,24 @@ let rec run_agent (session : Session.t) (spec : Agent.spec)
         | ts -> String.concat "" ts
       in
       let history = history @ [ asst_msg ] in
-      match stop with
-      | Types.Tool_use ->
-          let results = execute_tool_uses spec session asst_msg cb ~run_delegate in
-          loop (history @ [ results ]) final_text
-      | stop -> (final_text, stop)
+      (* Run tools whenever the turn has any, whatever stop_reason says:
+         some compatible servers report `stop` alongside tool calls. *)
+      match List.filter_map (fun (b : Types.content_block) ->
+              match b with
+              | Tool_use { call_id; name; input } -> Some (call_id, name, input)
+              | _ -> None) asst_msg.content with
+      | [] -> (final_text, stop)
+      | calls ->
+          let results = execute_tool_uses spec session calls cb ~run_delegate in
+          loop (round + 1) (history @ [ results ]) final_text
   in
-  loop initial_history ""
+  loop 0 initial_history ""
 
 (* ~~~~~~~~~~~~~~~~~~~~ Entry from user ~~~~~~~~~~~~~~~~~~~~ *)
 
 (* Log the user's message, run the agent to completion. Returns the stop
-   reason that ended the turn. Raises [Types.Provider_error] /
-   [Config.Missing_key] on failure. *)
+   reason that ended the turn. Raises [Types.Provider_error] on failure.
+   Keys are checked by the caller before anything is written. *)
 let user_turn (session : Session.t) (spec : Agent.spec)
               (prior_history : Types.message list)
               (user_text : string)
