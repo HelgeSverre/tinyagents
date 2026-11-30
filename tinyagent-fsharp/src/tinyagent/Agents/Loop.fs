@@ -17,7 +17,12 @@ open Tinyagent.Agents.Spec
 
 // Safe buffer config
 let safeBufferRatio = 0.30
-let defaultContextWindow = 1_000_000
+
+// TINYAGENT_CONTEXT_WINDOW (tokens), default 1M.
+let contextWindowFromEnv () : int =
+    match Wire.env "TINYAGENT_CONTEXT_WINDOW" |> Option.map System.Int32.TryParse with
+    | Some (true, n) when n > 0 -> n
+    | _ -> 1_000_000
 
 type LoopCtx = {
     SessionId: string
@@ -25,9 +30,9 @@ type LoopCtx = {
     Ui: Tui.Ui
     Writer: Log.Writer
     ContextWindow: int
-    // Callback invoked per tool_use with (name, input). Used by delegate handling.
+    // Invoked per tool_use with (call_id, name, input). Used by delegate handling.
     // Returns Some result to override, or None to use the registered tool.
-    OverrideTool: string -> JsonElement -> (ToolResult -> unit) -> ToolResult option
+    OverrideTool: string -> string -> JsonElement -> ToolResult option
 }
 
 // Emit rendered tool-result text to the TUI (head + tail).
@@ -60,71 +65,41 @@ let private filterForAgent (agentName: string) (entries: Log.Entry[]) : Log.Entr
         | _ -> ()
     out.ToArray()
 
-// Convert our JSONL ContentBlock[] into a sequence of provider messages.
-// For Anthropic we can pass content blocks near-as-is.
-let private toAnthropicMessages (entries: Log.Entry[]) : Anthropic.ProviderMessage[] =
-    let out = ResizeArray<Anthropic.ProviderMessage>()
-    for e in entries do
-        match e with
-        | Log.Message (_, _, role, _, content, _, _) ->
-            let roleStr = Log.roleStr role
-            if roleStr = "user" || roleStr = "assistant" then
-                out.Add { Role = roleStr; Content = content }
-        | Log.ToolResult (_, _, callId, isError, content, _, _) ->
-            let block =
-                buildElement (fun w ->
-                    w.WriteStartObject()
-                    w.WriteString("type", "tool_result")
-                    w.WriteString("tool_use_id", callId)
-                    w.WriteString("content", content)
-                    if isError then w.WriteBoolean("is_error", true)
-                    w.WriteEndObject())
-            out.Add { Role = "user"; Content = [| block |] }
-        | _ -> ()
-    out.ToArray()
+// JSONL entries → provider-neutral turns. tool_use entries are skipped: the
+// assistant message already carries its tool_use blocks.
+let private toTurns (entries: Log.Entry[]) : Wire.Turn[] =
+    entries
+    |> Array.choose (function
+        | Log.Message (_, _, Log.UserRole, _, content, _, _) -> Some (Wire.User content)
+        | Log.Message (_, _, Log.AssistantRole, _, content, _, _) -> Some (Wire.Assistant content)
+        | Log.ToolResult (_, _, callId, isError, content, _, _) -> Some (Wire.ToolOutput(callId, content, isError))
+        | Log.Message (_, _, Log.SystemRole, _, _, _, _)
+        | Log.SessionStart _ | Log.ToolUse _ | Log.DelegateStart _ | Log.DelegateEnd _ -> None)
 
-// For Groq (OpenAI-compat): flatten content blocks to text; tool_use becomes tool_calls.
-let private toGroqMessages (entries: Log.Entry[]) : Groq.GroqMsg[] =
-    let out = ResizeArray<Groq.GroqMsg>()
-    for e in entries do
-        match e with
-        | Log.Message (_, _, role, _, content, _, _) ->
-            let roleS = Log.roleStr role
-            if roleS = "user" then
-                let text =
-                    content
-                    |> Array.choose (fun b ->
-                        match getString b "type" with
-                        | Some "text" -> getString b "text"
-                        | Some "tool_result" -> getString b "content"
-                        | _ -> None)
-                    |> String.concat "\n"
-                out.Add { Role = "user"; Content = Some text; ToolCalls = [||]; ToolCallId = None }
-            elif roleS = "assistant" then
-                let text =
-                    content
-                    |> Array.choose (fun b ->
-                        match getString b "type" with
-                        | Some "text" -> getString b "text"
-                        | _ -> None)
-                    |> String.concat ""
-                let toolCalls =
-                    content
-                    |> Array.choose (fun b ->
-                        match getString b "type" with
-                        | Some "tool_use" ->
-                            let id = getString b "id" |> Option.defaultValue ""
-                            let name = getString b "name" |> Option.defaultValue ""
-                            let input =
-                                match tryGet b "input" with
-                                | Some v -> elementToString v
-                                | None -> "{}"
-                            Some (id, name, input)
-                        | _ -> None)
-                out.Add { Role = "assistant"; Content = (if text = "" then None else Some text); ToolCalls = toolCalls; ToolCallId = None }
-        | Log.ToolResult (_, _, callId, _isError, content, _, _) ->
-            out.Add { Role = "tool"; Content = Some content; ToolCalls = [||]; ToolCallId = Some callId }
-        | _ -> ()
+// Both wire formats reject unpaired tool calls. Drop tool outputs whose call
+// fell out of the safe buffer, and stub a result for any call that never got
+// one (a crash or cancel mid-turn), so a resumed session always replays.
+let private pairToolCalls (turns: Wire.Turn[]) : Wire.Turn[] =
+    let out = ResizeArray<Wire.Turn>()
+    let mutable pending : string list = []
+    let closePending () =
+        for cid in List.rev pending do
+            out.Add (Wire.ToolOutput(cid, "(no result recorded)", true))
+        pending <- []
+    for t in turns do
+        match t with
+        | Wire.ToolOutput (cid, _, _) when List.contains cid pending ->
+            pending <- pending |> List.filter ((<>) cid)
+            out.Add t
+        | Wire.ToolOutput _ -> ()
+        | Wire.User _ ->
+            closePending ()
+            out.Add t
+        | Wire.Assistant blocks ->
+            closePending ()
+            out.Add t
+            pending <- Wire.toolUsesOf blocks |> Array.map (fun (cid, _, _) -> cid) |> Array.rev |> List.ofArray
+    closePending ()
     out.ToArray()
 
 // Compute safe buffer: keep newest entries up to ratio of context window.
@@ -162,157 +137,129 @@ let private sliceBufferByBudget (entries: Log.Entry[]) (contextWindow: int) : in
     startIdx, entries.Length
 
 // Convert agent tools to ToolSpec[] for the provider.
-let private toolsForProvider (reg: Registry.Registry) : Anthropic.ToolSpec[] =
+let toolsForProvider (reg: Registry.Registry) : Wire.ToolSpec[] =
     Registry.values reg
     |> Array.map (fun t ->
-        { Anthropic.ToolSpec.Name = t.Name
+        { Wire.ToolSpec.Name = t.Name
           Description = t.Description
           InputSchema = t.InputSchema })
 
 // Build the system prompt including tasks + manifest.
-let buildSystemPrompt (spec: AgentSpec) (ctx: LoopCtx) (manifest: string) : string =
-    let taskBlock = Task.renderActiveForPrompt ctx.SessionId
-    let branch = Git.currentBranch ctx.Cwd
-    renderSystemPrompt spec ctx.Cwd branch taskBlock manifest
+let buildSystemPrompt (spec: AgentSpec) (sessionId: string) (cwd: string) (manifest: string) : string =
+    let taskBlock = Task.renderActiveForPrompt sessionId
+    let branch = Git.currentBranch cwd
+    renderSystemPrompt spec cwd branch taskBlock manifest
 
-// Run one streaming turn. Returns (accumulated assistant content blocks, stop_reason).
-// Tool execution happens inline when blocks finalize; we also log tool_use + tool_result to JSONL.
+// Run one streaming request. Returns (assistant content blocks, stop_reason, usage).
+// stop_reason is "error" when the provider or transport failed.
 let private runOneStream
         (spec: AgentSpec)
         (ctx: LoopCtx)
         (systemPrompt: string)
         (history: Log.Entry[])
         (cancel: CancellationToken)
-        : Async<JsonElement[] * string> = async {
-    let! ctok = Async.CancellationToken
-    let linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ctok, cancel)
-
+        : Async<JsonElement[] * string * Log.Usage option> = async {
     let ui = ctx.Ui
-
-    // Accumulate content blocks as they finalize.
     let assistantBlocks = ResizeArray<JsonElement>()
-    // Partial tool-use state by call_id.
     let toolInputBuf = System.Collections.Generic.Dictionary<string, StringBuilder>()
     let toolName = System.Collections.Generic.Dictionary<string, string>()
-    let mutable currentText = StringBuilder()
+    let currentText = StringBuilder()
     let mutable stopReason = "end_turn"
+    let mutable usage = None
+    let mutable toolOpen = false
 
     let flushText () =
         if currentText.Length > 0 then
             let txt = currentText.ToString()
-            let block =
-                buildElement (fun w ->
-                    w.WriteStartObject()
-                    w.WriteString("type", "text")
-                    w.WriteString("text", txt)
-                    w.WriteEndObject())
-            assistantBlocks.Add block
+            assistantBlocks.Add (buildElement (fun w ->
+                w.WriteStartObject()
+                w.WriteString("type", "text")
+                w.WriteString("text", txt)
+                w.WriteEndObject()))
             currentText.Clear() |> ignore
 
-    let processDelta (d: Anthropic.Delta) =
+    let closeToolEcho () =
+        if toolOpen then
+            ui.EmitChunk (Tui.grey ")\n")
+            toolOpen <- false
+
+    let onDelta (d: Wire.Delta) =
         match d with
-        | Anthropic.TextDelta t ->
+        | Wire.TextDelta t ->
             currentText.Append t |> ignore
             ui.EmitChunk t
-        | Anthropic.ToolUseStart (cid, name) ->
+        | Wire.ToolUseStart (cid, name) ->
+            closeToolEcho ()
             toolInputBuf.[cid] <- StringBuilder()
             toolName.[cid] <- name
+            toolOpen <- true
             ui.EmitChunk (Tui.grey (sprintf "\n[tool] %s(" name))
-        | Anthropic.ToolUseDelta (cid, partial) ->
+        | Wire.ToolUseDelta (cid, partial) ->
             match toolInputBuf.TryGetValue cid with
             | true, sb ->
                 sb.Append partial |> ignore
                 ui.EmitChunk (Tui.grey partial)
             | _ -> ()
-        | Anthropic.ToolUseStop cid ->
-            ui.EmitChunk (Tui.grey ")\n")
+        | Wire.ToolUseStop cid ->
+            closeToolEcho ()
             flushText ()
-            let raw = match toolInputBuf.TryGetValue cid with
-                        | true, sb -> sb.ToString()
-                        | _ -> "{}"
+            let raw =
+                match toolInputBuf.TryGetValue cid with
+                | true, sb -> sb.ToString()
+                | _ -> ""
             let input =
                 try jsonString (if raw = "" then "{}" else raw)
                 with _ -> jsonString "{}"
-            let name = toolName.[cid]
-            // Assistant block (tool_use)
-            let block =
-                buildElement (fun w ->
-                    w.WriteStartObject()
-                    w.WriteString("type", "tool_use")
-                    w.WriteString("id", cid)
-                    w.WriteString("name", name)
-                    w.WritePropertyName "input"
-                    input.WriteTo w
-                    w.WriteEndObject())
-            assistantBlocks.Add block
-        | Anthropic.Thinking t ->
+            assistantBlocks.Add (buildElement (fun w ->
+                w.WriteStartObject()
+                w.WriteString("type", "tool_use")
+                w.WriteString("id", cid)
+                w.WriteString("name", toolName.[cid])
+                w.WritePropertyName "input"
+                input.WriteTo w
+                w.WriteEndObject()))
+        | Wire.Thinking t ->
             ui.EmitChunk (Tui.grey t)
-        | Anthropic.MessageStop (r, _, _, _) ->
+        | Wire.MessageStop (reason, u) ->
             flushText ()
-            stopReason <- r
-        | Anthropic.StreamError msg ->
+            stopReason <- reason
+            usage <- Some u
+        | Wire.StreamError msg ->
+            closeToolEcho ()
             flushText ()
             ui.EmitLine (Tui.red (sprintf "[stream error] %s" msg))
             stopReason <- "error"
 
-    // Start the stream.
-    let messages = history
-    let toolSpecs = toolsForProvider spec.Tools
-
-    match spec.Provider with
-    | Anthropic ->
-        let req: Anthropic.StreamRequest = {
-            Model = spec.Model
-            MaxTokens = 4096
-            System = systemPrompt
-            Messages = toAnthropicMessages messages
-            Tools = toolSpecs
-        }
-        let src = Anthropic.stream req linkedCts.Token
-        let enum = src.GetAsyncEnumerator linkedCts.Token
-        try
-            let mutable continueLoop = true
-            while continueLoop do
-                let! has = enum.MoveNextAsync().AsTask() |> Async.AwaitTask
-                if not has then continueLoop <- false
-                else processDelta enum.Current
-        finally
-            enum.DisposeAsync().AsTask().Wait()
-    | Groq ->
-        let req: Groq.StreamRequest = {
-            Model = spec.Model
-            System = systemPrompt
-            Messages = toGroqMessages messages
-            Tools = toolSpecs
-        }
-        let src = Groq.stream req linkedCts.Token
-        let enum = src.GetAsyncEnumerator linkedCts.Token
-        try
-            let mutable continueLoop = true
-            while continueLoop do
-                let! has = enum.MoveNextAsync().AsTask() |> Async.AwaitTask
-                if not has then continueLoop <- false
-                else processDelta enum.Current
-        finally
-            enum.DisposeAsync().AsTask().Wait()
-
+    let req : Wire.Request = {
+        Model = spec.Model
+        System = systemPrompt
+        Turns = toTurns history |> pairToolCalls
+        Tools = toolsForProvider spec.Tools
+    }
+    let! ct = Async.CancellationToken
+    use linked = CancellationTokenSource.CreateLinkedTokenSource(ct, cancel)
+    try
+        do! Provider.stream spec.Provider req onDelta linked.Token |> Async.AwaitTask
+    with
+    | :? System.Net.Http.HttpRequestException as ex -> onDelta (Wire.StreamError (sprintf "transport: %s" ex.Message))
+    | :? IOException as ex -> onDelta (Wire.StreamError (sprintf "transport: %s" ex.Message))
     flushText ()
-    return assistantBlocks.ToArray(), stopReason
+    return assistantBlocks.ToArray(), stopReason, usage
 }
 
-// The top-level agent step: user submitted text, run until end_turn.
-// Returns the final assistant text (useful for sub-agents).
+// The top-level agent step: run until a reply carries no tool calls.
+// Returns (final assistant text, last stop_reason).
 let runAgent
         (spec: AgentSpec)
         (ctx: LoopCtx)
         (userText: string option)  // None if re-entering after delegate
         (cancel: CancellationToken)
-        : Async<string> = async {
+        : Async<string * string> = async {
 
     let ui = ctx.Ui
     let writer = ctx.Writer
+    let agent = kindStr spec.Kind
 
-    // Append user message if provided.
     match userText with
     | Some txt when not (String.IsNullOrWhiteSpace txt) ->
         let block =
@@ -321,68 +268,43 @@ let runAgent
                 w.WriteString("type", "text")
                 w.WriteString("text", txt)
                 w.WriteEndObject())
-        writer.Append (Log.Message(Ulid.create(), Time.nowIso(), Log.UserRole, kindStr spec.Kind, [| block |], None, None))
+        writer.Append (Log.Message(Ulid.create(), Time.nowIso(), Log.UserRole, agent, [| block |], None, None))
     | _ -> ()
 
     let mutable finalText = ""
+    let mutable lastStop = "end_turn"
     let mutable keepLooping = true
 
     while keepLooping do
-        // Reload history + safe buffer from disk.
-        let rawEntries = Log.readAll (Paths.sessionJsonl ctx.SessionId)
-        // Filter to this agent's conversation only. Sub-agent entries are tagged differently.
-        let allEntries = filterForAgent (kindStr spec.Kind) rawEntries
+        // Reload history from disk, filtered to this agent's conversation.
+        let allEntries = Log.readAll (Paths.sessionJsonl ctx.SessionId) |> filterForAgent agent
         let startIdx, endIdx = sliceBufferByBudget allEntries ctx.ContextWindow
         let buffer = allEntries.[startIdx .. endIdx - 1]
-        let manifest = ReadHistory.buildManifest allEntries startIdx
-        let manifestText = ReadHistory.manifestText manifest
-        let systemPrompt = buildSystemPrompt spec ctx manifestText
+        let manifestText = ReadHistory.buildManifest allEntries startIdx |> ReadHistory.manifestText
+        let systemPrompt = buildSystemPrompt spec ctx.SessionId ctx.Cwd manifestText
 
-        ui.UpdateStatus (fun s -> { s with Agent = kindStr spec.Kind; Model = spec.Model; Activity = "streaming" })
-        ui.EmitLine (Tui.cyan (sprintf "[%s]" (kindStr spec.Kind)))
+        ui.UpdateStatus (fun s -> { s with Agent = agent; Model = spec.Model; Activity = "streaming" })
+        ui.EmitLine (Tui.cyan (sprintf "[%s]" agent))
 
-        let! blocks, stopReason = runOneStream spec ctx systemPrompt buffer cancel
+        let! blocks, stopReason, usage = runOneStream spec ctx systemPrompt buffer cancel
+        lastStop <- stopReason
 
-        // Persist assistant message entry.
         if blocks.Length > 0 then
-            writer.Append (Log.Message(Ulid.create(), Time.nowIso(), Log.AssistantRole, kindStr spec.Kind, blocks, None, Some stopReason))
+            writer.Append (Log.Message(Ulid.create(), Time.nowIso(), Log.AssistantRole, agent, blocks, usage, Some stopReason))
+        usage |> Option.iter (fun u ->
+            ui.UpdateStatus (fun s -> { s with TokensUsed = u.InTok + u.OutTok; TokensBudget = ctx.ContextWindow }))
 
-        // Gather text content for return value.
-        finalText <-
-            blocks
-            |> Array.choose (fun b ->
-                match getString b "type" with
-                | Some "text" -> getString b "text"
-                | _ -> None)
-            |> String.concat ""
+        finalText <- Wire.textOf blocks ""
+        let toolUses = Wire.toolUsesOf blocks
 
-        // If any tool_use blocks, execute them and continue the loop.
-        let toolUses =
-            blocks
-            |> Array.choose (fun b ->
-                match getString b "type" with
-                | Some "tool_use" ->
-                    let id = getString b "id" |> Option.defaultValue ""
-                    let name = getString b "name" |> Option.defaultValue ""
-                    let input =
-                        match tryGet b "input" with
-                        | Some v -> v
-                        | None -> jsonString "{}"
-                    Some (id, name, input)
-                | _ -> None)
-
-        if toolUses.Length = 0 || stopReason = "end_turn" && toolUses.Length = 0 then
+        if toolUses.Length = 0 || stopReason = "error" then
             keepLooping <- false
         else
             for (callId, name, input) in toolUses do
-                // Log the tool_use entry.
-                writer.Append (Log.ToolUse(Ulid.create(), Time.nowIso(), callId, name, input, kindStr spec.Kind))
+                writer.Append (Log.ToolUse(Ulid.create(), Time.nowIso(), callId, name, input, agent))
                 ui.UpdateStatus (fun s -> { s with Activity = sprintf "%s(...)" name })
-                // Execute — either override (for delegate) or registered tool.
                 let result =
-                    let mutable overridden : ToolResult option = None
-                    let res = ctx.OverrideTool name input (fun r -> overridden <- Some r)
-                    match res with
+                    match ctx.OverrideTool callId name input with
                     | Some r -> r
                     | None ->
                         match Registry.tryFind spec.Tools name with
@@ -390,21 +312,17 @@ let runAgent
                         | Some tool ->
                             try tool.Run input (fun line -> ui.EmitLine (Tui.grey ("  " + line)))
                             with ex -> fail (sprintf "%s: %s" name ex.Message)
-                // Render summary.
                 let summary = renderResultForTui result
                 ui.EmitLine (
                     (if result.IsError then Tui.red "[err] " else Tui.green "[ok] ")
                     + Tui.grey (sprintf "%s → %d bytes" name result.OriginalBytes))
                 if summary.Length > 0 then
                     ui.EmitLine (Tui.grey summary)
-                // Persist tool_result entry.
                 writer.Append (Log.ToolResult(
                                 Ulid.create(), Time.nowIso(),
                                 callId, result.IsError, result.Content,
                                 result.Truncated, result.OriginalBytes))
-            // loop continues — re-request with updated history.
-            ()
 
     ui.UpdateStatus (fun s -> { s with Activity = "idle" })
-    return finalText
+    return finalText, lastStop
 }

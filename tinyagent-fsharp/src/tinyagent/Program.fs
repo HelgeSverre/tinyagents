@@ -4,7 +4,11 @@ open Tinyagent.App
 
 [<EntryPoint>]
 let main argv =
-    let args = parseArgs argv
-    match args.DebugPrompt with
-    | Some prompt -> runDebugPrompt prompt
-    | None -> runInteractive args
+    match parseArgs argv, resolveAll () with
+    | Error msg, _ | _, Error msg ->
+        eprintfn "tinyagent: %s" msg
+        2
+    | Ok args, Ok resolved ->
+        match args.DebugPrompt with
+        | Some prompt -> runDebugPrompt resolved prompt
+        | None -> run args resolved

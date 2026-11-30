@@ -18,25 +18,45 @@ let kindOfStr = function
     | "coder"    -> Some Coder
     | _          -> None
 
-// Which provider ("anthropic" | "groq") handles each agent.
-type ProviderKind = Anthropic | Groq
-
 type AgentSpec = {
     Kind: AgentKind
-    Provider: ProviderKind
+    Provider: Wire.Format
     Model: string
     PromptTemplate: string
     Tools: Registry.Registry
 }
 
-// Default models
-let defaultExplorerModel = "meta-llama/llama-4-scout-17b-16e-instruct"
-let defaultCoderModel    = "claude-opus-4-7"   // caller maps to real API id
-let defaultPlannerModel  = "claude-opus-4-7"
+// Provider's default model for each agent (SPEC → Providers → Resolution).
+let defaultModel (fmt: Wire.Format) (kind: AgentKind) : string =
+    match fmt, kind with
+    | Wire.OpenAI, _ -> "gpt-6-luna"
+    | Wire.Anthropic, Explorer -> "claude-haiku-5-5"
+    | Wire.Anthropic, (Planner | Coder) -> "claude-opus-5-5"
+
+// TINYAGENT_<AGENT>_PROVIDER → TINYAGENT_PROVIDER → openai;
+// TINYAGENT_<AGENT>_MODEL → TINYAGENT_MODEL → provider default.
+// An unknown provider value is an Error (a startup failure).
+let resolve (kind: AgentKind) : Result<Wire.Format * string, string> =
+    let prefix = "TINYAGENT_" + (kindStr kind).ToUpperInvariant() + "_"
+    let lookup names = names |> List.tryPick (fun n -> Wire.env n |> Option.map (fun v -> n, v))
+    let provider =
+        match lookup [ prefix + "PROVIDER"; "TINYAGENT_PROVIDER" ] with
+        | None -> Ok Wire.OpenAI
+        | Some (var, value) ->
+            match Wire.formatOfStr (value.Trim().ToLowerInvariant()) with
+            | Some fmt -> Ok fmt
+            | None -> Error (sprintf "%s=%s: unknown provider (expected openai or anthropic)" var value)
+    provider
+    |> Result.map (fun fmt ->
+        let model =
+            lookup [ prefix + "MODEL"; "TINYAGENT_MODEL" ]
+            |> Option.map snd
+            |> Option.defaultValue (defaultModel fmt kind)
+        fmt, model)
 
 // Build tool registries. `delegate` is attached later (when the loop knows how to
 // run sub-agents); we pass it in from the outside.
-let buildCoder sessionId (delegateTool: Tool) : AgentSpec =
+let buildCoder (fmt, model) sessionId (delegateTool: Tool) : AgentSpec =
     let tools = Registry.fromList [
         Bash.tool
         Grep.tool
@@ -49,10 +69,10 @@ let buildCoder sessionId (delegateTool: Tool) : AgentSpec =
         Task.getActiveTool sessionId
         delegateTool
     ]
-    { Kind = Coder; Provider = Anthropic; Model = defaultCoderModel
+    { Kind = Coder; Provider = fmt; Model = model
       PromptTemplate = coderPrompt(); Tools = tools }
 
-let buildPlanner sessionId (delegateTool: Tool) : AgentSpec =
+let buildPlanner (fmt, model) sessionId (delegateTool: Tool) : AgentSpec =
     let tools = Registry.fromList [
         Grep.tool
         Read.tool
@@ -63,17 +83,17 @@ let buildPlanner sessionId (delegateTool: Tool) : AgentSpec =
         Task.getActiveTool sessionId
         delegateTool
     ]
-    { Kind = Planner; Provider = Anthropic; Model = defaultPlannerModel
+    { Kind = Planner; Provider = fmt; Model = model
       PromptTemplate = plannerPrompt(); Tools = tools }
 
-let buildExplorer sessionId : AgentSpec =
+let buildExplorer (fmt, model) sessionId : AgentSpec =
     let tools = Registry.fromList [
         Bash.tool
         Grep.tool
         Read.tool
         ReadHistory.buildTool sessionId
     ]
-    { Kind = Explorer; Provider = Groq; Model = defaultExplorerModel
+    { Kind = Explorer; Provider = fmt; Model = model
       PromptTemplate = explorerPrompt(); Tools = tools }
 
 // Prompt rendering: do {{placeholder}} substitution.

@@ -22,8 +22,10 @@
     <Compile Include="Providers/Sse.fs" />
     <Compile Include="Session/Log.fs" />
     <Compile Include="Session/Meta.fs" />
+    <Compile Include="Providers/Wire.fs" />
     <Compile Include="Providers/Anthropic.fs" />
-    <Compile Include="Providers/Groq.fs" />
+    <Compile Include="Providers/OpenAI.fs" />
+    <Compile Include="Providers/Provider.fs" />
     <Compile Include="Tools/Types.fs" />
     <Compile Include="Tools/Read.fs" />
     <Compile Include="Tools/Write.fs" />

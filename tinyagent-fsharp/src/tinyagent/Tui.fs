@@ -47,7 +47,7 @@ type Status = {
 }
 
 let emptyStatus cwd = {
-    Cwd = cwd; Agent = "coder"; Model = "claude-opus-4-7"
+    Cwd = cwd; Agent = "coder"; Model = "gpt-6-luna"
     TokensUsed = 0; TokensBudget = 1_000_000; Activity = "idle"
 }
 

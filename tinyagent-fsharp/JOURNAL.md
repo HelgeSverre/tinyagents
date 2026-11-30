@@ -102,3 +102,17 @@ Uniform `Tool` record. Bash streams via `Process.OutputDataReceived`; grep shell
 - Push the stop_reason / usage numbers from the stream into the footer status line in real time.
 - Reuse the `Sse.readEvents` sink directly in the provider adapters rather than through a separate `IAsyncEnumerator<SseEvent>` — one fewer layer of allocations.
 - Real `Channel<InputEvent>` for the Esc-to-cancel path; poll-every-40ms works but is ugly.
+
+## 2026-11-30 — two wire formats, per-agent resolution
+
+The spec dropped provider-specific clients: there is `openai` (Chat Completions) and `anthropic` (Messages), and Groq is just an `OPENAI_BASE_URL`. `Groq.fs` is gone. Each agent now resolves its own provider and model from `TINYAGENT_<AGENT>_*` → `TINYAGENT_*` → defaults (`openai` / `gpt-6-luna`), and `TINYAGENT_DEBUG_MODEL` went with it: `--debug-prompt` uses the coder's resolution.
+
+- **`Wire.Format = OpenAI | Anthropic`** replaces `ProviderKind = Anthropic | Groq`. `Provider.fs` is the one `match` on it; `Spec.defaultModel` matches on `(format, kind)`, so a third format would fail to compile in exactly two places.
+- **A neutral `Turn` DU** (`User | Assistant | ToolOutput`) sits between the JSONL entries and the wire. The log keeps Anthropic-shaped blocks; `Anthropic.fs` merges consecutive same-role turns, `OpenAI.fs` turns `tool_use` blocks into `tool_calls` with string `arguments` and tool outputs into `role: "tool"` messages. Mixed providers (coder on openai, explorer on anthropic) and `--resume` from an openai session onto anthropic both worked first try, because `call_…` and `toolu_…` ids are both valid on either side.
+- **Push instead of pull.** Both old clients were ~150-line hand-written `IAsyncEnumerator`s with a pending queue. The new ones are an `onEvent: SseEvent -> bool` closure over a shared `Wire.streamSse`, pushing `Delta`s into the loop's sink. Providers went from 679 to 620 lines including JSON/SSE helpers, with usage, base URLs and error-body parsing added.
+- **gpt-6-luna is strict.** Without `reasoning_effort: "none"` it rejects function tools ("Function tools with reasoning_effort are not supported for gpt-6-luna in /v1/chat/completions"); with `max_tokens` instead of `max_completion_tokens` it 400s too. With `include_usage`, usage arrives in a chunk *after* `finish_reason`, so `MessageStop` is now emitted at `[DONE]`, not at the finish chunk as the Groq client did.
+- **Anthropic `message_delta.usage.output_tokens` is cumulative.** The old client added it to the `message_start` count; it now overwrites.
+- **`--prompt` is its own entrypoint.** It always uses the headless UI (no footer, ANSI stripped), prints `session: <path>` to stderr, and maps a `TurnOutcome` DU (`Finished | Cancelled | Failed | KeyMissing`) to exit 0/1/2. `MissingKey` is an F# exception raised when a request is built, so it escapes `delegate`'s catch-all and aborts the turn with exit 2 instead of becoming a tool error.
+- **Repairing tool pairs.** The request builder drops tool results whose call fell out of the safe buffer and stubs a result for calls that never got one. Neither had bitten yet, but both wire formats 400 on them and they would make a crashed session unresumable.
+
+LOC: 2989 → 2906 (App 316, Loop 328, Spec 109, Wire 157, OpenAI 179, Anthropic 143, Provider 16).
