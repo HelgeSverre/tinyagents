@@ -2,7 +2,7 @@
 
 [![license](https://img.shields.io/badge/license-MIT-1a7f37?style=flat-square&labelColor=24292f)](LICENSE)
 [![complete](https://img.shields.io/badge/complete-8%20of%208-8250df?style=flat-square&labelColor=24292f)](#implementations)
-[![planned](https://img.shields.io/badge/planned-24-57606a?style=flat-square&labelColor=24292f)](#planned-languages)
+[![planned](https://img.shields.io/badge/planned-49-57606a?style=flat-square&labelColor=24292f)](#planned-languages)
 [![spec](https://img.shields.io/badge/spec-SPECIFICATION.md-9a6700?style=flat-square&labelColor=24292f)](SPECIFICATION.md)
 
 A minimal AI coding agent with an inline-TUI — specified once, reimplemented in many languages to compare how each language expresses the same problem.
@@ -138,7 +138,7 @@ The seven invariants every track commits to. Details and rationale for each live
 1. **One agent per session, specialists by delegation** — `coder` (default) implements and verifies; `planner` produces a task list without touching files; `explorer` does fast read-only recon. A session runs one of them (`--agent` picks it); the others are reached through `delegate`. No in-session switching, no UI-level mode or permission overlay.
 2. **No permission layer** — every agent sees the same `bash`. Agent-specific restraint is shaped **through the system prompt**, not through tool filtering.
 3. **No context compaction** — conversation is never summarised. A **30%-of-context safe buffer** holds recent entries; older entries become random-access through the `read_history` tool, which returns rendered summaries plus an `expand_index` for full retrieval.
-4. **Inline TUI, not alt-buffer** — a fixed four-line footer driven by `DECSTBM` (scroll region) keeps the transcript in the terminal's own scrollback. **Never enter the alternate screen buffer.**
+4. **Scrollback transcript, one-line editor** — output streams into the terminal's own scrollback (no alternate screen, scroll regions or footer). The only raw-mode code is the prompt line editor (backspace, arrows, history, word kills, bracketed paste), which restores the terminal before every turn. Rendering is specified cell for cell and checked by `scripts/tui-test`.
 5. **JSONL as the system of record** — one append-only file at `~/.tinyagent/sessions/<ulid>.jsonl`, inspectable with `jq`, replayable, greppable. No SQLite, no binary formats.
 6. **Single-binary distribution** — one artifact per language. Prompts are embedded at build time; nothing is read off disk at runtime for the agent definitions themselves.
 7. **Speed as a feature** — **cold start under 300 ms, first token under one second** on a fast network. Every design choice is weighed against startup and interactive latency.

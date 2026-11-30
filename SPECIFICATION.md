@@ -13,7 +13,7 @@ These bets define the shape of the tool. Don't relax them without a deliberate r
 1. **One agent per session, specialists by delegation.** explorer / planner / coder — each is a distinct bundle of model + system prompt + toolset. A session runs one of them for its whole life (coder by default, `--agent` to pick another); the others are reached only through `delegate`. There is no switching mid-session and no UI "modes" (no plan-mode toggle, no permission levels).
 2. **YOLO by design.** No permission prompts. No allowlists. No sandboxing. If you can't trust the agent, don't run it.
 3. **No context compaction.** Older conversation is never summarized or compressed. A fixed "safe buffer" holds recent messages; everything older becomes random-access via a `read_history` tool — the conversation is a file you can read chunks of.
-4. **Plain line-based REPL.** No alternate screen buffer, no raw mode, no cursor gymnastics. Read a line, stream the reply to stdout, print tool calls inline. The terminal's own scrollback is the transcript. Anything fancier (a redrawn status footer, collapsible tool output) is optional polish, not part of the contract.
+4. **Scrollback transcript, one-line editor.** The transcript is plain output in the terminal's own scrollback — no alternate screen, no scroll regions, no footer. The only raw-mode code is the prompt line editor, which owns one line while the user types and restores the terminal before every turn. Rendering is specified cell for cell so every track looks the same.
 5. **JSONL for everything persistent.** One append-only file per session — inspectable with `jq`, replayable, grepable. No SQLite, no binary formats, no sidecar state files in v1.
 6. **Single binary distribution.** Whatever language you pick, you ship one artifact. No runtime, no PATH setup beyond `~/.local/bin`.
 7. **Speed is a feature.** Cold start under 300ms, first token under 1s on a fast network. Every design decision is weighed against startup + interactive latency.
@@ -358,7 +358,7 @@ AgentSpec {
 
 ## Terminal interaction
 
-A plain line-based REPL. No alternate screen buffer, no raw mode, no cursor repositioning, no footer.
+The transcript is plain output in the terminal's own scrollback: no alternate screen, no scroll regions, no footer, no full-screen redraw. The one interactive widget is the **prompt line editor**, which owns exactly one line while the user types.
 
 ```
 ~/code/foo · coder · gpt-6-luna · 12.3k/1M
@@ -374,7 +374,84 @@ A plain line-based REPL. No alternate screen buffer, no raw mode, no cursor repo
 >
 ```
 
-The first line a session prints is the status line — no banner, no session path (the path goes to stderr as `session: <path>` in `--prompt` mode only). A resumed interactive session prints the status line, then may replay the earlier turns in this same format.
+Rendered output must match **cell for cell** across implementations — same characters, same colors, same cursor position — given the same terminal size, input and provider responses. `scripts/tui-test` checks this by driving every track in a pseudo-terminal and comparing the emulated screen against golden files in `tests/tui/`. When the spec and a golden disagree, the spec wins and the golden is fixed.
+
+### Session shape
+
+- The first line a session prints is the status line — no banner, no session path (`session: <path>` goes to stderr in `--prompt` mode only). A resumed session prints the status line and then the earlier turns in the transcript format below.
+- The **status line** is `<cwd> · <agent> · <model> · <used>/<budget>`: cwd with a leading `$HOME` replaced by `~`; `<used>` = `in + out` tokens of the active agent's most recent assistant message (`0` before the first reply, unchanged after a cancelled turn); `<budget>` = `TINYAGENT_CONTEXT_WINDOW`. Both numbers use one format: below 1000 as an integer; below 1,000,000 as thousands with one decimal and suffix `k`; otherwise millions with one decimal and `M`; a trailing `.0` is dropped (`0`, `999`, `1k`, `1.2k`, `12.3k`, `1M`, `1.5M`). Round half up.
+- It is printed at startup and after every turn that reached a provider (including ones that ended in error or cancel). Not after a command, an empty line, or Ctrl-C at the prompt.
+- Each turn's output starts on the line after the submitted prompt and ends with the cursor at column 0 of a fresh line. `[cancelled]` and `error: …` always start on a fresh line.
+- Tool output is not echoed (not even `bash`): the transcript shows the call line and the result line only.
+
+### Prompt line editor
+
+Active when **both stdin and stdout are TTYs**. Otherwise read plain lines (`--prompt`, pipes, the smoke test) with no echo handling and no escape sequences.
+
+**Terminal mode.** Save the termios settings, then while editing: clear `ICANON`, `ECHO`, `ISIG`, `IEXTEN`, `IXON`, `ICRNL`, `BRKINT`; keep `OPOST`; `VMIN=1`, `VTIME=0`. Enable bracketed paste (`ESC[?2004h`). Restore the saved settings and disable bracketed paste (`ESC[?2004l`) **before** the turn runs, and on every exit path — Ctrl-D, `/exit`, fatal error, SIGTERM, SIGHUP. A crash that leaves the terminal raw is a bug.
+
+**Rendering.** The prompt is `> `. After every key: carriage return, prompt, the visible slice of the buffer, erase to end of line (`ESC[0K`), then place the cursor. Only this one row is ever touched while editing.
+
+**Horizontal scroll.** The line never wraps while editing. With `cols` = terminal width (re-read on every redraw via `TIOCGWINSZ`; `80` if unknown), `P` = 2 (prompt width), the buffer as a list of codepoints, `pos` = cursor index into it, and `w(a..b)` = display width of codepoints `a..b-1`:
+
+```
+start = 0
+while P + w(start..pos) >= cols:  start += 1
+end = len(buffer)
+while P + w(start..end) > cols:   end -= 1
+draw buffer[start..end];  cursor column = P + w(start..pos)
+```
+
+**Display width.** 2 for U+1100–115F, U+2E80–303E, U+3041–33FF, U+3400–4DBF, U+4E00–9FFF, U+A000–A4CF, U+AC00–D7A3, U+F900–FAFF, U+FE30–FE4F, U+FF00–FF60, U+FFE0–FFE6, U+1F300–1F64F, U+1F900–1F9FF, U+20000–3FFFD; 0 for U+0300–036F, U+200B–200F, U+FE00–FE0F; 1 otherwise.
+
+**Keys.** Input is read as bytes and decoded as UTF-8; a partial multi-byte sequence waits for its remaining bytes. Unlisted control bytes and escape sequences are consumed whole and ignored — nothing unrecognised is ever inserted or echoed.
+
+| Input | Action |
+| --- | --- |
+| printable character (any UTF-8 codepoint ≥ U+0020 except U+007F) | insert at cursor |
+| `0x7F` (Backspace), `0x08` (Ctrl-H) | delete the codepoint before the cursor |
+| `ESC[3~` (Delete) | delete the codepoint at the cursor |
+| Ctrl-D (`0x04`) | empty buffer: exit `0` (print a newline first); otherwise delete at cursor |
+| `ESC[D`, `ESCOD`, Ctrl-B | cursor left one codepoint |
+| `ESC[C`, `ESCOC`, Ctrl-F | cursor right one codepoint |
+| `ESC[1;5D`, `ESCb` | cursor to the start of the previous word |
+| `ESC[1;5C`, `ESCf` | cursor to the end of the next word |
+| `ESC[H`, `ESCOH`, `ESC[1~`, `ESC[7~`, Ctrl-A | cursor to start |
+| `ESC[F`, `ESCOF`, `ESC[4~`, `ESC[8~`, Ctrl-E | cursor to end |
+| Ctrl-U | delete from start to cursor |
+| Ctrl-K | delete from cursor to end |
+| Ctrl-W | delete the word before the cursor: first any spaces, then non-spaces |
+| `ESC[A`, `ESCOA`, Ctrl-P | previous history entry |
+| `ESC[B`, `ESCOB`, Ctrl-N | next history entry |
+| Ctrl-L | clear the screen (`ESC[H ESC[2J`), print the status line, redraw the prompt |
+| Ctrl-C (`0x03`) | redraw the full buffer as on submit, append `^C`, `\r\n`, then an empty prompt — nothing is sent, never exits |
+| Enter (`0x0D` or `0x0A`) | submit (below) |
+| Tab | ignored |
+| `ESC[200~` … `ESC[201~` (bracketed paste) | insert the pasted text at the cursor; CR, LF and Tab become a single space each; other control characters are dropped |
+| lone `ESC` (nothing follows within 50 ms) | ignored |
+
+A *word* is a maximal run of non-space codepoints.
+
+**Submit.** Redraw the full buffer without scrolling (`\r`, prompt, whole buffer, `ESC[0K`), print `\r\n`, restore the terminal mode, then act: an empty or all-space line just shows a fresh prompt; a `/…` line runs a command; anything else is a turn. Leading and trailing spaces are trimmed from the submitted text.
+
+**History.** Session-local, in memory: every submitted non-empty line, skipping a line equal to the previous entry. Up from the live buffer saves it as a draft; Down past the newest entry restores the draft. Editing a recalled entry edits a copy.
+
+### Colors
+
+Only when stdout is a TTY and `NO_COLOR` is unset or empty. Each styled item is one SGR span closed with `ESC[0m` before the line ends.
+
+| Item | SGR |
+| --- | --- |
+| status line (whole line) | `90` (bright black) |
+| prompt `> ` | `1` (bold) |
+| `[coder]` / `[planner]` / `[explorer]` prefix (the bracketed word only) | `1;36` / `1;33` / `1;35` |
+| tool call line (whole line, from the first `⊙`) | `33` |
+| tool result line (from `→`) | `90`; `31` when it is `→ error: …` |
+| delegate lines (from `∘`) | `35` |
+| `error: …` line | `31` |
+| `[cancelled]` | `33` |
+
+Everything else — assistant text, `^C`, command output — is default.
 
 ### Transcript format
 
@@ -384,7 +461,6 @@ This is the contract for every interactive and `--prompt` transcript, so tracks 
 | --- | --- |
 | Assistant text | `[<agent>] <text…>` — the prefix opens each assistant text block; continuation lines are printed as they stream, unprefixed. No prefix is printed for a turn with no text. |
 | Tool call | two spaces, `⊙ <tool>(<arg summary>)` |
-| Tool output (`bash` only, optional) | streamed lines, four spaces indent, dimmed on a TTY |
 | Tool result | four spaces, `→ <result summary>` |
 | Delegate start | two spaces, `∘ delegate(<agent>, "<brief, first 60 chars>")` |
 | Delegate end | two spaces, `∘ delegate → <n> chars` (length of the summary returned to the caller) |
@@ -411,7 +487,7 @@ Result summary:
 | Tool | Summary |
 | --- | --- |
 | `bash` | `exit=<n> · <k> lines`, or `killed after <n>s timeout` |
-| `read` | `<k> lines` |
+| `read` | `<k> lines` — `k` = number of `\n` in the content, plus 1 if it is non-empty and doesn't end with `\n` (`"alpha\n"` → `1 lines`, `""` → `0 lines`); same counting for `bash` |
 | `write` | `<n> bytes` |
 | `grep` | `<k> matches` (`no matches` for zero) |
 | `read_history` | `<k> entries` |
@@ -425,29 +501,18 @@ A line starting with `/` is a command, never sent to the model. Matching is exac
 
 | Command | Effect |
 | --- | --- |
-| `/help` | List these commands, one per line |
+| `/help` | Print exactly three lines: `/help`, `/exit`, `/quit` |
 | `/exit`, `/quit` | Exit `0` (same as Ctrl-D) |
 | any other `/…` | Print `unknown command: /…  (try /help)`; nothing is sent |
 
 No other commands are part of the contract.
 
-Required:
+### Cancel, interrupt and exit
 
-- A **prompt line** for input — read with the language's ordinary line-reading (readline/`fgets`/`stdin.lines`). History/editing via a small readline lib is allowed but optional.
-- A **status line** printed once per turn (before the prompt, or as the prompt's prefix) showing, left to right: working directory (`~` for `$HOME`), active agent, active model, and context-window usage (`<used>/<budget>`). It's a normal printed line — not a redrawn region.
-  `<used>` = `in + out` tokens of the active agent's most recent assistant message (`0` before the first reply); `<budget>` = `TINYAGENT_CONTEXT_WINDOW` rendered compactly (`1M`, `200k`).
-- **Streaming**: write assistant tokens and tool output straight to stdout as they arrive. The terminal scrolls; you do nothing.
-- **Cancel**: Ctrl-C (or Esc) aborts the in-flight stream and returns to the prompt without exiting. Ctrl-D / `/exit` exits cleanly.
-
-Optional polish (not in the contract): collapsing long tool output to head+tail, color, spinners. Implementations may add these, but no implementation is judged on them and none should depend on terminal-emulator-specific escape sequences to be correct.
-
-- **No raw mode, scroll regions or redrawn footers** in the interactive loop (axiom 4). Earlier drafts specified an inline DECSTBM footer; tracks built on it must move to the plain loop.
-- **Color only when stdout is a TTY and `NO_COLOR` is unset or empty.** `--prompt` output piped to a file contains no escape sequences.
-- **Cancel without raw mode:** install a SIGINT handler while a request or tool is in flight; it aborts the stream / kills the tool's process group and returns to the prompt. SIGINT at the idle prompt exits like Ctrl-D. Esc-to-cancel needs raw mode and is therefore optional.
-- **SIGINT at the idle prompt** exits like Ctrl-D, status `0`. A runtime that cannot run a handler during a blocking read may exit `130` (killed by SIGINT) instead; document it. In `--prompt` mode SIGINT cancels the turn, kills the tool's process group, and exits `1`.
+- While a request or tool runs, the terminal is in cooked mode and SIGINT (Ctrl-C) cancels it: abort the stream, kill the tool's process group, print `[cancelled]`, return to the prompt.
+- At the prompt, Ctrl-C is a key (see the editor table) and never exits. Ctrl-D on an empty line, `/exit` and `/quit` exit `0`.
+- Without a TTY (piped stdin), SIGINT at the idle read exits `0`; a runtime that cannot run a handler during a blocking read may exit `130`; document it. In `--prompt` mode SIGINT cancels the turn, kills the tool's process group, and exits `1`.
 - **Missing key in the REPL**: the check on first submit prints the error and exits `2` (same as `--prompt`); the session file is created lazily, on the first entry, so nothing is left behind.
-
----
 
 ## Platform notes
 
@@ -558,7 +623,7 @@ Anti-patterns:
 
 Eight steps, each independently verifiable. Ship after step 8 for v1.
 
-1. **Hello REPL** — single-binary build + a read-line/print loop with a hardcoded status line. Ctrl-D exits cleanly.
+1. **Hello REPL** — single-binary build + the prompt line editor (Terminal interaction → Prompt line editor) and a hardcoded status line. Ctrl-D exits cleanly; the terminal is restored.
 2. **Provider client** — the `openai` wire format (see [Providers](#providers)): non-streaming chat completion with tools; dump raw JSON responses.
 3. **Streaming** — SSE parser; render tokens inline as they arrive.
 4. **JSONL session log** — append-only writer + reader.
