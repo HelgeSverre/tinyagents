@@ -5,7 +5,7 @@
 
 data class Status(
     val agent: String = "coder",
-    val model: String = "claude-opus-4-7",
+    val model: String = "gpt-6-luna",
     val tokensUsed: Int = 0,
     val tokensBudget: Int = 1_000_000,
     val activity: String = "idle",

@@ -2,29 +2,29 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.request.accept
 import io.ktor.client.request.headers
-import io.ktor.client.request.post
 import io.ktor.client.request.prepareRequest
 import io.ktor.client.request.setBody
 import io.ktor.client.request.url
-import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
-import io.ktor.client.statement.HttpStatement
 import io.ktor.http.ContentType
-import io.ktor.http.HttpHeaders
+import io.ktor.http.HeadersBuilder
 import io.ktor.http.HttpMethod
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
+import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.readUTF8Line
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
+import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -32,301 +32,415 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 
-// Minimal request-body shape. The response body is returned raw (unparsed)
-// at step 2 — the caller just prints it. Step 3 adds a `stream: true` flag
-// (omitted when false so the step-2 shape is byte-identical).
-@Serializable
-private data class AnthropicMessage(
-    val role: String,
-    val content: String,
-)
+// SPEC §Providers: two wire formats, one `Flow<Delta>`.
+//
+// `Provider` is a sealed class with exactly two implementations — the
+// compiler knows the full set, so `when (provider)` is exhaustive and there
+// is no registry. Both share one Ktor CIO client and one hand-rolled SSE
+// line reader; they differ only in (a) how the provider-neutral history is
+// rendered into a request body and (b) how SSE frames map onto `Delta`.
+//
+// History is always Anthropic-shaped (SPEC §JSONL stays provider-neutral):
+//   { "role": "user"|"assistant", "content": [ text | tool_use | tool_result ] }
+// The OpenAI provider converts on request build; the Anthropic provider
+// sends it nearly verbatim (minus blocks the API would reject).
 
-@Serializable
-private data class AnthropicRequest(
-    val model: String,
-    val max_tokens: Int,
-    val messages: List<AnthropicMessage>,
-    val stream: Boolean? = null,
-)
+const val MAX_OUTPUT_TOKENS = 32_000
 
-/**
- * Thrown when the provider responds with a non-2xx status. The raw body is
- * exposed so Main can print it verbatim on stderr.
- */
-class ProviderHttpError(val status: Int, val body: String) :
-    RuntimeException("HTTP $status: $body")
+/** Non-2xx response, or an in-stream `error` payload. `detail` is `error.message` when present. */
+class ProviderHttpError(val status: Int, val body: String) : RuntimeException() {
+    val detail: String = try {
+        val err = Json.parseToJsonElement(body).jsonObject["error"]
+        (err as? JsonObject)?.get("message")?.jsonPrimitive?.contentOrNull
+            ?: (err as? JsonPrimitive)?.contentOrNull
+            ?: body
+    } catch (_: Throwable) {
+        body
+    }
+    override val message: String get() = "HTTP $status: $detail"
+}
 
-class AnthropicClient(
-    private val apiKey: String,
-    private val baseUrl: String = "https://api.anthropic.com",
-) {
-    private val json = Json { encodeDefaults = false; ignoreUnknownKeys = true }
+/** Text, usage and stop reason pulled out of a non-streaming response (for the session log). */
+data class Reply(val text: String, val usage: Usage?, val stopReason: String?)
 
-    // One long-lived client reused across debug + streaming calls. CIO
-    // coroutine-cancels in-flight requests cleanly, which is what step 3's
-    // Esc handling relies on.
+sealed class Provider(
+    val kind: ProviderKind,
+    protected val apiKey: String,
+    baseUrl: String,
+) : AutoCloseable {
+    protected val base: String = baseUrl.removeSuffix("/")
+    protected val json = Json { encodeDefaults = false; ignoreUnknownKeys = true }
     private val http = HttpClient(CIO)
 
-    /**
-     * Non-streaming `messages.create`. Returns the raw response body on 2xx.
-     * Throws ProviderHttpError on non-2xx so the caller can control stderr
-     * formatting + exit code.
-     */
-    suspend fun debugPrompt(prompt: String, model: String = "claude-opus-4-5"): String {
-        val body = json.encodeToString(
-            AnthropicRequest.serializer(),
-            AnthropicRequest(
-                model = model,
-                max_tokens = 256,
-                messages = listOf(AnthropicMessage(role = "user", content = prompt)),
-            ),
-        )
+    abstract val endpoint: String
+    protected abstract fun HeadersBuilder.auth()
 
-        val response = http.post("$baseUrl/v1/messages") {
-            headers {
-                append("x-api-key", apiKey)
-                append("anthropic-version", "2023-06-01")
-            }
-            contentType(ContentType.Application.Json)
-            setBody(body)
-        }
+    /** Request body for one turn. `stream = false` is the `--debug-prompt` shape. */
+    abstract fun buildBody(
+        messages: List<JsonObject>,
+        tools: List<Tool>,
+        system: String?,
+        model: String,
+        stream: Boolean,
+    ): JsonObject
 
-        val text = response.bodyAsText()
-        if (!response.status.isSuccess()) {
-            throw ProviderHttpError(response.status.value, text)
-        }
-        return text
-    }
+    /** Map an SSE stream onto deltas. Called inside the response scope. */
+    protected abstract suspend fun FlowCollector<Delta>.parse(channel: ByteReadChannel)
 
-    /**
-     * Streaming `messages.create`. Emits a `Delta` per meaningful SSE event.
-     *
-     * Cancellation: the returned Flow is cold; consuming it launches an HTTP
-     * request inside `http.prepareRequest(...).execute { }`. Cancelling the
-     * consuming coroutine cancels the Ktor call, which closes the underlying
-     * socket — exactly the behavior we want for Esc.
-     *
-     * Parse strategy: read the byte channel line-by-line. SSE framing is 4
-     * line types + blank-line event separator. The interesting event payload
-     * is always one `data:` line of JSON we decode with kotlinx.serialization
-     * into a `JsonElement`, then dispatch on the `type` discriminator. We
-     * keep per-event scratch state (current tool-use index → id/name) across
-     * lines so `content_block_delta.input_json_delta` can attach to the right
-     * call id without the caller reassembling.
-     */
-    fun streamPrompt(
-        prompt: String,
-        model: String = "claude-opus-4-5",
-        maxTokens: Int = 1024,
-    ): Flow<Delta> {
-        val messages = buildJsonArray {
-            add(buildJsonObject {
-                put("role", "user")
-                put("content", prompt)
-            })
-        }
-        val body = buildJsonObject {
-            put("model", model)
-            put("max_tokens", maxTokens)
-            put("stream", true)
-            put("messages", messages)
-        }
-        return streamAgentRaw(body)
-    }
+    abstract fun extractReply(body: String): Reply
 
-    /**
-     * Step 6 agent-loop streaming. Accepts a fully-built messages array (content
-     * blocks, including tool_use / tool_result blocks) + the tool catalog + an
-     * optional system prompt. Each turn re-POSTs with the grown messages array.
-     *
-     * Emits `Delta.ToolUseStop(callId, name, input)` on `content_block_stop`
-     * for a tool_use block — decoded from the concatenated `input_json_delta`
-     * partials accumulated during the stream. The agent loop never has to
-     * reassemble JSON.
-     */
-    fun streamAgent(
-        messages: JsonArray,
-        tools: JsonArray,
-        system: String? = null,
-        model: String = "claude-opus-4-5",
-        maxTokens: Int = 4096,
-    ): Flow<Delta> {
-        val body = buildJsonObject {
-            put("model", model)
-            put("max_tokens", maxTokens)
-            put("stream", true)
-            if (system != null) put("system", system)
-            put("messages", messages)
-            put("tools", tools)
-        }
-        return streamAgentRaw(body)
-    }
-
-    private fun streamAgentRaw(body: JsonObject): Flow<Delta> = flow {
-        val bodyJson = json.encodeToString(JsonObject.serializer(), body)
-
-        val statement: HttpStatement = http.prepareRequest {
+    /** Streaming turn. Cold: the POST starts on collect; cancelling the collector closes the socket. */
+    fun stream(
+        messages: List<JsonObject>,
+        tools: List<Tool>,
+        system: String?,
+        model: String,
+    ): Flow<Delta> = flow {
+        val body = buildBody(messages, tools, system, model, stream = true)
+        http.prepareRequest {
             method = HttpMethod.Post
-            url("$baseUrl/v1/messages")
-            headers {
-                append("x-api-key", apiKey)
-                append("anthropic-version", "2023-06-01")
-            }
+            url(endpoint)
+            headers { auth() }
             contentType(ContentType.Application.Json)
             accept(ContentType.Text.EventStream)
-            setBody(bodyJson)
+            setBody(json.encodeToString(JsonObject.serializer(), body))
+        }.execute { response ->
+            if (!response.status.isSuccess()) throw ProviderHttpError(response.status.value, response.bodyAsText())
+            parse(response.bodyAsChannel())
+        }
+    }
+
+    /** Non-streaming turn; returns the raw response body. */
+    suspend fun complete(
+        messages: List<JsonObject>,
+        tools: List<Tool>,
+        system: String?,
+        model: String,
+    ): String {
+        val body = buildBody(messages, tools, system, model, stream = false)
+        return http.prepareRequest {
+            method = HttpMethod.Post
+            url(endpoint)
+            headers { auth() }
+            contentType(ContentType.Application.Json)
+            setBody(json.encodeToString(JsonObject.serializer(), body))
+        }.execute { response ->
+            val text = response.bodyAsText()
+            if (!response.status.isSuccess()) throw ProviderHttpError(response.status.value, text)
+            text
+        }
+    }
+
+    override fun close() = http.close()
+
+    companion object {
+        /** Read the key + base URL for `kind`. Throws [MissingKeyError] — call at first request, not startup. */
+        fun open(kind: ProviderKind, env: (String) -> String? = System::getenv): Provider {
+            val key = env(kind.keyVar)?.takeIf { it.isNotBlank() } ?: throw MissingKeyError(kind.keyVar)
+            val baseUrl = env(kind.baseUrlVar)?.takeIf { it.isNotBlank() } ?: kind.defaultBaseUrl
+            return when (kind) {
+                ProviderKind.OPENAI -> OpenAi(key, baseUrl, env("OPENAI_REASONING_EFFORT") ?: "none")
+                ProviderKind.ANTHROPIC -> Anthropic(key, baseUrl)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // openai — Chat Completions
+    // ------------------------------------------------------------------
+
+    class OpenAi(apiKey: String, baseUrl: String, private val reasoningEffort: String) :
+        Provider(ProviderKind.OPENAI, apiKey, baseUrl) {
+
+        override val endpoint get() = "$base/chat/completions"
+        override fun HeadersBuilder.auth() = append("Authorization", "Bearer $apiKey")
+
+        override fun buildBody(
+            messages: List<JsonObject>,
+            tools: List<Tool>,
+            system: String?,
+            model: String,
+            stream: Boolean,
+        ) = buildJsonObject {
+            put("model", model)
+            if (stream) {
+                put("stream", true)
+                putJsonObject("stream_options") { put("include_usage", true) }
+            }
+            put("max_completion_tokens", MAX_OUTPUT_TOKENS)
+            if (reasoningEffort.isNotEmpty()) put("reasoning_effort", reasoningEffort)
+            put("messages", toWire(messages, system))
+            if (tools.isNotEmpty()) put("tools", buildJsonArray {
+                for (t in tools) addJsonObject {
+                    put("type", "function")
+                    putJsonObject("function") {
+                        put("name", t.toolName)
+                        put("description", t.description)
+                        put("parameters", t.schema()["input_schema"]!!)
+                    }
+                }
+            })
         }
 
-        statement.execute { response ->
-            if (!response.status.isSuccess()) {
-                val err = response.bodyAsText()
-                throw ProviderHttpError(response.status.value, err)
+        /**
+         * Anthropic-shaped history → Chat Completions messages.
+         *   user [tool_result…, text…] → one `tool` message per result, then a `user` message
+         *   assistant [text…, tool_use…] → `{content: text|null, tool_calls: [...]}`
+         * `arguments` is a JSON string on the wire.
+         */
+        private fun toWire(messages: List<JsonObject>, system: String?) = buildJsonArray {
+            if (system != null) addJsonObject { put("role", "system"); put("content", system) }
+            for (m in messages) {
+                val blocks = m.blocks()
+                when (m.role()) {
+                    "assistant" -> {
+                        val text = blocks.textOf()
+                        val calls = blocks.filter { it.type() == "tool_use" }
+                        if (text.isEmpty() && calls.isEmpty()) continue
+                        addJsonObject {
+                            put("role", "assistant")
+                            put("content", if (text.isEmpty()) JsonNull else JsonPrimitive(text))
+                            if (calls.isNotEmpty()) put("tool_calls", buildJsonArray {
+                                for (c in calls) addJsonObject {
+                                    put("id", c.str("id"))
+                                    put("type", "function")
+                                    putJsonObject("function") {
+                                        put("name", c.str("name"))
+                                        put("arguments", (c["input"] ?: JsonObject(emptyMap())).toString())
+                                    }
+                                }
+                            })
+                        }
+                    }
+                    else -> {
+                        for (r in blocks.filter { it.type() == "tool_result" }) addJsonObject {
+                            put("role", "tool")
+                            put("tool_call_id", r.str("tool_use_id"))
+                            put("content", r.resultText())
+                        }
+                        val text = blocks.textOf()
+                        if (text.isNotEmpty()) addJsonObject { put("role", "user"); put("content", text) }
+                    }
+                }
             }
+        }
 
-            val channel = response.bodyAsChannel()
+        private class Call(val id: String, val name: String, val args: StringBuilder = StringBuilder())
 
-            // Per-message scratch state. Anthropic can interleave multiple
-            // content blocks; we key tool-use metadata on `index`.
-            var eventName = ""
-            val dataBuf = StringBuilder()
+        override suspend fun FlowCollector<Delta>.parse(channel: ByteReadChannel) {
+            val calls = sortedMapOf<Int, Call>()
+            var finish: String? = null
+            var inTok = 0
+            var outTok = 0
+            var cached = 0
+            readSse(channel) { _, data ->
+                if (data == "[DONE]") return@readSse false
+                val root = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: return@readSse true
+                if (root["error"] != null) throw ProviderHttpError(200, data)
+                (root["usage"] as? JsonObject)?.let { u ->
+                    inTok = u.int("prompt_tokens")
+                    outTok = u.int("completion_tokens")
+                    cached = (u["prompt_tokens_details"] as? JsonObject)?.int("cached_tokens") ?: 0
+                }
+                val choice = (root["choices"] as? JsonArray)?.firstOrNull() as? JsonObject ?: return@readSse true
+                val delta = choice["delta"] as? JsonObject
+                delta?.get("content")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                    ?.let { emit(Delta.TextDelta(it)) }
+                (delta?.get("tool_calls") as? JsonArray)?.forEach { el ->
+                    val tc = el as? JsonObject ?: return@forEach
+                    val idx = tc["index"]?.jsonPrimitive?.intOrNull ?: 0
+                    val fn = tc["function"] as? JsonObject
+                    val call = calls.getOrPut(idx) {
+                        Call(tc.str("id"), fn?.str("name").orEmpty()).also { emit(Delta.ToolUseStart(it.id, it.name)) }
+                    }
+                    fn?.get("arguments")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }?.let {
+                        call.args.append(it)
+                        emit(Delta.ToolUseDelta(call.id, it))
+                    }
+                }
+                choice["finish_reason"]?.jsonPrimitive?.contentOrNull?.let { finish = it }
+                true
+            }
+            for (c in calls.values) emit(Delta.ToolUseStop(c.id, c.name, parseArgs(c.args.toString())))
+            val reason = when (finish) {
+                "tool_calls" -> "tool_use"
+                "length" -> "max_tokens"
+                else -> "end_turn"
+            }
+            emit(Delta.Stop(reason, inTok, outTok, cached))
+        }
+
+        override fun extractReply(body: String): Reply = runCatching {
+            val root = json.parseToJsonElement(body).jsonObject
+            val choice = (root["choices"] as? JsonArray)?.firstOrNull() as? JsonObject
+            val text = (choice?.get("message") as? JsonObject)?.get("content")?.jsonPrimitive?.contentOrNull.orEmpty()
+            val usage = (root["usage"] as? JsonObject)?.let {
+                Usage(it.int("prompt_tokens"), it.int("completion_tokens"),
+                    (it["prompt_tokens_details"] as? JsonObject)?.int("cached_tokens") ?: 0)
+            }
+            Reply(text, usage, choice?.get("finish_reason")?.jsonPrimitive?.contentOrNull)
+        }.getOrDefault(Reply("", null, null))
+    }
+
+    // ------------------------------------------------------------------
+    // anthropic — Messages
+    // ------------------------------------------------------------------
+
+    class Anthropic(apiKey: String, baseUrl: String) : Provider(ProviderKind.ANTHROPIC, apiKey, baseUrl) {
+
+        override val endpoint get() = "$base/v1/messages"
+        override fun HeadersBuilder.auth() {
+            append("x-api-key", apiKey)
+            append("anthropic-version", "2023-06-01")
+        }
+
+        override fun buildBody(
+            messages: List<JsonObject>,
+            tools: List<Tool>,
+            system: String?,
+            model: String,
+            stream: Boolean,
+        ) = buildJsonObject {
+            put("model", model)
+            // Non-streaming calls with a large max_tokens are rejected by the API.
+            put("max_tokens", if (stream) MAX_OUTPUT_TOKENS else 1024)
+            if (stream) put("stream", true)
+            if (system != null) put("system", system)
+            put("messages", toWire(messages))
+            if (tools.isNotEmpty()) put("tools", buildJsonArray { for (t in tools) add(t.schema()) })
+        }
+
+        /** History is already Anthropic-shaped; drop empty text and unsigned thinking blocks the API rejects. */
+        private fun toWire(messages: List<JsonObject>) = buildJsonArray {
+            for (m in messages) {
+                val kept = m.blocks().filter {
+                    when (it.type()) {
+                        "text" -> it.str("text").isNotEmpty()
+                        "tool_use", "tool_result" -> true
+                        else -> false
+                    }
+                }
+                if (kept.isEmpty()) continue
+                addJsonObject {
+                    put("role", m.role())
+                    put("content", JsonArray(kept))
+                }
+            }
+        }
+
+        override suspend fun FlowCollector<Delta>.parse(channel: ByteReadChannel) {
             val toolIds = HashMap<Int, String>()
             val toolNames = HashMap<Int, String>()
             val toolInput = HashMap<Int, StringBuilder>()
-            var inputTokens = 0
-            var outputTokens = 0
-
-            while (true) {
-                val line = channel.readUTF8Line() ?: break
-
-                if (line.isEmpty()) {
-                    // Dispatch one event.
-                    if (dataBuf.isNotEmpty()) {
-                        val delta = parseFrame(
-                            eventName = eventName,
-                            data = dataBuf.toString(),
-                            toolIds = toolIds,
-                            toolNames = toolNames,
-                            toolInput = toolInput,
-                            onInputTokens = { inputTokens = it },
-                            onOutputTokens = { outputTokens = it },
-                            stopTokens = { inputTokens to outputTokens },
-                        )
-                        if (delta != null) emit(delta)
-                    }
-                    eventName = ""
-                    dataBuf.setLength(0)
-                    continue
-                }
-                if (line.startsWith(":")) continue // comment
-                val colon = line.indexOf(':')
-                val (field, rawValue) = if (colon < 0) line to "" else line.substring(0, colon) to line.substring(colon + 1)
-                val value = if (rawValue.startsWith(" ")) rawValue.substring(1) else rawValue
-                when (field) {
-                    "event" -> eventName = value
-                    "data" -> {
-                        if (dataBuf.isNotEmpty()) dataBuf.append('\n')
-                        dataBuf.append(value)
-                    }
-                    else -> { /* id / retry / unknown — ignore */ }
-                }
-            }
-        }
-    }
-
-    private fun parseFrame(
-        eventName: String,
-        data: String,
-        toolIds: HashMap<Int, String>,
-        toolNames: HashMap<Int, String>,
-        toolInput: HashMap<Int, StringBuilder>,
-        onInputTokens: (Int) -> Unit,
-        onOutputTokens: (Int) -> Unit,
-        stopTokens: () -> Pair<Int, Int>,
-    ): Delta? {
-        val root: JsonObject = try {
-            json.parseToJsonElement(data).jsonObject
-        } catch (_: Throwable) {
-            return Delta.Ignore
-        }
-        val type = root["type"]?.jsonPrimitive?.contentOrNull ?: eventName
-        return when (type) {
-            "message_start" -> {
-                val usage = root["message"]?.jsonObject?.get("usage")?.jsonObject
-                usage?.get("input_tokens")?.jsonPrimitive?.intOrNull?.let(onInputTokens)
-                usage?.get("output_tokens")?.jsonPrimitive?.intOrNull?.let(onOutputTokens)
-                null
-            }
-            "content_block_start" -> {
+            var inTok = 0
+            var outTok = 0
+            var cached = 0
+            readSse(channel) { event, data ->
+                val root = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: return@readSse true
                 val idx = root["index"]?.jsonPrimitive?.intOrNull ?: 0
-                val cb = root["content_block"]?.jsonObject
-                val kind = cb?.get("type")?.jsonPrimitive?.contentOrNull
-                if (kind == "tool_use") {
-                    val id = cb.get("id")?.jsonPrimitive?.contentOrNull ?: ""
-                    val name = cb.get("name")?.jsonPrimitive?.contentOrNull ?: ""
-                    toolIds[idx] = id
-                    toolNames[idx] = name
-                    toolInput[idx] = StringBuilder()
-                    Delta.ToolUseStart(id, name)
-                } else null
-            }
-            "content_block_delta" -> {
-                val idx = root["index"]?.jsonPrimitive?.intOrNull ?: 0
-                val d = root["delta"]?.jsonObject ?: return null
-                when (d["type"]?.jsonPrimitive?.contentOrNull) {
-                    "text_delta" -> {
-                        val t = d["text"]?.jsonPrimitive?.contentOrNull ?: ""
-                        Delta.TextDelta(t)
+                when (root["type"]?.jsonPrimitive?.contentOrNull ?: event) {
+                    "message_start" -> (root["message"] as? JsonObject)?.get("usage")?.jsonObject?.let {
+                        inTok = it.int("input_tokens")
+                        outTok = it.int("output_tokens")
+                        cached = it.int("cache_read_input_tokens")
                     }
-                    "input_json_delta" -> {
-                        val partial = d["partial_json"]?.jsonPrimitive?.contentOrNull ?: ""
-                        val id = toolIds[idx] ?: ""
-                        toolInput.getOrPut(idx) { StringBuilder() }.append(partial)
-                        Delta.ToolUseDelta(id, partial)
+                    "content_block_start" -> {
+                        val cb = root["content_block"] as? JsonObject
+                        if (cb?.type() == "tool_use") {
+                            toolIds[idx] = cb.str("id")
+                            toolNames[idx] = cb.str("name")
+                            toolInput[idx] = StringBuilder()
+                            emit(Delta.ToolUseStart(cb.str("id"), cb.str("name")))
+                        }
                     }
-                    "thinking_delta" -> {
-                        val t = d["thinking"]?.jsonPrimitive?.contentOrNull ?: ""
-                        Delta.Thinking(t)
+                    "content_block_delta" -> {
+                        val d = root["delta"] as? JsonObject
+                        when (d?.type()) {
+                            "text_delta" -> emit(Delta.TextDelta(d.str("text")))
+                            "input_json_delta" -> {
+                                val partial = d.str("partial_json")
+                                toolInput.getOrPut(idx) { StringBuilder() }.append(partial)
+                                emit(Delta.ToolUseDelta(toolIds[idx].orEmpty(), partial))
+                            }
+                            "thinking_delta" -> emit(Delta.Thinking(d.str("thinking")))
+                        }
                     }
-                    else -> null
+                    "content_block_stop" -> {
+                        val id = toolIds[idx]
+                        val name = toolNames[idx]
+                        if (id != null && name != null) {
+                            emit(Delta.ToolUseStop(id, name, parseArgs(toolInput[idx]?.toString().orEmpty())))
+                        }
+                    }
+                    "message_delta" -> {
+                        (root["usage"] as? JsonObject)?.let { outTok = it.int("output_tokens") }
+                        val reason = (root["delta"] as? JsonObject)?.get("stop_reason")?.jsonPrimitive?.contentOrNull
+                        emit(Delta.Stop(reason, inTok, outTok, cached))
+                    }
+                    "error" -> throw ProviderHttpError(200, data)
                 }
+                true
             }
-            "content_block_stop" -> {
-                // Only interesting when it closes a tool_use block — emit
-                // `ToolUseStop(callId, name, input)` with the decoded JSON so
-                // the agent loop can dispatch without reassembling partials.
-                val idx = root["index"]?.jsonPrimitive?.intOrNull ?: return null
-                val callId = toolIds[idx] ?: return null
-                val name = toolNames[idx] ?: return null
-                val raw = toolInput[idx]?.toString().orEmpty()
-                val input: JsonObject = try {
-                    if (raw.isBlank()) JsonObject(emptyMap())
-                    else json.parseToJsonElement(raw).jsonObject
-                } catch (_: Throwable) {
-                    JsonObject(emptyMap())
-                }
-                // Don't clear the maps — a re-used index would be odd; leave
-                // them for the final Stop to tidy implicitly on loop exit.
-                Delta.ToolUseStop(callId, name, input)
-            }
-            "message_delta" -> {
-                val d = root["delta"]?.jsonObject
-                val reason = d?.get("stop_reason")?.jsonPrimitive?.contentOrNull
-                val usage = root["usage"]?.jsonObject
-                usage?.get("output_tokens")?.jsonPrimitive?.intOrNull?.let(onOutputTokens)
-                // We emit `Stop` here (carries final usage) rather than on
-                // `message_stop` because `message_delta` is where Anthropic
-                // puts `usage.output_tokens` + `delta.stop_reason`.
-                val (inTok, outTok) = stopTokens()
-                Delta.Stop(reason, inTok, outTok)
-            }
-            "message_stop" -> null
-            "ping" -> null
-            else -> Delta.Ignore
         }
+
+        override fun extractReply(body: String): Reply = runCatching {
+            val root = json.parseToJsonElement(body).jsonObject
+            val text = ((root["content"] as? JsonArray)?.toList() ?: emptyList()).textOf()
+            val usage = (root["usage"] as? JsonObject)?.let {
+                Usage(it.int("input_tokens"), it.int("output_tokens"), it.int("cache_read_input_tokens"))
+            }
+            Reply(text, usage, root["stop_reason"]?.jsonPrimitive?.contentOrNull)
+        }.getOrDefault(Reply("", null, null))
     }
 
-    fun close() {
-        http.close()
+    protected fun parseArgs(raw: String): JsonObject =
+        if (raw.isBlank()) JsonObject(emptyMap())
+        else runCatching { json.parseToJsonElement(raw).jsonObject }.getOrDefault(JsonObject(emptyMap()))
+}
+
+// ---------- SSE + JSON helpers ----------
+
+/**
+ * Minimal SSE reader: `event:` / `data:` lines, blank line dispatches. Calls
+ * `onEvent(eventName, data)` per frame; returning false stops reading (used
+ * for OpenAI's `data: [DONE]`).
+ */
+private suspend fun readSse(channel: ByteReadChannel, onEvent: suspend (String, String) -> Boolean) {
+    var event = ""
+    val data = StringBuilder()
+    while (true) {
+        val line = channel.readUTF8Line()
+        if (line == null || line.isEmpty()) {
+            if (data.isNotEmpty() && !onEvent(event, data.toString())) return
+            event = ""
+            data.setLength(0)
+            if (line == null) return
+            continue
+        }
+        if (line.startsWith(":")) continue
+        val colon = line.indexOf(':')
+        val field = if (colon < 0) line else line.substring(0, colon)
+        val value = if (colon < 0) "" else line.substring(colon + 1).removePrefix(" ")
+        when (field) {
+            "event" -> event = value
+            "data" -> { if (data.isNotEmpty()) data.append('\n'); data.append(value) }
+        }
     }
+}
+
+private fun JsonObject.str(key: String): String = this[key]?.jsonPrimitive?.contentOrNull.orEmpty()
+private fun JsonObject.int(key: String): Int = this[key]?.jsonPrimitive?.intOrNull ?: 0
+private fun JsonObject.type(): String = str("type")
+private fun JsonObject.role(): String = str("role")
+private fun JsonObject.blocks(): List<JsonObject> = (this["content"] as? JsonArray)?.filterIsInstance<JsonObject>().orEmpty()
+private fun List<JsonElement>.textOf(): String =
+    filterIsInstance<JsonObject>().filter { it.type() == "text" }.joinToString("") { it.str("text") }
+
+/** tool_result content is a string in our log, but tolerate the array-of-text-blocks form. */
+private fun JsonObject.resultText(): String = when (val c = this["content"]) {
+    is JsonArray -> c.textOf()
+    is JsonPrimitive -> c.contentOrNull.orEmpty()
+    else -> ""
 }

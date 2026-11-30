@@ -429,12 +429,42 @@ exit 0. `--smoke` also unchanged (welcome line now shows "step 5" — only inten
 
 ### Step 6: Agent loop (tool_use → execute → continue)
 
-_tbd_
+Finished as part of the 2026-11-30 provider change below. `AgentLoop.kt` already had the turn loop; it gained `tool_use` JSONL entries, history seeded from the log, and a `Provider` parameter instead of the Anthropic client. Spec-named `--prompt` entrypoint added (`--agent-prompt` kept as alias).
 
-### Step 7: Second agent (Groq explorer) + `delegate`
+### Step 7: Second wire format + `delegate`
 
 _tbd_
 
 ### Step 8: read_history + safe buffer + planner
 
 _tbd_
+
+## 2026-11-30 — Spec change: two wire formats, `openai` default
+
+The spec moved from "Anthropic + Groq" to two wire formats (`openai` Chat Completions, `anthropic` Messages) with per-agent `TINYAGENT_*` resolution and `gpt-6-luna` as the default everywhere.
+
+**Shape.** `Provider` became a sealed class with `OpenAi` and `Anthropic` nested inside. The base class owns the Ktor client, the POST, and the SSE line reader; each subclass supplies `buildBody`, a `FlowCollector<Delta>.parse(channel)` extension, and `extractReply`. Kotlin's member extension functions (`HeadersBuilder.auth()`, `FlowCollector<Delta>.parse`) let each subclass `emit` straight into the outer `flow { }` without passing callbacks around. `Config.kt` holds two enums (`AgentKind`, `ProviderKind`) and an exhaustive `when` for the defaults table, so a third provider fails to compile until its defaults exist.
+
+**Neutral history.** The loop keeps Anthropic-shaped `{role, content:[blocks]}` objects. `OpenAi.toWire` splits a user message into one `role:"tool"` message per `tool_result` followed by the text, and folds an assistant's `tool_use` blocks into `tool_calls` with `arguments` as a JSON string. `Anthropic.toWire` only drops empty text blocks and thinking blocks. `historyFor(entries, agent)` rebuilds the list from the JSONL: `tool_result` entries after an assistant turn fold back into one user message, and a `tool_use` with no logged result gets a synthetic error result so a cancelled turn can't poison the next request.
+
+**OpenAI stream quirks.** Tool calls are keyed by `index`; only the first chunk carries `id` + `name`. `usage` arrives in a separate final chunk with empty `choices` after `finish_reason`, so `ToolUseStop`s and `Stop` are emitted at `[DONE]`, not when `finish_reason` appears. `finish_reason` maps to `end_turn` / `tool_use` / `max_tokens` so the loop stays provider-blind.
+
+**Smoke (real APIs, headless, scratch dir):**
+
+```
+A  --debug-prompt "hello"                        exit 0  "model": "gpt-6-luna", content "Hello! How can I help?"
+G  OPENAI_BASE_URL=…/v1/ --debug-prompt hello    exit 0  same shape
+H  env -u OPENAI_API_KEY --debug-prompt hi       exit 2  error: OPENAI_API_KEY not set (coder resolves to provider 'openai')
+   TINYAGENT_PROVIDER=foo                        exit 2  error: unknown provider 'foo' in TINYAGENT_PROVIDER
+S  --stream-prompt "count to five" (openai)      1, 2, 3, 4, 5 / [usage] input=9 output=16
+S  … anthropic / claude-haiku-5-5                1, 2, 3, 4, 5 / [usage] input=11 output=15
+B  --prompt "Create hello.txt …" (openai)        exit 0, write → read, turns=3 tool_calls=2, file = "hi"
+B  … anthropic / claude-haiku-5-5                exit 0, write → read, turns=3 tool_calls=2, file = "hi"
+R  --resume <openai session> on anthropic        exit 0, "I created `hello.txt` using the write tool, then checked it with the read tool."
+R  --resume <anthropic session> on openai        exit 0, "I created `hello.txt` and used the write and read tools."
+```
+
+Cross-provider resume works in both directions: Anthropic accepts `call_…` ids in `tool_use.id`, and OpenAI accepts `toolu_…` as `tool_call_id`.
+
+**LOC.** Kotlin sources 2708 → 2883 (+175). `Provider.kt` 332 → 446 with two wire formats; `Main.kt` 758 → 677 after deleting the dead step-3 `streamInTui` and the hand-parsed Anthropic reply.
+

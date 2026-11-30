@@ -6,6 +6,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.time.Instant
 
@@ -30,8 +32,10 @@ import java.time.Instant
 // turn loop.
 //
 // Per-turn state:
-// - `messages: MutableList<JsonElement>` — the running message history sent
-//   on every re-POST. Starts with {role:"user", content:[text]}.
+// - `messages: MutableList<JsonObject>` — the running provider-neutral
+//   (Anthropic-shaped) history sent on every re-POST. Seeded from the
+//   session log via [historyFor], then the new user turn is appended. The
+//   active `Provider` converts it to its own wire format.
 // - `assistantBlocks` — content blocks accumulated from the current stream
 //   (text, tool_use). Persisted as one assistant message entry + appended as
 //   a new assistant message to the running history.
@@ -78,16 +82,22 @@ private const val MAX_TURN_PAIRS = 10
  * the in-flight POST and the loop exits with CancellationException rethrown.
  */
 suspend fun runAgentLoop(
-    client: AnthropicClient,
+    provider: Provider,
+    config: AgentConfig,
     initialUserText: String,
-    tools: JsonArray,
     log: SessionLog,
     system: String? = null,
-    model: String = "claude-opus-4-5",
     onText: (String) -> Unit = {},
     onToolCall: (String, JsonObject) -> Unit = { _, _ -> },
     onToolDone: (String, String, Boolean) -> Unit = { _, _, _ -> },
 ): AgentResult {
+    val agent = config.agent.id
+    val tools = Tool.forAgent(config.agent)
+
+    // Prior turns come from the log (the source of truth), so `--resume`
+    // continues the conversation — on whichever provider is now active.
+    val messages: MutableList<JsonObject> = historyFor(readAllEntries(log.path), agent).toMutableList()
+
     // Persist the user turn immediately (step-4 discipline — the prompt is
     // on disk before we touch the wire).
     log.append(
@@ -95,19 +105,14 @@ suspend fun runAgentLoop(
             id = Ulid.generate(),
             ts = Instant.now().toString(),
             role = "user",
-            agent = log.meta.lastAgent,
+            agent = agent,
             content = listOf(textBlock(initialUserText)),
         )
     )
-
-    // Running messages array re-sent on every turn. Content is *blocks* so
-    // we can attach tool_use + tool_result blocks straight in.
-    val messages: MutableList<JsonElement> = mutableListOf(
-        buildJsonObject {
-            put("role", "user")
-            put("content", buildJsonArray { add(textBlock(initialUserText)) })
-        }
-    )
+    messages.add(buildJsonObject {
+        put("role", "user")
+        put("content", buildJsonArray { add(textBlock(initialUserText)) })
+    })
 
     var totalIn = 0
     var totalOut = 0
@@ -123,14 +128,15 @@ suspend fun runAgentLoop(
         val textAccum = StringBuilder()
         var turnInputTokens = 0
         var turnOutputTokens = 0
+        var turnCacheRead = 0
         var turnStopReason: String? = null
 
         try {
-            client.streamAgent(
-                messages = JsonArray(messages.toList()),
+            provider.stream(
+                messages = messages.toList(),
                 tools = tools,
                 system = system,
-                model = model,
+                model = config.model,
             ).collect { delta ->
                 when (delta) {
                     is Delta.TextDelta -> {
@@ -160,6 +166,7 @@ suspend fun runAgentLoop(
                     is Delta.Stop -> {
                         turnInputTokens = delta.inputTokens
                         turnOutputTokens = delta.outputTokens
+                        turnCacheRead = delta.cacheRead
                         turnStopReason = delta.reason
                     }
                     Delta.Ignore -> { /* skip */ }
@@ -175,9 +182,9 @@ suspend fun runAgentLoop(
                         id = Ulid.generate(),
                         ts = Instant.now().toString(),
                         role = "assistant",
-                        agent = log.meta.lastAgent,
+                        agent = agent,
                         content = assistantBlocks.toList(),
-                        usage = Usage(inTok = turnInputTokens, outTok = turnOutputTokens),
+                        usage = Usage(inTok = turnInputTokens, outTok = turnOutputTokens, cacheRead = turnCacheRead),
                         stopReason = "cancelled",
                     )
                 )
@@ -198,9 +205,9 @@ suspend fun runAgentLoop(
                 id = Ulid.generate(),
                 ts = Instant.now().toString(),
                 role = "assistant",
-                agent = log.meta.lastAgent,
+                agent = agent,
                 content = assistantBlocks.toList(),
-                usage = Usage(inTok = turnInputTokens, outTok = turnOutputTokens),
+                usage = Usage(inTok = turnInputTokens, outTok = turnOutputTokens, cacheRead = turnCacheRead),
                 stopReason = stopReason,
             )
         )
@@ -222,6 +229,16 @@ suspend fun runAgentLoop(
         val toolResultBlocks = mutableListOf<JsonElement>()
         for (tu in pendingToolUses) {
             toolCalls += 1
+            log.append(
+                Entry.ToolUse(
+                    id = Ulid.generate(),
+                    ts = Instant.now().toString(),
+                    callId = tu.callId,
+                    name = tu.name,
+                    input = tu.input,
+                    agent = agent,
+                )
+            )
             val result = runTool(tu.name, tu.input)
             val head = result.content.lineSequence().firstOrNull().orEmpty().take(200)
             onToolDone(tu.name, head, result.isError)
@@ -238,12 +255,7 @@ suspend fun runAgentLoop(
                 )
             )
 
-            toolResultBlocks.add(buildJsonObject {
-                put("type", "tool_result")
-                put("tool_use_id", tu.callId)
-                put("content", result.content)
-                if (result.isError) put("is_error", true)
-            })
+            toolResultBlocks.add(toolResultBlock(tu.callId, result.content, result.isError))
         }
 
         messages.add(buildJsonObject {
@@ -274,6 +286,58 @@ private fun flushTrailingText(acc: StringBuilder, blocks: MutableList<JsonElemen
         blocks.add(textBlock(acc.toString()))
         acc.clear()
     }
+}
+
+/**
+ * Rebuild the provider-neutral (Anthropic-shaped) message list for `agent`
+ * from the session log. `tool_result` entries following an assistant turn
+ * fold into one user message of `tool_result` blocks; a `tool_use` block
+ * with no logged result (turn cancelled mid-tool) gets a synthetic error
+ * result so both wire formats accept the history.
+ */
+fun historyFor(entries: List<Entry>, agent: String): List<JsonObject> {
+    val out = mutableListOf<JsonObject>()
+    var pending = emptyList<String>()          // tool_use ids awaiting results
+    val results = mutableListOf<JsonElement>()
+
+    fun flushResults() {
+        val have = results.mapNotNull { (it as JsonObject)["tool_use_id"]?.jsonPrimitive?.contentOrNull }.toSet()
+        for (id in pending) if (id !in have) results.add(toolResultBlock(id, "[cancelled before result]", true))
+        if (results.isNotEmpty()) out.add(buildJsonObject {
+            put("role", "user")
+            put("content", JsonArray(results.toList()))
+        })
+        results.clear()
+        pending = emptyList()
+    }
+
+    for (e in entries) when (e) {
+        is Entry.Message -> {
+            if (e.agent != agent) continue
+            flushResults()
+            out.add(buildJsonObject {
+                put("role", e.role)
+                put("content", JsonArray(e.content))
+            })
+            if (e.role == "assistant") {
+                pending = e.content.mapNotNull { b ->
+                    val o = b as? JsonObject ?: return@mapNotNull null
+                    if (o["type"]?.jsonPrimitive?.contentOrNull == "tool_use") o["id"]?.jsonPrimitive?.contentOrNull else null
+                }
+            }
+        }
+        is Entry.ToolResult -> if (e.callId in pending) results.add(toolResultBlock(e.callId, e.content, e.isError))
+        else -> Unit
+    }
+    flushResults()
+    return out
+}
+
+private fun toolResultBlock(callId: String, content: String, isError: Boolean): JsonObject = buildJsonObject {
+    put("type", "tool_result")
+    put("tool_use_id", callId)
+    put("content", content)
+    if (isError) put("is_error", true)
 }
 
 /** Summarize a tool input JSON as a short one-line string for stderr/TUI. */

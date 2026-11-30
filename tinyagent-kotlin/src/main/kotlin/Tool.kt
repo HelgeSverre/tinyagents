@@ -163,6 +163,13 @@ sealed class Tool {
             else -> null
         }
 
+        /** SPEC §Agents toolsets, restricted to the tools implemented so far. */
+        fun forAgent(agent: AgentKind): List<Tool> = when (agent) {
+            AgentKind.EXPLORER -> listOf(Bash, Grep, Read)
+            AgentKind.PLANNER -> listOf(Grep, Read)
+            AgentKind.CODER -> listOf(Bash, Grep, Read, Write)
+        }
+
         /** Full catalog as a JSON array — ready to drop into the request body. */
         fun catalogJson(): JsonElement = buildJsonArray {
             for (t in all) add(t.schema())

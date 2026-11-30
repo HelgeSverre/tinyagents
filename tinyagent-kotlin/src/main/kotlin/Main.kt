@@ -12,11 +12,27 @@ import kotlinx.coroutines.withContext
 import sun.misc.Signal
 import java.io.IOException
 import java.time.Instant
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlin.system.exitProcess
 
-private const val WELCOME = "[coder] tinyagent-kotlin · claude-opus-4-7 · step 6"
-private const val DEFAULT_AGENT = "coder"
-private const val DEFAULT_MODEL = "claude-opus-4-5"
+// Resolved once in `main` (SPEC §Providers → Resolution); every entrypoint
+// reads the agent's provider + model from here.
+private lateinit var configs: Map<AgentKind, AgentConfig>
+private val coder: AgentConfig get() = configs.getValue(AgentKind.CODER)
+
+private fun welcome(c: AgentConfig) = "[${c.agent.id}] tinyagent-kotlin · ${c.provider.id} · ${c.model} · step 6"
+
+/** Open the provider for `c`, mapping a missing key to the spec's exit 2. */
+private fun openOrExit(c: AgentConfig): Provider? = try {
+    Provider.open(c.provider)
+} catch (e: MissingKeyError) {
+    System.err.println("error: ${e.variable} not set (${c.agent.id} resolves to provider '${c.provider.id}')")
+    null
+}
 
 fun main(args: Array<String>) {
     // Step 5: `--tool-test <name> <json-args>` — invoke a single tool and
@@ -33,6 +49,23 @@ fun main(args: Array<String>) {
         }
         exitProcess(runToolTest(name, argsJson))
     }
+
+    // Unknown provider values are a startup error; keys are only read at the
+    // first request so `--resume` replay works without them.
+    configs = try {
+        AgentConfig.resolveAll()
+    } catch (e: UnknownProviderError) {
+        System.err.println("error: ${e.message}")
+        exitProcess(2)
+    }
+    val agentIdx = args.indexOf("--agent")
+    val agentKind: AgentKind = if (agentIdx >= 0) {
+        args.getOrNull(agentIdx + 1)?.let(AgentKind::parse) ?: run {
+            System.err.println("error: --agent requires one of explorer | planner | coder")
+            exitProcess(2)
+        }
+    } else AgentKind.CODER
+    val active = configs.getValue(agentKind)
 
     // Step 2: `--debug-prompt "<text>"` — non-streaming messages.create,
     // print raw JSON response to stderr, exit 0. Never touches the TUI.
@@ -58,17 +91,21 @@ fun main(args: Array<String>) {
         exitProcess(runStreamPrompt(prompt))
     }
 
-    // Step 6: `--agent-prompt "<text>"` — full agent loop (tools + tool_use
-    // → execute → loop). Streams assistant text to stdout; `[tool]` lines
-    // and final `[usage]` go to stderr. Writes a complete session JSONL.
-    val agentIdx = args.indexOf("--agent-prompt")
-    if (agentIdx >= 0) {
-        val prompt = args.getOrNull(agentIdx + 1)
+    // Step 6: `--prompt "<text>" [--agent <kind>]` — one headless turn
+    // through the full agent loop (SPEC §--prompt). `--agent-prompt` is the
+    // pre-spec spelling, kept as an alias.
+    val promptIdx = args.indexOfFirst { it == "--prompt" || it == "--agent-prompt" }
+    if (promptIdx >= 0) {
+        val prompt = args.getOrNull(promptIdx + 1)
         if (prompt == null) {
-            System.err.println("error: --agent-prompt requires a prompt argument")
+            System.err.println("error: ${args[promptIdx]} requires a prompt argument")
             exitProcess(2)
         }
-        exitProcess(runAgentPrompt(prompt))
+        // `--resume <id>|last` composes: the turn appends to that session,
+        // with its prior messages replayed into the request.
+        val resume = args.indexOf("--resume").takeIf { it >= 0 }?.let { args.getOrNull(it + 1) }
+            ?.let { if (it == "last") findLastSessionId() else it }
+        exitProcess(runAgentPrompt(prompt, active, resume))
     }
 
     // Step 4: `--resume <id>|last` — reopen an existing session, replay
@@ -128,13 +165,13 @@ fun main(args: Array<String>) {
     // JSONL without emitting a fresh `session_start`.
     val sessionLog: SessionLog = if (resolvedResumeId != null) {
         try {
-            SessionLog.resume(resolvedResumeId, pwd, DEFAULT_AGENT, DEFAULT_MODEL)
+            SessionLog.resume(resolvedResumeId, pwd, active.agent.id, active.model)
         } catch (e: Throwable) {
             System.err.println("error: failed to resume session '$resolvedResumeId': ${e.message}")
             exitProcess(1)
         }
     } else {
-        SessionLog.start(pwd, DEFAULT_AGENT, DEFAULT_MODEL)
+        SessionLog.start(pwd, active.agent.id, active.model)
     }
 
     // Install a second shutdown hook to persist the meta on any exit path.
@@ -147,19 +184,19 @@ fun main(args: Array<String>) {
         val (rows, cols) = Terminal.size()
         val tui = Tui(rows = rows, cols = cols)
         tui.status = tui.status.copy(
-            agent = sessionLog.meta.lastAgent,
-            model = sessionLog.meta.lastModel,
+            agent = active.agent.id,
+            model = active.model,
             tokensUsed = sessionLog.meta.tokens.outTok + sessionLog.meta.tokens.inTok,
         )
 
         // Welcome line into scrollback, then replay (if resuming), then footer.
-        Terminal.write(WELCOME + "\n")
+        Terminal.write(welcome(active) + "\n")
         if (resolvedResumeId != null) {
             replayIntoScrollback(tui, sessionLog.path)
         }
         tui.redrawFooter()
 
-        runBlocking { eventLoop(tui, sessionLog) }
+        runBlocking { eventLoop(tui, sessionLog, active) }
     } finally {
         Terminal.restore()
         try { sessionLog.close() } catch (_: Throwable) {}
@@ -189,7 +226,7 @@ private fun replayIntoScrollback(tui: Tui, path: java.nio.file.Path) {
     }
 }
 
-private suspend fun eventLoop(tui: Tui, session: SessionLog) = coroutineScope {
+private suspend fun eventLoop(tui: Tui, session: SessionLog, config: AgentConfig) = coroutineScope {
     val channel = Channel<Event>(capacity = Channel.UNLIMITED)
 
     // Producer: blocking read on System.in, running on the IO dispatcher so
@@ -198,8 +235,8 @@ private suspend fun eventLoop(tui: Tui, session: SessionLog) = coroutineScope {
         inputLoop(channel)
     }
 
-    // Lazily-constructed provider client — only created on first stream call.
-    var client: AnthropicClient? = null
+    // Lazily-opened provider — the key is only read on the first submit.
+    var client: Provider? = null
     // Handle to the currently-streaming Job (if any). Esc cancels it.
     var streamJob: Job? = null
 
@@ -235,13 +272,15 @@ private suspend fun eventLoop(tui: Tui, session: SessionLog) = coroutineScope {
                         // natural end_turn drives the next Enter. Note: the
                         // agent loop persists the user message itself.
                         if (streamJob?.isActive != true) {
-                            val apiKey = System.getenv("ANTHROPIC_API_KEY")
-                            if (apiKey.isNullOrBlank()) {
-                                tui.emitLine("[error] ANTHROPIC_API_KEY not set")
-                            } else {
-                                if (client == null) client = AnthropicClient(apiKey)
+                            val provider = client ?: try {
+                                Provider.open(config.provider).also { client = it }
+                            } catch (e: MissingKeyError) {
+                                tui.emitLine("[error] ${e.variable} not set")
+                                null
+                            }
+                            if (provider != null) {
                                 streamJob = launch {
-                                    agentInTui(tui, client!!, submitted, session)
+                                    agentInTui(tui, provider, config, submitted, session)
                                 }
                             }
                         }
@@ -251,8 +290,8 @@ private suspend fun eventLoop(tui: Tui, session: SessionLog) = coroutineScope {
                 }
                 Event.EscapeKey -> {
                     // Step 3: cancel the active stream Job, if any. The
-                    // CancellationException propagates up; `streamInTui`
-                    // resets status in its finally block.
+                    // CancellationException propagates up; `agentInTui`
+                    // resets status in its catch block.
                     streamJob?.cancel()
                 }
                 Event.Resize -> {
@@ -287,75 +326,6 @@ private suspend fun eventLoop(tui: Tui, session: SessionLog) = coroutineScope {
 }
 
 /**
- * Step 3 TUI streaming. Routes token chunks to `tui.appendChunk` and
- * updates the status line on start/stop/cancel. Cancellation is driven by
- * Esc → `streamJob.cancel()` on the outer scope; the `finally` here resets
- * state regardless of why we exit.
- *
- * Step 4: accumulate the emitted text and final usage, then append an
- * assistant `message` entry (stop_reason = the provider's final reason, or
- * "cancelled" if Esc ended the stream).
- */
-private suspend fun streamInTui(tui: Tui, client: AnthropicClient, prompt: String, session: SessionLog) {
-    tui.status = tui.status.copy(activity = "streaming")
-    tui.redrawFooter()
-    val accum = StringBuilder()
-    var inputTokens = 0
-    var outputTokens = 0
-    var stopReason: String? = null
-    var cancelled = false
-    try {
-        client.streamPrompt(prompt).collect { delta ->
-            when (delta) {
-                is Delta.TextDelta -> {
-                    tui.appendChunk(delta.text)
-                    accum.append(delta.text)
-                }
-                is Delta.Stop -> {
-                    inputTokens = delta.inputTokens
-                    outputTokens = delta.outputTokens
-                    stopReason = delta.reason
-                    tui.appendChunk("\n")
-                }
-                is Delta.Thinking -> { /* step 3: ignore */ }
-                is Delta.ToolUseStart -> { /* step 5+ */ }
-                is Delta.ToolUseDelta -> { /* step 5+ */ }
-                is Delta.ToolUseStop -> { /* step 6 — handled by AgentLoop, not this path */ }
-                Delta.Ignore -> { /* skip */ }
-            }
-        }
-    } catch (ce: CancellationException) {
-        cancelled = true
-        // Esc pressed. Surface an inline marker so the scrollback shows why
-        // the stream stopped mid-token.
-        tui.appendChunk("\n[cancelled]\n")
-        throw ce // rethrow so the Job ends in Cancelled state
-    } catch (e: ProviderHttpError) {
-        tui.appendChunk("\n[error] HTTP ${e.status}\n")
-    } catch (e: Throwable) {
-        tui.appendChunk("\n[error] ${e.message ?: e.javaClass.simpleName}\n")
-    } finally {
-        // Always append an assistant entry — including cancellations with
-        // partial text. That's what lets `--resume` replay the turn as it
-        // appeared on screen.
-        session.append(Entry.Message(
-            id = Ulid.generate(),
-            ts = Instant.now().toString(),
-            role = "assistant",
-            agent = session.meta.lastAgent,
-            content = listOf(textBlock(accum.toString())),
-            usage = Usage(inTok = inputTokens, outTok = outputTokens, cacheRead = 0),
-            stopReason = if (cancelled) "cancelled" else stopReason,
-        ))
-        tui.status = tui.status.copy(
-            activity = "idle",
-            tokensUsed = tui.status.tokensUsed + outputTokens,
-        )
-        tui.redrawFooter()
-    }
-}
-
-/**
  * Step 6 TUI agent loop. Runs [runAgentLoop] inside the existing streamJob
  * slot, so Esc cancels the outer turn loop + in-flight POST together. Tool
  * calls render as `  ∘ <name>(args…)` in scrollback, then the same line is
@@ -363,7 +333,8 @@ private suspend fun streamInTui(tui: Tui, client: AnthropicClient, prompt: Strin
  */
 private suspend fun agentInTui(
     tui: Tui,
-    client: AnthropicClient,
+    provider: Provider,
+    config: AgentConfig,
     prompt: String,
     session: SessionLog,
 ) {
@@ -371,11 +342,10 @@ private suspend fun agentInTui(
     tui.redrawFooter()
     try {
         val result = runAgentLoop(
-            client = client,
+            provider = provider,
+            config = config,
             initialUserText = prompt,
-            tools = Tool.catalogJson() as kotlinx.serialization.json.JsonArray,
             log = session,
-            model = DEFAULT_MODEL,
             onText = { tui.appendChunk(it) },
             onToolCall = { name, input ->
                 val summary = summarizeToolInput(input)
@@ -402,7 +372,7 @@ private suspend fun agentInTui(
         tui.redrawFooter()
         throw ce
     } catch (e: ProviderHttpError) {
-        tui.appendChunk("\n[error] HTTP ${e.status}\n")
+        tui.appendChunk("\n[error] ${e.message}\n")
         tui.status = tui.status.copy(activity = "idle")
         tui.redrawFooter()
     } catch (e: Throwable) {
@@ -447,49 +417,32 @@ private fun mapByte(b: Int): Event? = when (b) {
 }
 
 /**
- * Step 2 debug path. One-shot `messages.create` call; raw JSON to stderr.
- * Returns the exit code:
- *   0 — 2xx from provider
- *   1 — non-2xx or transport error
- *   2 — missing API key
+ * Step 2 debug path (SPEC §--debug-prompt). One non-streaming request to the
+ * coder's resolved provider/model, with the coder's tools; raw JSON to
+ * stderr. Exit codes: 0 — 2xx; 1 — non-2xx or transport error; 2 — missing key.
  *
- * Step 4: this path also opens a session log and persists a user+assistant
- * message pair so `--debug-prompt` runs show up in `jq` output.
+ * Also persists a user+assistant message pair so runs show up in `jq`.
  */
 private fun runDebugPrompt(prompt: String): Int {
-    val apiKey = System.getenv("ANTHROPIC_API_KEY")
-    if (apiKey.isNullOrBlank()) {
-        System.err.println("error: ANTHROPIC_API_KEY not set")
-        return 2
-    }
-    val client = AnthropicClient(apiKey)
-    val pwd = System.getProperty("user.dir") ?: "."
-    val session = SessionLog.start(pwd, DEFAULT_AGENT, DEFAULT_MODEL)
+    val provider = openOrExit(coder) ?: return 2
+    val session = SessionLog.start(System.getProperty("user.dir") ?: ".", coder.agent.id, coder.model)
     return try {
+        session.append(userEntry(coder, prompt))
+        val body = runBlocking {
+            provider.complete(listOf(userMessage(prompt)), Tool.forAgent(coder.agent), null, coder.model)
+        }
+        System.err.println(body)
+        val reply = provider.extractReply(body)
         session.append(Entry.Message(
             id = Ulid.generate(),
             ts = Instant.now().toString(),
-            role = "user",
-            agent = DEFAULT_AGENT,
-            content = listOf(textBlock(prompt)),
+            role = "assistant",
+            agent = coder.agent.id,
+            content = listOf(textBlock(reply.text)),
+            usage = reply.usage,
+            stopReason = reply.stopReason,
         ))
-        runBlocking {
-            val body = client.debugPrompt(prompt)
-            System.err.println(body)
-            // Decoded assistant text + usage out of the raw response, so
-            // the session log contains a replayable turn.
-            val (text, usage, stop) = extractAnthropicReply(body)
-            session.append(Entry.Message(
-                id = Ulid.generate(),
-                ts = Instant.now().toString(),
-                role = "assistant",
-                agent = DEFAULT_AGENT,
-                content = listOf(textBlock(text)),
-                usage = usage,
-                stopReason = stop,
-            ))
-            0
-        }
+        0
     } catch (e: ProviderHttpError) {
         System.err.println("error: HTTP ${e.status}")
         System.err.println(e.body)
@@ -498,123 +451,84 @@ private fun runDebugPrompt(prompt: String): Int {
         System.err.println("error: ${e.message ?: e.javaClass.simpleName}")
         1
     } finally {
-        client.close()
+        provider.close()
         session.close()
     }
 }
 
-/** Pull text + usage out of a non-streaming Anthropic JSON response. */
-private fun extractAnthropicReply(body: String): Triple<String, Usage?, String?> {
-    return try {
-        val root = kotlinx.serialization.json.Json.parseToJsonElement(body)
-            .let { it as kotlinx.serialization.json.JsonObject }
-        val contentArr = root["content"] as? kotlinx.serialization.json.JsonArray
-        val sb = StringBuilder()
-        contentArr?.forEach { block ->
-            val obj = block as? kotlinx.serialization.json.JsonObject ?: return@forEach
-            val type = obj["type"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
-            if (type == "text") {
-                val t = obj["text"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content } ?: ""
-                sb.append(t)
-            }
-        }
-        val usageObj = root["usage"] as? kotlinx.serialization.json.JsonObject
-        val usage = usageObj?.let {
-            Usage(
-                inTok = (it["input_tokens"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toIntOrNull() ?: 0,
-                outTok = (it["output_tokens"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toIntOrNull() ?: 0,
-                cacheRead = (it["cache_read_input_tokens"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toIntOrNull() ?: 0,
-            )
-        }
-        val stop = (root["stop_reason"] as? kotlinx.serialization.json.JsonPrimitive)?.content
-        Triple(sb.toString(), usage, stop)
-    } catch (_: Throwable) {
-        Triple("", null, null)
-    }
+private fun userMessage(text: String): JsonObject = buildJsonObject {
+    put("role", "user")
+    put("content", buildJsonArray { add(textBlock(text)) })
 }
+
+private fun userEntry(c: AgentConfig, text: String) = Entry.Message(
+    id = Ulid.generate(),
+    ts = Instant.now().toString(),
+    role = "user",
+    agent = c.agent.id,
+    content = listOf(textBlock(text)),
+)
 
 /**
  * Step 3 headless stream path. Print `[user] <prompt>` to stdout, then
- * stream text deltas to stdout (flushed per chunk), then `[usage]` to
- * stderr. Exit codes mirror `--debug-prompt`:
- *   0 — stream finished cleanly
- *   1 — non-2xx or transport error
- *   2 — missing API key
- *
- * Step 4: this path also opens a session log and persists a user+assistant
- * message pair so `--stream-prompt` runs show up in `jq` output.
+ * stream text deltas (flushed per chunk) from the coder's provider, then
+ * `[usage] input=N output=M` on stderr. No tools. Exit codes mirror
+ * `--debug-prompt`.
  */
 private fun runStreamPrompt(prompt: String): Int {
-    val apiKey = System.getenv("ANTHROPIC_API_KEY")
-    if (apiKey.isNullOrBlank()) {
-        System.err.println("error: ANTHROPIC_API_KEY not set")
-        return 2
-    }
+    val provider = openOrExit(coder) ?: return 2
     println("[user] $prompt")
     System.out.flush()
 
-    val client = AnthropicClient(apiKey)
-    val pwd = System.getProperty("user.dir") ?: "."
-    val session = SessionLog.start(pwd, DEFAULT_AGENT, DEFAULT_MODEL)
+    val session = SessionLog.start(System.getProperty("user.dir") ?: ".", coder.agent.id, coder.model)
     val accum = StringBuilder()
-    var inputTokens = 0
-    var outputTokens = 0
-    var stopReason: String? = null
+    var stop: Delta.Stop? = null
     return try {
-        session.append(Entry.Message(
-            id = Ulid.generate(),
-            ts = Instant.now().toString(),
-            role = "user",
-            agent = DEFAULT_AGENT,
-            content = listOf(textBlock(prompt)),
-        ))
+        session.append(userEntry(coder, prompt))
         runBlocking {
-            client.streamPrompt(prompt).collect { delta ->
+            provider.stream(listOf(userMessage(prompt)), emptyList(), null, coder.model).collect { delta ->
                 when (delta) {
                     is Delta.TextDelta -> {
                         System.out.print(delta.text)
                         System.out.flush()
                         accum.append(delta.text)
                     }
-                    is Delta.Stop -> {
-                        inputTokens = delta.inputTokens
-                        outputTokens = delta.outputTokens
-                        stopReason = delta.reason
-                    }
+                    is Delta.Stop -> stop = delta
                     else -> { /* headless path only cares about text + stop */ }
                 }
             }
         }
         System.out.println()
         System.out.flush()
-        System.err.println("[usage] input=$inputTokens output=$outputTokens")
+        val s = stop
+        System.err.println("[usage] input=${s?.inputTokens ?: 0} output=${s?.outputTokens ?: 0}")
         session.append(Entry.Message(
             id = Ulid.generate(),
             ts = Instant.now().toString(),
             role = "assistant",
-            agent = DEFAULT_AGENT,
+            agent = coder.agent.id,
             content = listOf(textBlock(accum.toString())),
-            usage = Usage(inTok = inputTokens, outTok = outputTokens),
-            stopReason = stopReason,
+            usage = Usage(s?.inputTokens ?: 0, s?.outputTokens ?: 0, s?.cacheRead ?: 0),
+            stopReason = s?.reason,
         ))
         0
     } catch (e: ProviderHttpError) {
         System.out.println()
-        System.err.println("error: HTTP ${e.status}")
-        System.err.println(e.body)
+        System.err.println("error: ${e.message}")
         1
     } catch (e: Throwable) {
         System.out.println()
         System.err.println("error: ${e.message ?: e.javaClass.simpleName}")
         1
     } finally {
-        client.close()
+        provider.close()
         session.close()
     }
 }
 
 /**
- * Step 6 headless agent-prompt path. Runs the full tool-calling loop:
+ * Step 6 headless turn (SPEC §--prompt). Prints `session: <path>` to stderr,
+ * then runs the full tool-calling loop:
  *   - Streams assistant text to stdout.
  *   - Emits `[tool] <name> <summary>` to stderr when a tool_use completes,
  *     `[tool] <name> → <head>` (or `→! <head>` on error) when it returns.
@@ -626,24 +540,25 @@ private fun runStreamPrompt(prompt: String): Int {
  *   1 — provider error, safety-bound abort, or other throwable
  *   2 — missing API key
  */
-private fun runAgentPrompt(prompt: String): Int {
-    val apiKey = System.getenv("ANTHROPIC_API_KEY")
-    if (apiKey.isNullOrBlank()) {
-        System.err.println("error: ANTHROPIC_API_KEY not set")
-        return 2
-    }
-
-    val client = AnthropicClient(apiKey)
+private fun runAgentPrompt(prompt: String, config: AgentConfig, resumeId: String? = null): Int {
+    val provider = openOrExit(config) ?: return 2
     val pwd = System.getProperty("user.dir") ?: "."
-    val session = SessionLog.start(pwd, DEFAULT_AGENT, DEFAULT_MODEL)
+    val session = try {
+        if (resumeId != null) SessionLog.resume(resumeId, pwd, config.agent.id, config.model)
+        else SessionLog.start(pwd, config.agent.id, config.model)
+    } catch (e: Throwable) {
+        System.err.println("error: failed to open session: ${e.message}")
+        provider.close()
+        return 1
+    }
+    System.err.println("session: ${session.path}")
     return try {
         val result = runBlocking {
             runAgentLoop(
-                client = client,
+                provider = provider,
+                config = config,
                 initialUserText = prompt,
-                tools = Tool.catalogJson() as kotlinx.serialization.json.JsonArray,
                 log = session,
-                model = DEFAULT_MODEL,
                 onText = {
                     System.out.print(it)
                     System.out.flush()
@@ -663,23 +578,27 @@ private fun runAgentPrompt(prompt: String): Int {
         System.err.println(
             "[usage] input=${result.usageIn} output=${result.usageOut} turns=${result.turns} tool_calls=${result.toolCalls}"
         )
-        if (result.stopReason == "max_turns") {
-            System.err.println("[error] max turn-pairs exceeded (${result.turns})")
-            1
-        } else {
-            0
+        when (result.stopReason) {
+            "end_turn" -> 0
+            "max_turns" -> {
+                System.err.println("[error] max turn-pairs exceeded (${result.turns})")
+                1
+            }
+            else -> {
+                System.err.println("[error] turn ended with stop_reason=${result.stopReason}")
+                1
+            }
         }
     } catch (e: ProviderHttpError) {
         System.out.println()
-        System.err.println("error: HTTP ${e.status}")
-        System.err.println(e.body)
+        System.err.println("error: ${e.message}")
         1
     } catch (e: Throwable) {
         System.out.println()
         System.err.println("error: ${e.message ?: e.javaClass.simpleName}")
         1
     } finally {
-        client.close()
+        provider.close()
         session.close()
     }
 }
@@ -721,7 +640,7 @@ private fun runSmoke() {
     val tui = Tui(rows = 24, cols = 80, status = Status(activity = "idle"))
     // In smoke mode we don't want cursor escape sequences polluting piped
     // output too badly, but we do want to prove the render path runs.
-    println(WELCOME)
+    println(welcome(coder))
     println("smoke: footer render OK — agent=${tui.status.agent} model=${tui.status.model}")
     println("smoke: input-buffer empty, hints shown, clean exit")
 }
@@ -737,7 +656,7 @@ private fun runResumeSmoke(id: String): Int {
         System.err.println("error: no session log at $path")
         return 1
     }
-    println(WELCOME)
+    println(welcome(coder))
     println("smoke: resume id=$id")
     val entries = readAllEntries(path)
     for (entry in entries) {

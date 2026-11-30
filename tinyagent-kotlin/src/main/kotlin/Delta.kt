@@ -13,9 +13,10 @@
 //     | Thinking(text)
 //     | Stop(reason)
 //
-// Step 3 only exercises `TextDelta` + `Stop` on the happy path; step 6 adds
-// `ToolUseStop` with the decoded input JsonObject so the agent loop can
-// execute the tool without having to reassemble partial JSON itself.
+// Both wire formats (openai Chat Completions, anthropic Messages) produce
+// this same flow. `ToolUseStop` carries the decoded input JsonObject so the
+// agent loop never reassembles partial JSON; `Stop.reason` is normalized to
+// the Anthropic vocabulary (`end_turn` / `tool_use` / `max_tokens`).
 sealed class Delta {
     data class TextDelta(val text: String) : Delta()
     data class ToolUseStart(val callId: String, val name: String) : Delta()
@@ -30,6 +31,7 @@ sealed class Delta {
         val reason: String?,
         val inputTokens: Int,
         val outputTokens: Int,
+        val cacheRead: Int = 0,
     ) : Delta()
     // Unrecognized SSE frame — emitted so the consumer can tally/skip without
     // the parser silently swallowing data. Nothing in step 3 inspects it.
