@@ -35,13 +35,19 @@ let truncate (maxBytes: int) (maxLines: int) (s: string) : ToolResult =
             + (String.concat "\n" tail)
         { Content = body; IsError = false; Truncated = true; OriginalBytes = origBytes }
 
+// What a running tool may use besides its input: a sink for streamed output
+// lines (bash) and the turn's cancellation (SIGINT kills the bash process tree).
+type ToolIo = {
+    Emit: string -> unit
+    Cancel: System.Threading.CancellationToken
+}
+
 // A Tool is: name + description + JSON schema + a run that returns a ToolResult.
-// The run function also gets a callback for streaming output (used by bash).
 type Tool = {
     Name: string
     Description: string
     InputSchema: JsonElement
-    Run: JsonElement -> (string -> unit) -> ToolResult
+    Run: JsonElement -> ToolIo -> ToolResult
 }
 
 // Helper: minimal JSON schema builder.

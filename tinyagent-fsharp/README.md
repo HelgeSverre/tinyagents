@@ -4,14 +4,14 @@ F# / .NET 10 implementation of [tinyagent](../SPECIFICATION.md) — a minimal, s
 
 ## Status
 
-Steps 1–8 complete. All seven tools wired; delegate/explorer/planner flows exercised end-to-end.
+Steps 1–8 complete and conforming to the 2026-11-30 spec revision (plain line REPL, derived session metadata, request repair rules, platform notes). All seven tools wired; delegate/explorer/planner flows exercised end-to-end on both wire formats.
 
 | Step                                       | Status                                                                                       |
 | ------------------------------------------ | -------------------------------------------------------------------------------------------- |
-| 1. Hello TUI                               | done                                                                                         |
+| 1. Hello REPL                              | done — plain line REPL, status line per turn, Ctrl-D / `/exit` exits                         |
 | 2. Provider client (non-streaming)         | done — `--debug-prompt "…"` against the coder's provider (default `openai` / `gpt-6-luna`)   |
 | 3. Streaming (OpenAI + Anthropic)          | done — tokens appear inline                                                                  |
-| 4. JSONL session log                       | done — `~/.tinyagent/sessions/<ulid>.jsonl` + `.meta.json`, `--resume <id>`, `--resume last` |
+| 4. JSONL session log                       | done — `~/.tinyagent/sessions/<ulid>.jsonl` only (no `.meta.json`), `--resume <id\|last>`    |
 | 5. Tools (`read`, `write`, `bash`, `grep`) | done — bash streams lines, grep prefers `rg` and falls back to `grep -R`                     |
 | 6. Agent loop                              | done — tool_use → execute → tool_result → re-stream                                          |
 | 7. Second wire format + `delegate`         | done — per-agent provider/model resolution; mixed providers in one session                   |
@@ -41,13 +41,13 @@ Two wire formats, per the root spec: `openai` (Chat Completions SSE at `{OPENAI_
 | --------------------------------------------------- | ------------------------------------------ |
 | `TINYAGENT_<AGENT>_PROVIDER` → `TINYAGENT_PROVIDER` | `openai`                                   |
 | `TINYAGENT_<AGENT>_MODEL` → `TINYAGENT_MODEL`       | provider default (below)                   |
-| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`               | read at the first request to that provider |
+| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`               | checked before the first turn, for every provider any agent resolves to (exit 2, nothing written) |
 | `OPENAI_BASE_URL`                                   | `https://api.openai.com/v1`                |
 | `ANTHROPIC_BASE_URL`                                | `https://api.anthropic.com`                |
 | `OPENAI_REASONING_EFFORT`                           | `none`; set empty to omit the field        |
 | `TINYAGENT_CONTEXT_WINDOW`                          | `1000000` (safe buffer = 30%)              |
 
-`<AGENT>` is `EXPLORER`, `PLANNER` or `CODER`. Provider defaults: `openai` → `gpt-6-luna` for all three; `anthropic` → `claude-haiku-5-5` (explorer), `claude-opus-5-5` (planner, coder).
+An empty variable counts as unset (except `OPENAI_REASONING_EFFORT`). `<AGENT>` is `EXPLORER`, `PLANNER` or `CODER`. Provider defaults: `openai` → `gpt-6-luna` for all three; `anthropic` → `claude-haiku-5-5` (explorer), `claude-opus-5-5` (planner, coder).
 
 ## Flags
 
@@ -56,17 +56,27 @@ Two wire formats, per the root spec: `openai` (Chat Completions SSE at `{OPENAI_
 | `--agent {explorer\|planner\|coder}` | Starting agent (default: coder)                                         |
 | `--resume <id>` or `--resume last`   | Reopen an existing session                                              |
 | `--debug-prompt "<text>"`            | One non-streaming request (with tools) to the coder's provider; raw JSON to stderr. Exit 0 / 1 HTTP or transport error / 2 missing key |
-| `--prompt "<text>"`                  | Headless single turn through the full loop; prints `session: <path>` to stderr. Exit 0 on `end_turn` / 1 provider error / 2 missing key |
-| `--no-tui`                           | Plain stdout, no footer. Without `--prompt` there is no input, so it exits after setup |
-| `--context-window <n>`               | Override `TINYAGENT_CONTEXT_WINDOW`                                     |
+| `--prompt "<text>"`                  | Headless single turn through the full loop; prints `session: <path>` to stderr. Exit 0 on `end_turn` / 1 any other ending (provider error, `max_tokens`, `loop_cap`, SIGINT) / 2 missing key |
+| `--resume <id\|last> --prompt "<text>"` | Append one headless turn to an existing session (any provider)       |
+| `--context-window <n>`               | Override `TINYAGENT_CONTEXT_WINDOW` (track-local debugging aid)         |
+| `--help`                             | Usage                                                                   |
 
-Slash commands inside the TUI: `/coder`, `/planner`, `/explorer`, `/quit`.
+Unknown flags, a bad `--agent`, an unknown provider and a missing session exit 2.
+
+## Interactive REPL
+
+Plain line-based: a dim status line (`cwd · agent · model · used/budget`) is printed before each `> ` prompt, input is read with the kernel's canonical line discipline, replies and tool calls stream inline (`⊙ bash(ls)`, `∘ delegate(explorer, "…")`, bash output indented, `→` result summary). No raw mode, no alternate screen, no cursor movement. Color only when stdout is a TTY and `NO_COLOR` is unset or empty.
+
+- Commands: `/coder`, `/planner`, `/explorer` switch agent; `/exit`, `/quit` or Ctrl-D quit.
+- Ctrl-C (SIGINT) while a request or tool runs cancels it (the bash process tree is killed) and returns to the prompt; at the idle prompt it exits 0.
+- Works with piped stdin: `printf 'say hi\n' | tinyagent-fsharp`.
 
 ## Layout
 
 ```
 src/tinyagent/
   Common.fs                # Ulid, Time, Paths, Git
+  Term.fs                  # fd-level stdout/stderr/stdin, color gate, status line
   Resources.fs             # embedded prompt reader
   Providers/
     Json.fs                # JsonElement helpers (no DU JSON dep)
@@ -77,7 +87,6 @@ src/tinyagent/
     Provider.fs            # Format → stream/complete dispatch
   Session/
     Log.fs                 # append-only JSONL writer + reader, Entry DU
-    Meta.fs                # sibling .meta.json
   Tools/
     Types.fs, Registry.fs
     Read.fs, Write.fs, Bash.fs, Grep.fs
@@ -86,9 +95,8 @@ src/tinyagent/
     Delegate.fs            # dispatcher placeholder — loop intercepts `delegate`
   Agents/
     Spec.fs                # AgentKind, AgentSpec, prompt templating
-    Loop.fs                # stream → tool_use → execute → loop
-  Tui.fs                   # inline scrollback + fixed 4-line footer
-  App.fs                   # arg parsing, session setup, input + sub-agent dispatch
+    Loop.fs                # request rebuild + repair, stream → tools → loop, 50-trip cap
+  App.fs                   # arg parsing, sessions, REPL, SIGINT, delegate dispatch
   Program.fs               # entrypoint
 ```
 
@@ -111,18 +119,16 @@ TINYAGENT_EXPLORER_PROVIDER=anthropic ta \
 # Step 8: read_history / safe buffer
 ta --resume last --context-window 20000 \
   --prompt "call read_history {offset:0, query:'turn 5'} and tell me the first match"
+
+# Plain REPL on piped stdin (no escape sequences when piped)
+printf 'say hi\n' | ta
 ```
 
 ## Notable deviations from SPEC
 
-- **No FSharp.SystemTextJson.** The package created a hard-to-diagnose conflict with the `Tinyagent` namespace; we work directly with `JsonElement` and `Utf8JsonWriter`. This actually keeps dependencies at zero.
-- **SSE reader is hand-rolled** (57 LOC). `System.Net.ServerSentEvents` in .NET 10 BCL would also work, but the hand-rolled parser already fit the Delta DU pattern cleanly.
-- **PublishAot=true** fails on macOS arm64 because the AOT link step wants `libssl` (homebrew OpenSSL path not in linker defaults). `PublishSingleFile=true` works and produces a 78 MB self-contained binary.
-- **Push, not pull, for provider deltas.** `Provider.stream` takes a `Delta -> unit` sink and returns a `Task`, instead of the spec sketch's `AsyncIter<Delta>`. The loop consumed deltas one at a time anyway, and without the hand-written `IAsyncEnumerator`s the two clients plus shared plumbing (`Wire`, `Provider`) come to 495 lines against the old Anthropic + Groq pair's 554, while adding usage, base URLs and error-body parsing.
-- **Unpaired tool calls are repaired on the way out.** Before a request, tool results whose call fell out of the safe buffer are dropped, and a call with no recorded result (crash or cancel mid-turn) gets a stub `(no result recorded)` error result. Both wire formats 400 otherwise, which would make such a session unresumable.
-- **Startup config errors exit 2** (unknown provider value, bad `--agent`); the spec says "startup error" without a code.
-- **`max_tokens` / `max_completion_tokens` is 32000** for both formats.
-- **`.meta.json` cache** is still written on exit. It is rebuilt from the log and never read for anything the log can't answer (the spec permits this).
-- **Per-agent conversation filter.** Sub-agents (explorer/planner) write their messages with `agent` tag; the coder's stream is reconstructed only from entries whose `agent == "coder"` plus its `tool_result`s. This keeps the Anthropic `tool_use` → `tool_result` pairing intact after delegation.
+- **Push, not pull, for provider deltas.** `Provider.stream` takes a `Delta -> unit` sink and returns a `Task`, instead of the spec sketch's `AsyncIter<Delta>`. An idiom choice; the loop consumes deltas one at a time either way.
+- **No process group.** .NET cannot `setpgid` a child, so timeout and cancel use `Process.Kill(entireProcessTree: true)` (descendant walk, SIGKILL straight away, no SIGTERM grace). The spec names this as acceptable. A descendant that re-parents itself (daemonises) escapes it.
+- **bash stdin is a closed pipe, not `/dev/null`.** `ProcessStartInfo` can't point stdin at a file, so stdin is redirected and closed at once; reads see EOF just as with `/dev/null`.
+- **PublishAot=true** fails on macOS arm64 because the AOT link step wants `libssl`. `PublishSingleFile=true` works and produces a ~78 MB self-contained binary.
 
 See `JOURNAL.md` for implementation notes.

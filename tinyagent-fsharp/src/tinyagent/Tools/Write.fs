@@ -16,7 +16,7 @@ let schema =
       "required": ["path", "content"]
     }"""
 
-let run (input: System.Text.Json.JsonElement) (_emit: string -> unit) : ToolResult =
+let run (input: System.Text.Json.JsonElement) (_io: ToolIo) : ToolResult =
     match getString input "path", getString input "content" with
     | Some path, Some content ->
         try

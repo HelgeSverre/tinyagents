@@ -51,9 +51,13 @@ type Request = {
     System: string
     Turns: Turn[]
     Tools: ToolSpec[]
+    MaxTokens: int
 }
 
+// Output budgets: agent turns, and the non-streaming --debug-prompt request
+// (Anthropic rejects large max_tokens without streaming).
 let maxOutputTokens = 32000
+let debugMaxOutputTokens = 1024
 
 // Raised at the first request for a provider whose key is unset.
 exception MissingKey of variable: string
@@ -63,14 +67,19 @@ let env (name: string) : string option =
     | null | "" -> None
     | v -> Some v
 
+let keyVar = function
+    | OpenAI    -> "OPENAI_API_KEY"
+    | Anthropic -> "ANTHROPIC_API_KEY"
+
 let apiKey (fmt: Format) : string =
-    let var =
-        match fmt with
-        | OpenAI    -> "OPENAI_API_KEY"
-        | Anthropic -> "ANTHROPIC_API_KEY"
-    match env var with
+    match env (keyVar fmt) with
     | Some k -> k
-    | None -> raise (MissingKey var)
+    | None -> raise (MissingKey (keyVar fmt))
+
+// Up-front check before anything is written: the first unset key among the
+// given formats, if any.
+let missingKey (formats: Format seq) : string option =
+    formats |> Seq.distinct |> Seq.map keyVar |> Seq.tryFind (env >> Option.isNone)
 
 let endpoint (fmt: Format) : string =
     let var, fallback, path =

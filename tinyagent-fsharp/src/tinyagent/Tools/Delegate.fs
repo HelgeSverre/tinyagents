@@ -26,7 +26,7 @@ let tool =
         Name = "delegate"
         Description = "Run a sub-agent (explorer or planner) serially; returns its final text as the tool result."
         InputSchema = schema
-        Run = fun _input _emit -> fail "delegate: must be intercepted by agent loop"
+        Run = fun _input _io -> fail "delegate: must be intercepted by agent loop"
     }
 
 // Helper used by the dispatch hook.

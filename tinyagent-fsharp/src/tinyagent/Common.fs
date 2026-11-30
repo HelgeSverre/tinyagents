@@ -62,12 +62,12 @@ module Ulid =
 
 module Time =
     let nowIso () : string =
-        DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+        DateTimeOffset.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", Globalization.CultureInfo.InvariantCulture)
 
 module Paths =
     let home =
         let h = Environment.GetEnvironmentVariable "HOME"
-        if String.IsNullOrEmpty h then Environment.CurrentDirectory else h
+        if String.IsNullOrEmpty h then Environment.GetFolderPath Environment.SpecialFolder.UserProfile else h
 
     let tinyagentDir =
         Path.Combine(home, ".tinyagent")
@@ -75,14 +75,17 @@ module Paths =
     let sessionsDir =
         Path.Combine(tinyagentDir, "sessions")
 
+    // Sessions hold tool output: owner-only (0700).
     let ensureSessionsDir () =
-        Directory.CreateDirectory sessionsDir |> ignore
+        let ownerOnly = UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+        if OperatingSystem.IsWindows() then Directory.CreateDirectory sessionsDir |> ignore
+        else
+            Directory.CreateDirectory(tinyagentDir, ownerOnly) |> ignore
+            Directory.CreateDirectory(sessionsDir, ownerOnly) |> ignore
+            File.SetUnixFileMode(sessionsDir, ownerOnly)
 
     let sessionJsonl (id: string) =
         Path.Combine(sessionsDir, id + ".jsonl")
-
-    let sessionMeta (id: string) =
-        Path.Combine(sessionsDir, id + ".meta.json")
 
     let sessionTasksDir (id: string) =
         Path.Combine(sessionsDir, id)

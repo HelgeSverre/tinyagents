@@ -132,7 +132,7 @@ let createTool (sessionId: string) : Tool =
         Name = "task_create"
         Description = "Create a new task list. Archives any prior active list for this session."
         InputSchema = createSchema
-        Run = fun input _emit ->
+        Run = fun input _io ->
             match getString input "title" with
             | None -> fail "task_create: missing 'title'"
             | Some title ->
@@ -174,7 +174,7 @@ let updateTool (sessionId: string) : Tool =
         Name = "task_update"
         Description = "Update a task item's status and/or text."
         InputSchema = updateSchema
-        Run = fun input _emit ->
+        Run = fun input _io ->
             match getString input "id" with
             | None -> fail "task_update: missing 'id'"
             | Some id ->
@@ -211,7 +211,7 @@ let listTool (sessionId: string) : Tool =
         Name = "task_list"
         Description = "Return the active task list as markdown. '(none)' if none."
         InputSchema = listSchema
-        Run = fun _input _emit ->
+        Run = fun _input _io ->
             match getActive sessionId with
             | None -> ok "(no active task list)"
             | Some t -> ok (renderActive t)
@@ -225,7 +225,7 @@ let getActiveTool (sessionId: string) : Tool =
         Name = "task_get_active"
         Description = "Return the active task list as a structured JSON object."
         InputSchema = getActiveSchema
-        Run = fun _input _emit ->
+        Run = fun _input _io ->
             match getActive sessionId with
             | None -> ok "null"
             | Some t -> ok (taskToJson t)

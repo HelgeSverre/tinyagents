@@ -47,10 +47,11 @@ let private writeMessage (w: Utf8JsonWriter) (turn: Turn) =
                 w.WriteEndObject()
                 w.WriteEndObject()
             w.WriteEndArray()
-    | ToolOutput (cid, content, _) ->
+    | ToolOutput (cid, content, isError) ->
+        // Chat Completions has no error flag on tool results.
         w.WriteString("role", "tool")
         w.WriteString("tool_call_id", cid)
-        w.WriteString("content", content)
+        w.WriteString("content", if isError then "Error: " + content else content)
     w.WriteEndObject()
 
 let buildBody (req: Request) (stream: bool) : string =
@@ -63,7 +64,7 @@ let buildBody (req: Request) (stream: bool) : string =
             w.WriteStartObject()
             w.WriteBoolean("include_usage", true)
             w.WriteEndObject()
-        w.WriteNumber("max_completion_tokens", maxOutputTokens)
+        w.WriteNumber("max_completion_tokens", req.MaxTokens)
         reasoningEffort () |> Option.iter (fun e -> w.WriteString("reasoning_effort", e))
         w.WritePropertyName "messages"
         w.WriteStartArray()

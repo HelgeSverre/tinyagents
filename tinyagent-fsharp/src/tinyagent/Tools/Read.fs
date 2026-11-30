@@ -29,7 +29,7 @@ let schema =
       "required": ["path"]
     }"""
 
-let run (input: System.Text.Json.JsonElement) (_emit: string -> unit) : ToolResult =
+let run (input: System.Text.Json.JsonElement) (_io: ToolIo) : ToolResult =
     match getString input "path" with
     | None -> fail "read: missing 'path'"
     | Some path ->

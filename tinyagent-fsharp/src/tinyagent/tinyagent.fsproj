@@ -17,11 +17,11 @@
   <ItemGroup>
     <!-- Compile order matters: leaves first, roots last. -->
     <Compile Include="Common.fs" />
+    <Compile Include="Term.fs" />
     <Compile Include="Resources.fs" />
     <Compile Include="Providers/Json.fs" />
     <Compile Include="Providers/Sse.fs" />
     <Compile Include="Session/Log.fs" />
-    <Compile Include="Session/Meta.fs" />
     <Compile Include="Providers/Wire.fs" />
     <Compile Include="Providers/Anthropic.fs" />
     <Compile Include="Providers/OpenAI.fs" />
@@ -35,7 +35,6 @@
     <Compile Include="Tools/ReadHistory.fs" />
     <Compile Include="Tools/Registry.fs" />
     <Compile Include="Agents/Spec.fs" />
-    <Compile Include="Tui.fs" />
     <Compile Include="Agents/Loop.fs" />
     <Compile Include="Tools/Delegate.fs" />
     <Compile Include="App.fs" />

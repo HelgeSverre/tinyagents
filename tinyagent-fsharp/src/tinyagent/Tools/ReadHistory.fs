@@ -62,12 +62,12 @@ let private entryPreview (e: Log.Entry) : string =
         let iStr = elementToString input
         let iStr = if iStr.Length > 120 then iStr.Substring(0, 120) + "…" else iStr
         sprintf "tool_use %s(%s) call=%s" name iStr callId
-    | Log.ToolResult (_, _, callId, isErr, content, _, _) ->
+    | Log.ToolResult (_, _, callId, isErr, content, _, _, _) ->
         let c = if content.Length > 200 then content.Substring(0, 200) + "…" else content
         sprintf "tool_result %s call=%s %s" (if isErr then "ERR" else "ok") callId c
-    | Log.DelegateStart (_, _, fromA, toA, brief) ->
+    | Log.DelegateStart (_, _, fromA, toA, _, brief) ->
         sprintf "delegate_start %s→%s brief=%s" fromA toA brief
-    | Log.DelegateEnd (_, _, pcid, summary) ->
+    | Log.DelegateEnd (_, _, _, _, pcid, summary) ->
         let s = if summary.Length > 200 then summary.Substring(0, 200) + "…" else summary
         sprintf "delegate_end parent=%s %s" pcid s
 
@@ -96,6 +96,7 @@ let buildManifest (entries: Log.Entry[]) (keptStartIdx: int) : Manifest =
             match e with
             | Log.Message (_, _, _, a, _, _, _) -> Some a
             | Log.ToolUse (_, _, _, _, _, a) -> Some a
+            | Log.ToolResult (_, _, _, _, _, _, _, a) -> Some a
             | _ -> None)
         |> Array.countBy id
         |> Map.ofArray
@@ -129,7 +130,7 @@ let buildTool (sessionId: string) : Tool =
         Name = "read_history"
         Description = "Fetch rendered previews of older session entries. Use expand_index for full entry JSON."
         InputSchema = schema
-        Run = fun input _emit ->
+        Run = fun input _io ->
             let path = Paths.sessionJsonl sessionId
             let entries = Log.readAll path
             let offset = getInt input "offset" |> Option.defaultValue 0

@@ -31,7 +31,7 @@ let private hasRg =
         with _ -> false
     )
 
-let run (input: System.Text.Json.JsonElement) (_emit: string -> unit) : ToolResult =
+let run (input: System.Text.Json.JsonElement) (_io: ToolIo) : ToolResult =
     match getString input "pattern" with
     | None -> fail "grep: missing 'pattern'"
     | Some pattern ->
@@ -51,14 +51,18 @@ let run (input: System.Text.Json.JsonElement) (_emit: string -> unit) : ToolResu
             args.Add pattern
             args.Add path
             let psi = ProcessStartInfo("rg", args)
+            psi.RedirectStandardInput <- true
             psi.RedirectStandardOutput <- true
             psi.RedirectStandardError <- true
             psi.UseShellExecute <- false
             psi.CreateNoWindow <- true
             try
                 use p = Process.Start psi
+                p.StandardInput.Close()
+                // Drain both pipes concurrently; sequential reads deadlock on a full stderr.
+                let errTask = p.StandardError.ReadToEndAsync()
                 let stdout = p.StandardOutput.ReadToEnd()
-                let stderr = p.StandardError.ReadToEnd()
+                let stderr = errTask.Result
                 p.WaitForExit()
                 let body =
                     if p.ExitCode = 1 then "(no matches)"
@@ -73,13 +77,17 @@ let run (input: System.Text.Json.JsonElement) (_emit: string -> unit) : ToolResu
             args.Add pattern
             args.Add path
             let psi = ProcessStartInfo("grep", args)
+            psi.RedirectStandardInput <- true
             psi.RedirectStandardOutput <- true
             psi.RedirectStandardError <- true
             psi.UseShellExecute <- false
             psi.CreateNoWindow <- true
             try
                 use p = Process.Start psi
+                p.StandardInput.Close()
+                let errTask = p.StandardError.ReadToEndAsync()
                 let stdout = p.StandardOutput.ReadToEnd()
+                errTask.Wait()
                 p.WaitForExit()
                 let body = if p.ExitCode = 1 then "(no matches)" else stdout
                 truncate 100_000 2000 body

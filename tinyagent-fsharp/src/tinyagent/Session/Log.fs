@@ -38,9 +38,9 @@ type Entry =
                       content: ContentBlock[] * usage: Usage option * stopReason: string option
     | ToolUse      of id: string * ts: string * callId: string * name: string * input: JsonElement * agent: string
     | ToolResult   of id: string * ts: string * callId: string * isError: bool * content: string *
-                      truncated: bool * originalBytes: int
-    | DelegateStart of id: string * ts: string * fromA: string * toA: string * brief: string
-    | DelegateEnd   of id: string * ts: string * parentCallId: string * summary: string
+                      truncated: bool * originalBytes: int * agent: string
+    | DelegateStart of id: string * ts: string * fromA: string * toA: string * parentCallId: string * brief: string
+    | DelegateEnd   of id: string * ts: string * fromA: string * toA: string * parentCallId: string * summary: string
 
 let private writeEntryJson (w: Utf8JsonWriter) (e: Entry) =
     w.WriteStartObject()
@@ -78,31 +78,35 @@ let private writeEntryJson (w: Utf8JsonWriter) (e: Entry) =
         w.WriteString("type", "tool_use")
         w.WriteString("id", id)
         w.WriteString("ts", ts)
+        w.WriteString("agent", agent)
         w.WriteString("call_id", callId)
         w.WriteString("name", name)
         w.WritePropertyName "input"
         input.WriteTo w
-        w.WriteString("agent", agent)
-    | ToolResult (id, ts, callId, isError, content, truncated, originalBytes) ->
+    | ToolResult (id, ts, callId, isError, content, truncated, originalBytes, agent) ->
         w.WriteString("type", "tool_result")
         w.WriteString("id", id)
         w.WriteString("ts", ts)
+        w.WriteString("agent", agent)
         w.WriteString("call_id", callId)
         w.WriteBoolean("is_error", isError)
         w.WriteString("content", content)
         w.WriteBoolean("truncated", truncated)
         w.WriteNumber("original_bytes", originalBytes)
-    | DelegateStart (id, ts, fromA, toA, brief) ->
+    | DelegateStart (id, ts, fromA, toA, parentCallId, brief) ->
         w.WriteString("type", "delegate_start")
         w.WriteString("id", id)
         w.WriteString("ts", ts)
         w.WriteString("from", fromA)
         w.WriteString("to", toA)
+        w.WriteString("parent_call_id", parentCallId)
         w.WriteString("brief", brief)
-    | DelegateEnd (id, ts, parentCallId, summary) ->
+    | DelegateEnd (id, ts, fromA, toA, parentCallId, summary) ->
         w.WriteString("type", "delegate_end")
         w.WriteString("id", id)
         w.WriteString("ts", ts)
+        w.WriteString("from", fromA)
+        w.WriteString("to", toA)
         w.WriteString("parent_call_id", parentCallId)
         w.WriteString("summary", summary)
     w.WriteEndObject()
@@ -164,14 +168,18 @@ let parseLine (line: string) : Entry option =
                 getBool r "is_error" |> Option.defaultValue false,
                 getString r "content" |> Option.defaultValue "",
                 getBool r "truncated" |> Option.defaultValue false,
-                getInt r "original_bytes" |> Option.defaultValue 0))
+                getInt r "original_bytes" |> Option.defaultValue 0,
+                getString r "agent" |> Option.defaultValue ""))
         | "delegate_start" ->
             Some (DelegateStart(id, ts,
                 getString r "from" |> Option.defaultValue "",
                 getString r "to" |> Option.defaultValue "",
+                getString r "parent_call_id" |> Option.defaultValue "",
                 getString r "brief" |> Option.defaultValue ""))
         | "delegate_end" ->
             Some (DelegateEnd(id, ts,
+                getString r "from" |> Option.defaultValue "",
+                getString r "to" |> Option.defaultValue "",
                 getString r "parent_call_id" |> Option.defaultValue "",
                 getString r "summary" |> Option.defaultValue ""))
         | _ -> None
@@ -179,9 +187,9 @@ let parseLine (line: string) : Entry option =
 
 // A writer that keeps the file open for append. Flushes after each line.
 type Writer(path: string) =
-    let _ = Paths.ensureSessionsDir ()
+    do Paths.ensureSessionsDir ()
     let stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read)
-    let text = new StreamWriter(stream, Encoding.UTF8)
+    let text = new StreamWriter(stream, UTF8Encoding(false))
     do text.AutoFlush <- true
     member _.Path = path
     member _.Append (e: Entry) =

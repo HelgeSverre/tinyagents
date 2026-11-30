@@ -23,7 +23,7 @@ let private toolResultBlock (callId: string) (content: string) (isError: bool) =
         w.WriteEndObject())
 
 // Neutral turns → (role, blocks), merging consecutive same-role turns so
-// several tool results land in one user message.
+// several tool results land in one user message, ahead of any text.
 let private toMessages (turns: Turn[]) : (string * JsonElement[]) list =
     let roleAndBlocks = function
         | User blocks -> "user", blocks
@@ -36,12 +36,15 @@ let private toMessages (turns: Turn[]) : (string * JsonElement[]) list =
         | (r, prev) :: rest when r = role -> (r, Array.append prev blocks) :: rest
         | _ -> (role, blocks) :: acc) []
     |> List.rev
+    |> List.map (fun (role, blocks) ->
+        let results, rest = blocks |> Array.partition (fun b -> getString b "type" = Some "tool_result")
+        role, Array.append results rest)
 
 let buildBody (req: Request) (stream: bool) : string =
     buildString (fun w ->
         w.WriteStartObject()
         w.WriteString("model", req.Model)
-        w.WriteNumber("max_tokens", maxOutputTokens)
+        w.WriteNumber("max_tokens", req.MaxTokens)
         w.WriteString("system", req.System)
         if stream then w.WriteBoolean("stream", true)
         w.WritePropertyName "messages"
@@ -82,6 +85,12 @@ let stream (req: Request) (onDelta: Delta -> unit) (ct: CancellationToken) : Tas
     let httpReq = httpRequest req true   // raises MissingKey before any I/O
     let toolIds = Dictionary<int, string>()
     let mutable usage : Log.Usage = { InTok = 0; OutTok = 0; CacheRead = 0 }
+    let mutable stopReason = "end_turn"
+    let mutable stopped = false
+    let mutable failed = false
+    let fail msg =
+        failed <- true
+        onDelta (StreamError msg)
 
     let onEvent (ev: Sse.SseEvent) : bool =
         if String.IsNullOrEmpty ev.Data then true
@@ -128,16 +137,25 @@ let stream (req: Request) (onDelta: Delta -> unit) (ct: CancellationToken) : Tas
                         usage <- { usage with
                                     OutTok = getInt u "output_tokens" |> Option.defaultValue usage.OutTok
                                     InTok = getInt u "input_tokens" |> Option.defaultValue usage.InTok })
-                    match tryGet r "delta" |> Option.bind (fun d -> getString d "stop_reason") with
-                    | Some sr -> onDelta (MessageStop(sr, usage))
-                    | None -> ()
+                    tryGet r "delta"
+                    |> Option.bind (fun d -> getString d "stop_reason")
+                    |> Option.iter (fun sr -> stopReason <- sr)
                     true
+                | "message_stop" ->
+                    // The final Stop goes out here, after message_delta's usage.
+                    stopped <- true
+                    onDelta (MessageStop(stopReason, usage))
+                    false
                 | "error" ->
-                    onDelta (StreamError (errorMessage ev.Data))
+                    fail (errorMessage ev.Data)
                     false
                 | _ -> true
             with ex ->
-                onDelta (StreamError (sprintf "anthropic parse error: %s (data=%s)" ex.Message ev.Data))
+                fail (sprintf "anthropic parse error: %s (data=%s)" ex.Message ev.Data)
                 false
 
-    streamSse httpReq onEvent (StreamError >> onDelta) ct
+    task {
+        do! streamSse httpReq onEvent fail ct
+        // A stream that ends without message_stop (proxy, truncated body) still stops.
+        if not stopped && not failed then onDelta (MessageStop(stopReason, usage))
+    }
