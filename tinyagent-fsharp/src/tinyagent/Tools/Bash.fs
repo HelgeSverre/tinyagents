@@ -88,12 +88,13 @@ let run (input: System.Text.Json.JsonElement) (io: ToolIo) : ToolResult =
                     if io.Cancel.IsCancellationRequested then Cancelled else TimedOut timeoutS
 
             let body = lock gate (fun () -> buf.ToString())
-            let header, isError =
+            // A non-zero exit is not an error; the status line goes last.
+            let status, isError =
                 match ending with
-                | Exited code -> sprintf "exit=%d" code, code <> 0
+                | Exited code -> sprintf "exit=%d" code, false
                 | TimedOut s -> sprintf "killed after %ds timeout" s, true
-                | Cancelled -> "cancelled by user", true
-            { Content = header + "\n" + body
+                | Cancelled -> "[cancelled by user]", true
+            { Content = body + status
               IsError = isError
               Truncated = truncated
               OriginalBytes = origBytes }

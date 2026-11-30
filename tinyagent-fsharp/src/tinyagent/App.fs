@@ -224,12 +224,12 @@ let run (args: ParsedArgs) (resolved: Resolved) : int =
         |> Array.tryLast
         |> Option.defaultValue 0
 
-    let rec runDelegate (caller: AgentKind) (callId: string) (input: Text.Json.JsonElement) (ct: CancellationToken) : ToolResult =
+    let rec runDelegate (caller: AgentKind) (callId: string) (input: Text.Json.JsonElement) (ct: CancellationToken) : ToolResult * bool =
         match Delegate.parse input with
-        | Error msg -> fail msg
+        | Error msg -> fail msg, false
         | Ok (target, brief) ->
             match kindOfStr target with
-            | Some sub when sub = caller -> fail (sprintf "delegate: %s cannot delegate to itself" target)
+            | Some sub when sub = caller -> fail (sprintf "delegate: %s cannot delegate to itself" target), false
             | Some ((Explorer | Planner) as sub) ->
                 let w = writer.Force()
                 w.Append (Log.DelegateStart(Ulid.create(), Time.nowIso(), kindStr caller, target, callId, brief))
@@ -241,11 +241,11 @@ let run (args: ParsedArgs) (resolved: Resolved) : int =
                     | Error ex -> sprintf "(failed: %s)" ex.Message
                 w.Append (Log.DelegateEnd(Ulid.create(), Time.nowIso(), kindStr caller, target, callId, summary))
                 match outcome with
-                | Ok (text, "end_turn") -> ok text
-                | Ok (text, stop) -> fail (sprintf "%s ended with stop_reason %s: %s" target stop text)
+                | Ok (text, "end_turn") -> ok text, true
+                | Ok (text, stop) -> fail (sprintf "%s ended with stop_reason %s: %s" target stop text), true
                 | Error ex when Loop.isCancel ex -> raise ex
-                | Error ex -> fail (sprintf "delegate error: %s" ex.Message)
-            | _ -> fail (sprintf "delegate: unknown agent %s (expected explorer or planner)" target)
+                | Error ex -> fail (sprintf "delegate error: %s" ex.Message), true
+            | _ -> fail (sprintf "delegate: unknown agent %s (expected explorer or planner)" target), false
     and makeCtx (kind: AgentKind) : Loop.LoopCtx =
         { SessionId = session.Id
           Cwd = session.Cwd

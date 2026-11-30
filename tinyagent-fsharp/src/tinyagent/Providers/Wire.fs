@@ -110,10 +110,55 @@ let toolUsesOf (blocks: Log.ContentBlock[]) : (string * string * JsonElement)[] 
                   input)
         | _ -> None)
 
+// Connect timeout 30 s; no overall timeout (long turns are legitimate). A
+// stalled stream is caught by the idle timeout in `streamSse` instead.
 let http =
-    let h = new HttpClient()
-    h.Timeout <- TimeSpan.FromMinutes 10.0
+    let handler = new SocketsHttpHandler(ConnectTimeout = TimeSpan.FromSeconds 30.0)
+    let h = new HttpClient(handler)
+    h.Timeout <- Timeout.InfiniteTimeSpan
     h
+
+// Seconds without a byte before a streaming request is abandoned:
+// TINYAGENT_IDLE_TIMEOUT, default 120.
+let idleTimeoutSeconds () : float =
+    match env "TINYAGENT_IDLE_TIMEOUT" |> Option.map (fun v ->
+            Double.TryParse(v, Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture)) with
+    | Some (true, s) when s > 0.0 -> s
+    | _ -> 120.0
+
+// Raised when a streaming request receives nothing for `seconds`.
+exception IdleTimeout of seconds: float
+
+// A response stream whose every read gets a fresh idle deadline: the timer
+// restarts on each chunk, so only a silent connection trips it.
+type private IdleStream(inner: IO.Stream, idle: TimeSpan, outer: CancellationToken) =
+    inherit IO.Stream()
+    let guard (read: CancellationToken -> Task<int>) (ct: CancellationToken) : Task<int> = task {
+        use cts = CancellationTokenSource.CreateLinkedTokenSource(outer, ct)
+        cts.CancelAfter idle
+        try
+            return! read cts.Token
+        with :? OperationCanceledException when not outer.IsCancellationRequested && not ct.IsCancellationRequested ->
+            return raise (IdleTimeout idle.TotalSeconds)
+    }
+    override _.CanRead = true
+    override _.CanSeek = false
+    override _.CanWrite = false
+    override _.Length = raise (NotSupportedException())
+    override _.Position with get () = raise (NotSupportedException()) and set _ = raise (NotSupportedException())
+    override _.Flush() = ()
+    override _.Seek(_, _) = raise (NotSupportedException())
+    override _.SetLength _ = raise (NotSupportedException())
+    override _.Write(_, _, _) = raise (NotSupportedException())
+    override this.Read(buffer: byte[], offset: int, count: int) =
+        this.ReadAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult()
+    override _.ReadAsync(buffer: byte[], offset: int, count: int, ct: CancellationToken) =
+        guard (fun t -> inner.ReadAsync(buffer, offset, count, t)) ct
+    override _.ReadAsync(buffer: Memory<byte>, ct: CancellationToken) =
+        ValueTask<int>(guard (fun t -> inner.ReadAsync(buffer, t).AsTask()) ct)
+    override _.Dispose(disposing: bool) =
+        if disposing then inner.Dispose()
+        base.Dispose disposing
 
 // Pull `error.message` out of an error body when there is one.
 let errorMessage (body: string) : string =
@@ -149,12 +194,25 @@ let streamSse
         (onError: string -> unit)
         (ct: CancellationToken) : Task<unit> = task {
     req.Headers.Accept.ParseAdd "text/event-stream"
-    use! resp = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)
+    let idle = TimeSpan.FromSeconds(idleTimeoutSeconds ())
+    // Waiting for the response headers counts as idle too.
+    use headersCts = CancellationTokenSource.CreateLinkedTokenSource ct
+    headersCts.CancelAfter idle
+    let! resp =
+        task {
+            try
+                return! http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, headersCts.Token)
+            with :? OperationCanceledException when not ct.IsCancellationRequested ->
+                return raise (IdleTimeout idle.TotalSeconds)
+        }
+    use resp = resp
+    headersCts.CancelAfter Timeout.InfiniteTimeSpan
     if not resp.IsSuccessStatusCode then
         let! body = resp.Content.ReadAsStringAsync ct
         onError (sprintf "HTTP %d: %s" (int resp.StatusCode) (errorMessage body))
     else
-        use! stream = resp.Content.ReadAsStreamAsync ct
+        let! raw = resp.Content.ReadAsStreamAsync ct
+        use stream = new IdleStream(raw, idle, ct)
         let events = (Sse.readEvents stream ct).GetAsyncEnumerator ct
         try
             let mutable go = true

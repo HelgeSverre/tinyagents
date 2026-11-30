@@ -32,8 +32,9 @@ type LoopCtx = {
     ContextWindow: int
     OnUsage: Log.Usage -> unit
     // `delegate` runs a whole sub-agent loop, which lives above this module:
-    // (calling agent, call_id, input, cancel) -> result.
-    Delegate: AgentKind -> string -> JsonElement -> CancellationToken -> ToolResult
+    // (calling agent, call_id, input, cancel) -> result, and whether the
+    // sub-agent actually started (false: refused before any delegate entry).
+    Delegate: AgentKind -> string -> JsonElement -> CancellationToken -> ToolResult * bool
 }
 
 // ---------------------------------------------------------------------------
@@ -48,19 +49,20 @@ let private agentOf = function
 // The entries tagged with `agent`, minus everything inside a delegate that
 // `agent` itself started (rule 1). Untagged legacy tool results are kept here;
 // pairing drops them unless their call belongs to this agent (rule 3).
-let private entriesFor (agent: string) (entries: Log.Entry[]) : Log.Entry[] =
+// Each kept entry comes with its index in the log (its JSONL line number).
+let private entriesFor (agent: string) (entries: Log.Entry[]) : (int * Log.Entry)[] =
     let callers = Stack<string>()
-    [| for e in entries do
+    [| for i, e in Array.indexed entries do
         match e with
         | Log.DelegateStart (_, _, from, _, _, _) -> callers.Push from
         | Log.DelegateEnd _ -> if callers.Count > 0 then callers.Pop() |> ignore
         | _ when callers.Contains agent -> ()
         | _ ->
             match agentOf e with
-            | Some a when a = agent -> yield e
+            | Some a when a = agent -> yield i, e
             | Some "" ->
                 match e with
-                | Log.ToolResult _ -> yield e
+                | Log.ToolResult _ -> yield i, e
                 | _ -> ()
             | _ -> () |]
 
@@ -110,10 +112,15 @@ let repair (turns: Wire.Turn[]) : Wire.Turn[] =
     closePending ()
     out.ToArray()
 
-// Newest entries within 30% of the context window. An entry costs
-// ceil(utf8_bytes(its JSON line) / 4) tokens; the walk stops at the first entry
-// that doesn't fit. The newest entry is always kept, so a single oversized
-// entry still yields a request instead of an empty one.
+let private isUserMessage = function
+    | Log.Message (_, _, Log.UserRole, _, _, _, _) -> true
+    | _ -> false
+
+// Newest entries within 30% of the context window, over the entries that go
+// into this agent's request (standalone tool_use entries never do). An entry
+// costs ceil(utf8_bytes(its JSON line) / 4) tokens; the walk stops at the first
+// entry that doesn't fit. The buffer then starts at a user turn, and the newest
+// user turn is always kept, even when it alone exceeds the budget.
 let private bufferStart (entries: Log.Entry[]) (contextWindow: int) : int =
     let budget = int64 (float contextWindow * safeBufferRatio)
     let tokens e = (int64 (Encoding.UTF8.GetByteCount(Log.entryToJsonLine e)) + 3L) / 4L
@@ -121,9 +128,20 @@ let private bufferStart (entries: Log.Entry[]) (contextWindow: int) : int =
         if i < 0 then 0
         else
             let acc' = acc + tokens entries.[i]
-            if acc' > budget && i < entries.Length - 1 then i + 1
-            else go (i - 1) acc'
-    go (entries.Length - 1) 0L
+            if acc' > budget then i + 1 else go (i - 1) acc'
+    let fit = go (entries.Length - 1) 0L
+    match entries.[fit..] |> Array.tryFindIndex isUserMessage with
+    | Some k -> fit + k
+    | None ->
+        entries |> Array.tryFindIndexBack isUserMessage |> Option.defaultValue entries.Length
+
+// One line in the system prompt, in log indices (SPEC → Safe buffer).
+let private manifestText (lastIndex: int) (firstKept: int option) =
+    match firstKept with
+    | None -> sprintf "History: entries 0..%d are all in context." lastIndex
+    | Some k ->
+        sprintf "History: entries 0..%d are not in context; call read_history to fetch them. Entries %d..%d follow."
+            (k - 1) k lastIndex
 
 let toolsForProvider (reg: Registry.Registry) : Wire.ToolSpec[] =
     Registry.values reg
@@ -134,9 +152,12 @@ let buildSystemPrompt (spec: AgentSpec) (sessionId: string) (cwd: string) (manif
 
 let private buildRequest (spec: AgentSpec) (ctx: LoopCtx) : Wire.Request =
     let agent = kindStr spec.Kind
-    let entries = Log.readAll (Paths.sessionJsonl ctx.SessionId) |> entriesFor agent
+    let all = Log.readAll (Paths.sessionJsonl ctx.SessionId)
+    let mine = all |> entriesFor agent |> Array.filter (fun (_, e) -> match e with Log.ToolUse _ -> false | _ -> true)
+    let entries = Array.map snd mine
     let start = bufferStart entries ctx.ContextWindow
-    let manifest = ReadHistory.buildManifest entries start |> ReadHistory.manifestText
+    let firstKept = if start = 0 then None else Some (if start < mine.Length then fst mine.[start] else all.Length)
+    let manifest = manifestText (all.Length - 1) firstKept
     { Model = spec.Model
       System = buildSystemPrompt spec ctx.SessionId ctx.Cwd manifest
       Turns = entries.[start..] |> toTurns |> repair
@@ -223,6 +244,7 @@ let private streamOnce (spec: AgentSpec) (req: Wire.Request) (cancel: Cancellati
         (Provider.stream spec.Provider req onDelta cancel).GetAwaiter().GetResult()
     with
     | _ when cancel.IsCancellationRequested -> ()
+    | Wire.IdleTimeout secs -> failure <- Some (sprintf "no data from %s for %gs" (Wire.formatStr spec.Provider) secs)
     | :? System.Net.Http.HttpRequestException as ex -> failure <- Some (sprintf "transport: %s" ex.Message)
     | :? IO.IOException as ex -> failure <- Some (sprintf "transport: %s" ex.Message)
     | :? Tasks.TaskCanceledException -> failure <- Some "transport: request timed out"
@@ -243,7 +265,7 @@ let private streamOnce (spec: AgentSpec) (req: Wire.Request) (cancel: Cancellati
 
 let private oneLine (max: int) (s: string) =
     let s = s.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ').Trim()
-    if s.Length > max then s.Substring(0, max - 1) + "…" else s
+    if s.Length > max then s.Substring(0, max - 1) + "…" else s   // 79 chars + `…`
 
 let private lineCount (s: string) =
     match s.TrimEnd('\n') with
@@ -276,10 +298,15 @@ let private argSummary (name: string) (input: JsonElement) =
 
 let private resultSummary (name: string) (input: JsonElement) (r: ToolResult) =
     let firstLine = r.Content.TrimStart('\n').Split('\n').[0]
+    // bash content is the output followed by an `exit=<n>` / `killed after …` line.
+    let body, lastLine =
+        let t = r.Content.TrimEnd('\n')
+        match t.LastIndexOf '\n' with
+        | -1 -> "", t
+        | i -> t.Substring(0, i), t.Substring(i + 1)
     match name with
-    | "bash" when firstLine.StartsWith "exit=" ->
-        sprintf "%s · %d lines" firstLine (lineCount (r.Content.Substring(min r.Content.Length (firstLine.Length + 1))))
-    | "bash" when firstLine.StartsWith "killed after " -> firstLine
+    | "bash" when lastLine.StartsWith "exit=" -> sprintf "%s · %d lines" lastLine (lineCount body)
+    | "bash" when lastLine.StartsWith "killed after " -> lastLine
     | _ when r.IsError -> "error: " + oneLine 80 firstLine
     | "read" -> sprintf "%d lines" (lineCount r.Content)
     | "write" -> sprintf "%d bytes" (Encoding.UTF8.GetByteCount(getString input "content" |> Option.defaultValue ""))
@@ -289,7 +316,7 @@ let private resultSummary (name: string) (input: JsonElement) (r: ToolResult) =
         | c -> sprintf "%d matches" (lineCount c)
     | "read_history" ->
         if (getInt input "expand_index").IsSome then "1 entries"
-        else sprintf "%d entries" (max 0 (lineCount r.Content - 1))   // minus the header line
+        else sprintf "%d entries" (r.Content.Split('\n') |> Array.filter (fun l -> l.StartsWith "[") |> Array.length)
     | _ -> "ok"
 
 let cancelledResult = fail "[cancelled by user]"
@@ -303,9 +330,13 @@ let private runTool (spec: AgentSpec) (ctx: LoopCtx) (callId: string) (name: str
         Term.line (Term.grey (sprintf "  ∘ delegate(%s, \"%s\")" (getString input "agent" |> Option.defaultValue "") brief))
     else
         Term.line (Term.grey (sprintf "  ⊙ %s(%s)" name (argSummary name input)))
+    let mutable started = false
     let result =
         try
-            if name = "delegate" then ctx.Delegate spec.Kind callId input cancel
+            if name = "delegate" then
+                let r, s = ctx.Delegate spec.Kind callId input cancel
+                started <- s
+                r
             else
                 match Registry.tryFind spec.Tools name with
                 | None -> fail (sprintf "tool not found: %s" name)
@@ -317,8 +348,11 @@ let private runTool (spec: AgentSpec) (ctx: LoopCtx) (callId: string) (name: str
         | ex -> fail (sprintf "%s: %s" name ex.Message)
     let result = if cancel.IsCancellationRequested then cancelledResult else result
     match result with
+    | _ when cancel.IsCancellationRequested && name = "delegate" -> Term.line (Term.yellow "  ∘ delegate → cancelled")
     | _ when cancel.IsCancellationRequested -> Term.line (Term.yellow "    → cancelled")
     | r when name = "delegate" && not r.IsError -> Term.line (Term.grey (sprintf "  ∘ delegate → %d chars" r.Content.Length))
+    | r when name = "delegate" && started ->
+        Term.line (Term.red ("  ∘ delegate → error: " + oneLine 80 (r.Content.TrimStart('\n').Split('\n').[0])))
     | r -> Term.line ((if r.IsError then Term.red else Term.grey) ("    → " + resultSummary name input r))
     result
 
@@ -338,7 +372,7 @@ let runAgent (spec: AgentSpec) (ctx: LoopCtx) (userText: string) (cancel: Cancel
 
     let rec step round lastText =
         if round >= maxRoundTrips then
-            Term.line (Term.yellow (sprintf "stopped: %d model round-trips (loop_cap)" maxRoundTrips))
+            Term.line (Term.red (sprintf "error: stopped after %d model round-trips" maxRoundTrips))
             lastText, "loop_cap"
         else
             match streamOnce spec (buildRequest spec ctx) cancel with

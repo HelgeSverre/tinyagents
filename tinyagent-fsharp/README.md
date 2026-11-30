@@ -145,7 +145,7 @@ printf 'say hi\n' | ta
 - **Push, not pull, for provider deltas.** `Provider.stream` takes a `Delta -> unit` sink and returns a `Task`, instead of the spec sketch's `AsyncIter<Delta>`. An idiom choice; the loop consumes deltas one at a time either way.
 - **No process group.** .NET cannot `setpgid` a child, so timeout and cancel use `Process.Kill(entireProcessTree: true)` (descendant walk, SIGKILL straight away, no SIGTERM grace). The spec names this as acceptable. A descendant that re-parents itself (daemonises) escapes it.
 - **bash stdin is a closed pipe, not `/dev/null`.** `ProcessStartInfo` can't point stdin at a file, so stdin is redirected and closed at once; reads see EOF just as with `/dev/null`.
-- **Oversized newest entry.** The safe buffer walks newest-first with `ceil(utf8_bytes(line)/4)` and stops at the first entry that doesn't fit, except that the newest entry is always kept: a single entry above 30% of the context window would otherwise produce an empty request.
+- **Idle timeout also covers the response headers.** The spec times out silence "while streaming"; here the same `TINYAGENT_IDLE_TIMEOUT` deadline also applies to the wait for the response headers, since a server that never answers stalls the turn just the same. The connect timeout (30 s) comes first.
 - **No startup warning when SIGINT is inherited as ignored.** .NET exposes no API to read the disposition; `PosixSignalRegistration` silently does nothing then. Headless cancel tests need `perl -e '$SIG{INT}="DEFAULT"; exec @ARGV' -- <bin>`.
 - **PublishAot=true** fails on macOS arm64 because the AOT link step wants `libssl`. `PublishSingleFile=true` works and produces a ~78 MB self-contained binary.
 

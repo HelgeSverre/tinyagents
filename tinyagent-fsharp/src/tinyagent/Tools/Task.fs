@@ -101,16 +101,15 @@ let private renderActive (t: TaskList) : string =
         | "in_progress" -> "~"
         | "skipped" -> "-"
         | _ -> " "
-    let lines =
-        t.Items
-        |> Array.map (fun it -> sprintf "  [%s] %s — %s" (statusGlyph it.Status) it.Id it.Text)
-        |> String.concat "\n"
-    sprintf "# %s\n%s" t.Title lines
+    // `- [x] t1 text` per item (SPEC → Tool semantics).
+    t.Items
+    |> Array.map (fun it -> sprintf "- [%s] %s %s" (statusGlyph it.Status) it.Id it.Text)
+    |> String.concat "\n"
 
 let renderActiveForPrompt (sessionId: string) : string =
     match getActive sessionId with
     | None -> "none"
-    | Some t -> renderActive t
+    | Some t -> sprintf "%s\n%s" t.Title (renderActive t)
 
 // ---- tool: task_create ----
 let createSchema =
@@ -210,11 +209,11 @@ let listSchema = schemaRaw """{"type":"object","properties":{}}"""
 let listTool (sessionId: string) : Tool =
     {
         Name = "task_list"
-        Description = "Return the active task list as markdown. '(none)' if none."
+        Description = "Return the active task list as markdown, or 'no active task list'."
         InputSchema = listSchema
         Run = fun _input _io ->
             match getActive sessionId with
-            | None -> ok "(no active task list)"
+            | None -> ok "no active task list"
             | Some t -> ok (renderActive t)
     }
 
@@ -227,7 +226,7 @@ let getActiveTool (sessionId: string) : Tool =
         Description = "Return the active task list as a structured JSON object."
         InputSchema = getActiveSchema
         Run = fun _input _io ->
-            match getActive sessionId with
-            | None -> ok "null"
-            | Some t -> ok (taskToJson t)
+            match activeFilePath sessionId with
+            | "" -> ok "null"
+            | path -> ok (File.ReadAllText path)
     }
