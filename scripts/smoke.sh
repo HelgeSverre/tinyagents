@@ -60,6 +60,17 @@ sb=$(session_of "$d/err")
 # N1 — no escape sequences when piped
 if grep -q $'\x1b' "$d/out"; then bad N1 "ESC bytes in piped stdout"; else ok "N1 no ANSI when piped"; fi
 
+# T1 — transcript format (SPECIFICATION.md → Transcript format)
+tline() { grep -qxE "$2" "$1/out" || { bad T1 "no line matching /$2/ in $1/out"; return 1; }; }
+if tline "$d" '  ⊙ write\(hello\.txt\)' && tline "$d" '    → 2 bytes' \
+   && tline "$d" '  ⊙ read\(hello\.txt\)' && tline "$d" '    → 1 lines' \
+   && tline "$d" '\[coder\] .*'; then ok "T1 transcript: tool call/result + [coder] lines"; fi
+
+# T2 — --resume with a different --agent is a usage error
+d=$(case_dir T2)
+run "$d" --resume "$(basename "$sb" .jsonl)" --agent planner --prompt hi; code=$?
+[[ $code == 2 ]] && ok "T2 --resume + different --agent → exit 2" || bad T2 "exit=$code"
+
 # N4 — agent tag on every message/tool entry
 if [[ -n $sb ]] && jq -e -s 'all(.[] | select(.type=="message" or .type=="tool_use" or .type=="tool_result"); (.agent // "") != "")' "$sb" >/dev/null; then
   ok "N4 agent tag on message/tool entries"; else bad N4 "entry without agent in $sb"; fi
@@ -105,6 +116,17 @@ if pgrep -f "$marker" >/dev/null; then bad N5 "orphaned '$marker' survived the t
 d=$(case_dir N6)
 (cd "$d" && printf 'Reply with the single word pong.\n' | timeout 120 "$bin" >out 2>err); code=$?
 if [[ $code == 0 ]] && grep -qi pong "$d/out" && ! grep -q $'\x1b' "$d/out"; then ok "N6 piped REPL turn + clean EOF exit"; else bad N6 "exit=$code $(tail -c 200 "$d/out")"; fi
+# T3 — first line is the status line (no banner)
+if head -1 "$d/out" | grep -qE '^.+ · coder · gpt-6-luna · 0/1M$'; then ok "T3 first line is the status line"; else bad T3 "first line: $(head -1 "$d/out")"; fi
+
+# T4 — commands: /help, unknown command (incl. the removed /agent), /quit; none reach the model
+d=$(case_dir T4)
+(cd "$d" && printf '/help\n/agent planner\n/nope\n/quit\nnever sent\n' | timeout 30 "$bin" >out 2>err); code=$?
+if [[ $code == 0 ]] && grep -q '/exit' "$d/out" && grep -qF 'unknown command: /agent planner' "$d/out" \
+   && grep -qF 'unknown command: /nope' "$d/out" && ! grep -q 'never sent' "$d/out" \
+   && [[ -z $(find "$HOME/.tinyagent/sessions" -newer "$d" -name '*.jsonl' -exec grep -l '"role":"user"' {} + 2>/dev/null) ]]; then
+  ok "T4 /help, unknown command, /quit; nothing sent"
+else bad T4 "exit=$code $(tr '\n' '|' < "$d/out" | tail -c 300)"; fi
 
 if [[ $level == full ]]; then
   # C — delegate to explorer
@@ -113,6 +135,15 @@ if [[ $level == full ]]; then
   s=$(session_of "$d/err")
   if [[ -n $s ]] && jq -e -s 'any(.[]; .type=="delegate_start" and (.parent_call_id // "") != "") and any(.[]; .type=="delegate_end" and (.parent_call_id // "") != "") and any(.[]; .agent=="explorer")' "$s" >/dev/null; then
     ok "C delegate (parent_call_id on both entries)"; else bad C "session=[$s] $(tail -c 200 "$d/err")"; fi
+  if grep -qE '^  ∘ delegate\(explorer, ".*"\)$' "$d/out" && grep -qE '^  ∘ delegate → [0-9]+ chars$' "$d/out" && grep -qE '^\[explorer\] ' "$d/out"; then
+    ok "T5 transcript: delegate start/end + [explorer] lines"; else bad T5 "delegate lines missing in $d/out"; fi
+
+  # T6 — self-delegation is rejected with an error result
+  d=$(case_dir T6)
+  run "$d" --agent planner --prompt "Call the delegate tool exactly once with agent \"planner\" and brief \"test\", then report the tool result verbatim."
+  s=$(session_of "$d/err")
+  if [[ -n $s ]] && jq -e -s 'any(.[]; .type=="tool_result" and .is_error==true) and (any(.[]; .type=="delegate_start") | not)' "$s" >/dev/null; then
+    ok "T6 self-delegation rejected"; else bad T6 "session=[$s]"; fi
 
   # D — read_history
   d=$(case_dir D)
