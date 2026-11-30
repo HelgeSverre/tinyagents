@@ -10,7 +10,7 @@ The spec deliberately stays small. It tells you _what_ to build — not _how_. T
 
 These bets define the shape of the tool. Don't relax them without a deliberate reason.
 
-1. **Three specialized agents, not modes.** explorer / planner / coder — each is a distinct bundle of model + system prompt + toolset. The active LLM on the wire changes when you switch agents. There are no UI "modes" (no plan-mode toggle, no permission levels).
+1. **One agent per session, specialists by delegation.** explorer / planner / coder — each is a distinct bundle of model + system prompt + toolset. A session runs one of them for its whole life (coder by default, `--agent` to pick another); the others are reached only through `delegate`. There is no switching mid-session and no UI "modes" (no plan-mode toggle, no permission levels).
 2. **YOLO by design.** No permission prompts. No allowlists. No sandboxing. If you can't trust the agent, don't run it.
 3. **No context compaction.** Older conversation is never summarized or compressed. A fixed "safe buffer" holds recent messages; everything older becomes random-access via a `read_history` tool — the conversation is a file you can read chunks of.
 4. **Plain line-based REPL.** No alternate screen buffer, no raw mode, no cursor gymnastics. Read a line, stream the reply to stdout, print tool calls inline. The terminal's own scrollback is the transcript. Anything fancier (a redrawn status footer, collapsible tool output) is optional polish, not part of the contract.
@@ -46,7 +46,7 @@ Each of the above is a clean extension point — v2 territory.
 
 Each agent resolves its own provider and model (see [Providers](#providers)), so explorer can run on a cheap fast model while coder runs on a stronger one.
 
-**Agent vs. mode.** An _agent_ changes which LLM is on the wire. A _mode_ is a UI-level policy overlay. tinyagent ships only agents. If you want read-only, start in planner: `tinyagent --agent planner`.
+**Agent vs. mode.** An _agent_ is a model + prompt + toolset. A _mode_ is a UI-level policy overlay. tinyagent ships only agents, chosen once per session. If you want read-only, start in planner: `tinyagent --agent planner`. There is no in-session switch: per-agent history filtering means a switched-to agent would see none of the conversation. `--resume` continues with the session's original agent; `--agent` together with `--resume` naming a different agent is a usage error (exit 2).
 
 **Default = coder.** `tinyagent` with no flags lands you in the coder agent.
 
@@ -413,8 +413,6 @@ A line starting with `/` is a command, never sent to the model. Matching is exac
 
 | Command | Effect |
 | --- | --- |
-| `/agent <explorer\|planner\|coder>` | Switch the active agent; the next turn uses that agent's prompt, tools, provider and model. Prints the new status line. Writes nothing to the log — the next `message`'s `agent` tag records it. |
-| `/agent` | Print `agent: <active>  (explorer, planner, coder)` |
 | `/help` | List these commands, one per line |
 | `/exit`, `/quit` | Exit `0` (same as Ctrl-D) |
 | any other `/…` | Print `unknown command: /…  (try /help)`; nothing is sent |
@@ -508,7 +506,7 @@ You are the <agent>. <one-sentence purpose.>
 Core behavior rules per agent:
 
 - **explorer**: fast not deep; prefer tool calls over prose; read-only — never write/modify files, never run destructive shell commands (`rm`, `mv`, `chmod`, `chown`, redirections to paths, HTTP writes, git pushes, `nimble/opam/dotnet publish`, anything that mutates state); summarize in 5–15 lines and return.
-- **planner**: design not implement; produce 3–8 concrete tasks each with a single verifiable outcome; pause for approval before delegating to coder.
+- **planner**: design not implement; produce 3–8 concrete tasks each with a single verifiable outcome; return the plan to the caller (or the user, in a planner session) — never implement it.
 - **coder**: match existing code style; prefer small diffs; no comments unless asked; mark tasks `in_progress` before starting and `done` when verified; if a task reveals the plan is wrong, stop and report — do not re-plan.
 - **coder (destructive ops caution)**: `rm -rf`, mass deletions, force-pushes, dropping database tables, publishing packages, and similar hard-to-reverse operations must be a deliberate choice — state the intent, confirm it's what the user asked for, prefer reversible alternatives (move to `/tmp`, stash, soft-delete) when viable.
 

@@ -35,7 +35,7 @@ These targets are a contract — every implementation exposes exactly this set. 
 
 These bets define the project shape. Violating any of them almost certainly means you're building the wrong thing:
 
-1. **Three agents, not modes.** explorer (fast recon, read-only) / planner (design + tasks) / coder (implement + verify, default). Switching agents changes the LLM on the wire. There is no plan-mode or permission overlay.
+1. **One agent per session, specialists by delegation.** explorer (fast recon, read-only) / planner (design + tasks) / coder (implement + verify, default). A session runs one agent for its whole life (`--agent` picks it); the others are reached only via `delegate`. No in-session switching (per-agent history filtering would give the switched-to agent amnesia), no plan-mode, no permission overlay.
 2. **YOLO by design.** No permission prompts, no denylists, no sandbox. Agent-specific behavior is shaped **through the system prompt**, not through tool-level filtering. The `bash` tool is uniform across all agents.
 3. **No context compaction.** The conversation is an append-only JSONL file. A 30%-of-context "safe buffer" holds recent messages; a `history_manifest` line in the system prompt points at older entries; the agent fetches them via the `read_history` tool (RLM pattern).
 4. **Plain line-based REPL.** Read a line, stream the reply to stdout, print tool calls inline; the terminal's own scrollback is the transcript. **Never enter the alternate screen buffer.** No raw mode, no footer, no cursor repositioning required. A redrawn status footer / collapsible output is optional per-implementation polish, not part of the contract.

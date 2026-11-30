@@ -131,7 +131,7 @@ Every entry in the JSONL log carries a `type` discriminator — `session_start`,
 
 The seven invariants every track commits to. Details and rationale for each live in [`SPECIFICATION.md` → Design axioms](SPECIFICATION.md#design-axioms).
 
-1. **Three specialised agents, not modes** — `explorer` does fast read-only recon, `planner` produces a task list without touching files, `coder` implements and verifies. Switching agents changes the **LLM on the wire**; there is no UI-level mode or permission overlay.
+1. **One agent per session, specialists by delegation** — `coder` (default) implements and verifies; `planner` produces a task list without touching files; `explorer` does fast read-only recon. A session runs one of them (`--agent` picks it); the others are reached through `delegate`. No in-session switching, no UI-level mode or permission overlay.
 2. **No permission layer** — every agent sees the same `bash`. Agent-specific restraint is shaped **through the system prompt**, not through tool filtering.
 3. **No context compaction** — conversation is never summarised. A **30%-of-context safe buffer** holds recent entries; older entries become random-access through the `read_history` tool, which returns rendered summaries plus an `expand_index` for full retrieval.
 4. **Inline TUI, not alt-buffer** — a fixed four-line footer driven by `DECSTBM` (scroll region) keeps the transcript in the terminal's own scrollback. **Never enter the alternate screen buffer.**
