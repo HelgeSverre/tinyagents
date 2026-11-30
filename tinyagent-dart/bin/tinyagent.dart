@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:tinyagent_dart/src/agents.dart';
+import 'package:tinyagent_dart/src/line_editor.dart';
 import 'package:tinyagent_dart/src/core.dart';
 import 'package:tinyagent_dart/src/loop.dart';
 import 'package:tinyagent_dart/src/providers.dart';
@@ -130,11 +131,11 @@ Future<int> runPrompt(ToolRegistry registry, SessionLog session, String prompt) 
   final token = CancelToken();
   final sigint = ProcessSignal.sigint.watch().listen((_) => token.cancel());
   try {
-    final result = await runTurn(registry, session, session.agent, emit: stdout.write, cancelToken: token);
+    final result = await runTurn(registry, session, session.agent, cancelToken: token);
     return result.stopReason == 'end_turn' ? 0 : 1;
   } finally {
     await sigint.cancel();
-    await stdout.flush();
+    await console.flush();
   }
 }
 
@@ -149,45 +150,82 @@ void printResumed(List<Map<String, dynamic>> entries) {
             if (block['type'] == 'text') stringValue(block['text']),
         ].join(' ').trim();
         if (text.isEmpty) break;
-        final prefix = role == 'user' ? bold('> ') : cyan('[${stringValue(entry['agent'])}] ');
-        stdout.writeln('$prefix$text');
+        final prefix = role == 'user' ? Style.prompt('> ') : agentPrefix(stringValue(entry['agent']));
+        console.line('$prefix$text');
       case {'type': 'tool_use', 'name': final String name} when name != 'delegate':
         toolNames[stringValue(entry['call_id'])] = name;
-        stdout.writeln(toolCallLine(name, asMap(entry['input'])));
+        console.line(toolCallLine(name, asMap(entry['input'])));
       case {'type': 'tool_result', 'call_id': final String callId}:
         if (toolNames[callId] case final name?) {
           final result = ToolResult(content: stringValue(entry['content']), isError: boolValue(entry['is_error']));
-          stdout.writeln(toolResultLine(name, result));
+          console.line(toolResultLine(name, result));
         }
       case {'type': 'delegate_start', 'to': final to, 'brief': final brief}:
-        stdout.writeln(toolCallLine('delegate', {'agent': to, 'brief': brief}));
+        console.line(toolCallLine('delegate', {'agent': to, 'brief': brief}));
       case {'type': 'delegate_end', 'summary': final String summary}:
-        stdout.writeln('  ${dim('∘')} delegate → ${summary.length} chars');
+        console.line(delegateLine('delegate → ${summary.runes.length} chars'));
     }
   }
 }
 
-const helpText = '''
-/help   list these commands
-/exit   exit (same as Ctrl-D)
-/quit   exit (same as Ctrl-D)''';
+/// Where submitted lines come from: the raw-mode line editor when stdin and
+/// stdout are both terminals, plain blocking line reads otherwise.
+sealed class PromptInput {
+  /// The next submitted line, or null to exit 0 (Ctrl-D, EOF).
+  Future<String?> readLine();
+
+  /// Cooked mode for a turn: the saved settings with ECHOCTL cleared.
+  void beforeTurn();
+
+  /// Hands the terminal back in its saved mode exactly, on every exit path.
+  void suspend();
+
+  /// A SIGINT arrived while no turn was running.
+  void onIdleInterrupt();
+}
+
+/// The prompt line editor (SPECIFICATION.md → Prompt line editor).
+final class EditorInput extends PromptInput {
+  EditorInput(String Function() status) : this._(KeyReader(), status);
+  EditorInput._(this._keys, String Function() status) : _editor = LineEditor(_keys, status: status);
+
+  final KeyReader _keys;
+  final LineEditor _editor;
+
+  @override
+  Future<String?> readLine() async => switch (await _editor.readLine()) {
+        Submitted(:final line) => line,
+        EndOfInput() => null,
+      };
+
+  @override
+  void beforeTurn() => TerminalMode.cooked();
+
+  @override
+  void suspend() => TerminalMode.restore();
+
+  /// ISIG is off while editing, so this is a `kill -INT` from outside: it
+  /// acts as the Ctrl-C key.
+  @override
+  void onIdleInterrupt() => _keys.inject(const Interrupt());
+}
 
 /// Blocking line reads on a helper isolate. The read is `readLineSync` on
 /// purpose (dart:io's async stdin never reports EOF on a FIFO on macOS); it
 /// runs off the main isolate so the main one stays free to handle SIGINT at
 /// the idle prompt. One line is read per request, so nothing is read ahead.
-final class LineReader {
-  LineReader._(this._requests, this._replies);
+final class PlainInput extends PromptInput {
+  PlainInput._(this._requests, this._replies);
 
   final SendPort _requests;
   final StreamIterator<Object?> _replies;
 
-  static Future<LineReader> start() async {
+  static Future<PlainInput> start() async {
     final port = ReceivePort();
     await Isolate.spawn(_serve, port.sendPort);
     final replies = StreamIterator<Object?>(port);
     await replies.moveNext();
-    return LineReader._(replies.current! as SendPort, replies);
+    return PlainInput._(replies.current! as SendPort, replies);
   }
 
   static void _serve(SendPort replies) {
@@ -196,65 +234,75 @@ final class LineReader {
     requests.listen((_) => replies.send(stdin.readLineSync(encoding: utf8)));
   }
 
-  /// The next line, or null at EOF.
+  @override
   Future<String?> readLine() async {
+    console.write(Style.prompt('> '));
+    await console.flush();
     _requests.send(null);
     await _replies.moveNext();
-    return _replies.current as String?;
+    final line = _replies.current as String?;
+    if (line == null) {
+      console.write('\n');
+    } else if (stdioType(stdin) == StdioType.terminal) {
+      console.markLineStart(); // the terminal echoed the line and its newline
+    }
+    return line;
+  }
+
+  @override
+  void beforeTurn() {}
+
+  @override
+  void suspend() {}
+
+  /// Without a TTY, SIGINT at the idle read exits 0.
+  @override
+  void onIdleInterrupt() {
+    console.freshLine();
+    console.flush().then((_) => exit(0));
   }
 }
 
-/// The plain line REPL: status line, `> ` prompt, a blocking line read, then
-/// the streamed turn. SIGINT cancels the turn in flight, and at the idle
-/// prompt exits 0 like Ctrl-D.
+bool get _interactiveTerminal =>
+    stdioType(stdin) == StdioType.terminal && stdioType(stdout) == StdioType.terminal;
+
+/// The REPL: status line, prompt, then each submitted line is a command or a
+/// turn. SIGINT cancels the turn in flight; a status line follows every turn.
 Future<int> runInteractive(ToolRegistry registry, SessionLog session, bool resumed) async {
   final agent = session.agent;
   final spec = agentSpec(agent);
   String status() => statusLine(session.pwd, agentName(agent), spec.model, session.contextUsed, contextWindow);
-  stdout.writeln(status());
+  console.line(status());
   if (resumed) printResumed(loadEntries(session.path));
-  final reader = await LineReader.start();
+  final PromptInput input = _interactiveTerminal ? EditorInput(status) : await PlainInput.start();
 
   CancelToken? inFlight;
-  final sigint = ProcessSignal.sigint.watch().listen((_) async {
+  final sigint = ProcessSignal.sigint.watch().listen((_) {
     if (inFlight case final token?) {
       token.cancel();
     } else {
-      stdout.writeln();
-      await stdout.flush();
-      exit(0);
+      input.onIdleInterrupt();
     }
   });
   var keysChecked = false;
-  var printStatus = false;
   try {
     while (true) {
-      if (printStatus) stdout.writeln(status());
-      printStatus = true;
-      stdout.write(bold('> '));
-      await stdout.flush();
-      final line = await reader.readLine();
-      if (line == null) {
-        stdout.writeln();
-        return 0;
-      }
-      final input = line.trim();
-      if (input.isEmpty) {
-        printStatus = false;
-        continue;
-      }
-      if (input.startsWith('/')) {
-        switch (input) {
+      final line = await input.readLine();
+      if (line == null) return 0;
+      final text = line.trim();
+      if (text.isEmpty) continue;
+      if (text.startsWith('/')) {
+        switch (text) {
           case '/exit' || '/quit':
             return 0;
           case '/help':
-            stdout.writeln(helpText);
+            console.write('/help\n/exit\n/quit\n');
           default:
-            stdout.writeln('unknown command: $input  (try /help)');
+            console.line('unknown command: $text  (try /help)');
         }
-        printStatus = false;
         continue;
       }
+      input.beforeTurn();
       if (!keysChecked) {
         try {
           checkKeys();
@@ -264,17 +312,19 @@ Future<int> runInteractive(ToolRegistry registry, SessionLog session, bool resum
           return 2;
         }
       }
-      session.appendMessage('user', agent, [TextBlock(input)]);
+      session.appendMessage('user', agent, [TextBlock(text)]);
       final token = inFlight = CancelToken();
       try {
-        await runTurn(registry, session, agent, emit: stdout.write, cancelToken: token);
+        await runTurn(registry, session, agent, cancelToken: token);
       } on Exception catch (error) {
-        stdout.writeln(red('error: $error'));
+        console.line(Style.error('error: $error'));
       } finally {
         inFlight = null;
       }
+      console.line(status());
     }
   } finally {
+    input.suspend();
     await sigint.cancel();
   }
 }
@@ -344,8 +394,36 @@ int _validate() {
   }
 }
 
+/// SIGTERM and SIGHUP end the process with the terminal restored (raw mode
+/// and bracketed paste off), exit status 128 + signal number.
+void _restoreOnSignals() {
+  for (final (signal, code) in [(ProcessSignal.sigterm, 143), (ProcessSignal.sighup, 129)]) {
+    signal.watch().listen((_) async {
+      TerminalMode.restore();
+      await console.flush();
+      exit(code);
+    });
+  }
+}
+
 Future<void> main(List<String> args) async {
-  final code = await run(args);
-  await stdout.flush();
-  exit(code);
+  _restoreOnSignals();
+  final code = await runZonedGuarded(
+    () async {
+      try {
+        return await run(args);
+      } finally {
+        TerminalMode.restore();
+      }
+    },
+    (error, stack) async {
+      // A crash must not leave the terminal raw.
+      TerminalMode.restore();
+      stderr.writeln('fatal: $error\n$stack');
+      await console.flush();
+      exit(1);
+    },
+  );
+  await console.flush();
+  exit(code ?? 1);
 }

@@ -6,11 +6,11 @@ See `../SPECIFICATION.md` for the shared architecture.
 
 ## Status
 
-Complete: steps 1–8, and the shared smoke test (`scripts/smoke.sh <bin> full`) passes 23/23 against real OpenAI and Anthropic.
+Complete: steps 1–8, and the shared smoke test (`scripts/smoke.sh <bin> full`) passes 25/25 against real OpenAI and Anthropic; `scripts/tui-test` passes 12/15 (the other three are harness/golden problems, see JOURNAL 2026-11-30).
 
 | Step | Feature                                    | Status |
 | ---- | ------------------------------------------ | ------ |
-| 1    | Hello REPL (plain line loop + status line) | done   |
+| 1    | Hello REPL (line editor + status line)     | done   |
 | 2    | Provider client (`openai`, non-streaming)  | done   |
 | 3    | SSE streaming, Ctrl-C (SIGINT) cancel      | done   |
 | 4    | JSONL session log + `--resume`             | done   |
@@ -49,12 +49,16 @@ Unknown flags and stray arguments exit 2, as does `--resume` with no matching se
 
 ### Interactive
 
-A plain line REPL: the status line (`cwd · agent · model · used/budget`, where `used` is in+out of the session agent's latest reply) is the first line printed, then a `> ` prompt. No raw mode, no footer, no escape sequences except color, and color only when stdout is a TTY and `NO_COLOR` is unset or empty. The transcript follows SPECIFICATION.md → Transcript format (`[coder] …`, `  ⊙ tool(args)`, `    → result`, `  ∘ delegate(…)`, `[cancelled]`, `error: …`); `--resume` replays the log in the same format.
+The status line (`cwd · agent · model · used/budget`, `used` = in+out of the session agent's latest reply) is the first line printed, then the `> ` prompt. Output follows SPECIFICATION.md → Terminal interaction cell for cell: transcript lines, SGR colors (only when stdout is a TTY and `NO_COLOR` is unset or empty), a status line after every turn that reached a provider. Tool output is not echoed; `--resume` replays the log in the same format.
 
-- Enter — submit prompt
-- Ctrl-C — cancel the in-flight request or tool (kills the `bash` process group) and return to the prompt; at the idle prompt it exits 0
-- Ctrl-D, `/exit`, `/quit` — exit 0
-- `/help` — list the commands; any other `/…` prints `unknown command: /…  (try /help)` and sends nothing
+When stdin and stdout are both terminals, input goes through the built-in prompt line editor (`lib/src/line_editor.dart`): UTF-8 aware editing on one horizontally scrolled row, the spec's key table (arrows, Home/End, word moves, Ctrl-U/K/W, history on Up/Down, bracketed paste, Ctrl-L), Ctrl-C clears the line, Ctrl-D on an empty line exits 0. Otherwise (pipes, the smoke test) lines are read plainly with a blocking `readLineSync`.
+
+Raw mode is set with `stty -f /dev/tty` (`-F` on Linux): `stty -g` saves the settings, then `-icanon -echo -isig -iexten -ixon -icrnl -brkint opost min 1 time 0`. dart:io's `stdin.lineMode` / `echoMode` cannot clear ISIG, IXON or ICRNL. The saved settings come back, with bracketed paste off, before every turn, on Ctrl-D, `/exit`, `/quit`, a fatal error (zone guard), SIGTERM (exit 143) and SIGHUP (exit 129).
+
+- Ctrl-C while a request or tool runs (cooked mode, SIGINT): cancel it, kill the `bash` process group, print `[cancelled]`
+- Ctrl-C at the prompt: a key; discards the line (`^C`), never exits. Without a TTY, SIGINT at the idle read exits 0
+- Ctrl-D on an empty line, `/exit`, `/quit`: exit 0
+- `/help` prints `/help`, `/exit`, `/quit`; any other `/…` prints `unknown command: /…  (try /help)` and sends nothing
 
 ## Environment
 
@@ -78,14 +82,15 @@ Provider defaults: `openai` runs `gpt-6-luna` for all three agents; `anthropic` 
 ## Layout
 
 ```text
-bin/tinyagent.dart     sealed Cli parse, --prompt / --debug-prompt, line REPL
+bin/tinyagent.dart     sealed Cli parse, --prompt / --debug-prompt, REPL (editor or plain input)
 lib/src/loop.dart      request rebuild + repair, safe buffer, stream loop, agent turn
-lib/src/transcript.dart transcript lines: tool call/result summaries, indented bash output
+lib/src/transcript.dart transcript lines: tool call/result summaries, line counting
 lib/src/core.dart      core types, content blocks, ULID, timestamps, truncation
 lib/src/session.dart   JSONL session log (lazy create, resume derived from the log)
 lib/src/providers.dart sealed Provider (openai / anthropic), Delta, SSE decoders
 lib/src/tools.dart     tool registry + all seven tools (bash in its own process group)
-lib/src/term.dart      color gating + status line
+lib/src/term.dart      SGR styles, status line, Console (fresh-line tracking), stty raw mode
+lib/src/line_editor.dart sealed KeyAction, byte decoder, display width, prompt line editor
 lib/src/agents.dart    per-agent provider/model resolution, key check, prompt rendering
 lib/src/embedded_prompts.dart  GENERATED from prompts/*.md by tool/embed_prompts.dart
 tool/embed_prompts.dart regenerates the embedded prompts; `just build` runs it first
@@ -96,7 +101,9 @@ prompts/*.md           shared prompt sources
 
 - Repair rule 5 (merge consecutive same-role messages, results first) runs for both providers, not only Anthropic; the OpenAI converter then splits the merged message back into `tool` messages followed by user text, so the wire result is the same.
 - No startup warning when SIGINT is inherited as ignored: dart:io cannot query a signal's disposition.
-- Esc-to-cancel is not implemented (needs raw mode; optional in the spec).
+- Submitting an empty line or a command (`/help`, unknown `/…`) keeps the terminal raw instead of restoring it and re-entering raw mode: with `stty` costing a process spawn each way, keys typed in that gap would be echoed and line-buffered by the kernel. Turns and every exit path restore it as specified; nothing visible differs.
+- Raw mode goes through the `stty` binary (two spawns per prompt, a few ms each), not `tcsetattr`: dart:io has no termios API, and `dart:ffi` would need per-OS struct layouts.
+- A `kill -INT` that arrives while the editor is active acts as the Ctrl-C key (with ISIG off, the terminal itself never sends one).
 - The idle timeout also covers the wait for response headers, not only the gap between body bytes: both are "no bytes received".
 - `task_list` output starts with a `# <title>` line before the `- [ ] t1 text` items; the same text is the system prompt's task snapshot.
 - `bash` logs written before 2026-11-30 end in `[exit=N]`; the transcript replay still reads that form.

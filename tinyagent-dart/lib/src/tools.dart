@@ -41,7 +41,6 @@ class ToolExecutionContext {
     required this.currentAgent,
     required this.depth,
     required this.runDelegate,
-    required this.emit,
     required this.cancelToken,
   });
 
@@ -50,8 +49,9 @@ class ToolExecutionContext {
   final String sessionId;
   final AgentKind currentAgent;
   final int depth;
-  final Future<String> Function(AgentKind agent, String brief) runDelegate;
-  final void Function(String text) emit;
+  /// Runs the sub-agent; its summary is an error result when it did not
+  /// end with `end_turn`.
+  final Future<ToolResult> Function(AgentKind agent, String brief) runDelegate;
   final CancelToken cancelToken;
 }
 
@@ -653,8 +653,7 @@ ToolRegistry makeRegistry() {
       if (context.depth >= 4) {
         return const ToolResult(content: 'max delegate depth reached', isError: true);
       }
-      final summary = await context.runDelegate(agent, brief);
-      return ToolResult(content: summary);
+      return context.runDelegate(agent, brief);
     },
   );
 
@@ -694,10 +693,7 @@ Future<ToolResult> runBash(String command, Duration timeout, ToolExecutionContex
   final pgid = pgidLine.future;
 
   final output = StringBuffer();
-  final drained = process.stdout.transform(utf8.decoder).listen((chunk) {
-    output.write(chunk);
-    context.emit(chunk);
-  }).asFuture<void>();
+  final drained = process.stdout.transform(utf8.decoder).listen(output.write).asFuture<void>();
 
   String? killedBy;
   Future<void> killGroup(String reason) async {

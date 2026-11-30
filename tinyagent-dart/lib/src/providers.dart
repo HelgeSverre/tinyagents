@@ -224,7 +224,11 @@ sealed class Provider {
       final response = await _post(client, key, body(request, stream: true), sse: true).timeout(idle);
       if (response.statusCode != 200) {
         final raw = await utf8.decoder.bind(response).join();
-        yield ErrorDelta('http ${response.statusCode}: ${errorMessage(raw)}');
+        // The provider's `error.message` only (SPECIFICATION.md → Transcript format).
+        yield ErrorDelta(switch (errorMessage(raw)) {
+          '' => 'http ${response.statusCode}',
+          final message => message,
+        });
         yield const Stop('error');
         return;
       }

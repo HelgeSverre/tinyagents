@@ -161,7 +161,11 @@ ProviderRequest buildRequest(ToolRegistry registry, AgentSpec spec, SessionLog s
 
 typedef StreamOutcome = ({List<ContentBlock> blocks, String stopReason, Usage usage, String? error});
 
-Future<StreamOutcome> runStreamLoop(Stream<Delta> stream, AgentKind agent, void Function(String) emit) async {
+/// Drains one provider stream: text is printed as it arrives behind the
+/// agent's prefix, tool calls are collected. A provider error is printed
+/// only by the session agent ([printErrors]); a sub-agent's error is shown
+/// once, in its `∘ delegate → error:` line.
+Future<StreamOutcome> runStreamLoop(Stream<Delta> stream, AgentKind agent, {required bool printErrors}) async {
   final blocks = <ContentBlock>[];
   final toolNames = <String, String>{};
   final toolInputs = <String, StringBuffer>{};
@@ -175,16 +179,20 @@ Future<StreamOutcome> runStreamLoop(Stream<Delta> stream, AgentKind agent, void 
     if (text.isNotEmpty) {
       blocks.add(TextBlock(text.toString()));
       text.clear();
-      emit('\n');
+      console.freshLine();
     }
   }
 
   await for (final delta in stream) {
     switch (delta) {
       case TextDelta(text: final chunk):
-        if (text.isEmpty) emit(cyan('[${agentName(agent)}] '));
+        if (chunk.isEmpty) break;
+        if (text.isEmpty) {
+          console.freshLine();
+          console.write(agentPrefix(agentName(agent)));
+        }
         text.write(chunk);
-        emit(chunk);
+        console.write(chunk);
       case ToolUseStart(:final callId, :final name):
         flushText();
         toolNames[callId] = name;
@@ -203,7 +211,7 @@ Future<StreamOutcome> runStreamLoop(Stream<Delta> stream, AgentKind agent, void 
       case ErrorDelta(:final message):
         flushText();
         error = message.trim();
-        emit('${red('error: ${message.trim()}')}\n');
+        if (printErrors) console.line(Style.error('error: $error'));
       case Stop(:final reason):
         stopReason = reason;
     }
@@ -238,17 +246,18 @@ typedef TurnResult = ({String text, String stopReason, String? error});
 /// One agent loop for [agent]: stream, run every tool call, loop until the
 /// model stops calling tools, the token is cancelled, or [loopCap] is hit.
 /// [depth] is 0 for the session agent and grows with each `delegate`.
+/// Output goes to [console]; the turn ends at column 0.
 Future<TurnResult> runTurn(
   ToolRegistry registry,
   SessionLog session,
   AgentKind agent, {
-  required void Function(String text) emit,
   required CancelToken cancelToken,
   int depth = 0,
 }) async {
   final spec = agentSpec(agent);
+  final topLevel = depth == 0;
   TurnResult cancelled(String text) {
-    if (depth == 0) emit('${dim('[cancelled]')}\n');
+    if (topLevel) console.line(Style.cancelled('[cancelled]'));
     return (text: text, stopReason: 'cancelled', error: null);
   }
 
@@ -256,13 +265,13 @@ Future<TurnResult> runTurn(
   for (var round = 1;; round++) {
     if (round > loopCap) {
       const message = 'stopped after $loopCap model round-trips';
-      emit('${red('error: $message')}\n');
+      if (topLevel) console.line(Style.error('error: $message'));
       return (text: finalText, stopReason: 'loop_cap', error: message);
     }
     final outcome = await runStreamLoop(
       spec.provider.stream(buildRequest(registry, spec, session), cancelToken),
       agent,
-      emit,
+      printErrors: topLevel,
     );
     if (cancelToken.cancelled || outcome.stopReason == 'cancelled') {
       // Keep partial text (no usage); half-streamed tool calls are dropped.
@@ -294,10 +303,8 @@ Future<TurnResult> runTurn(
         session.appendToolResult(agent, call.callId, ToolResult.cancelled);
         continue;
       }
-      emit('${toolCallLine(call.name, call.input)}\n');
-      final output = IndentedOutput(emit);
-      String? delegateSummary;
-      TurnResult? delegateEnd;
+      console.line(toolCallLine(call.name, call.input));
+      TurnResult? sub;
       var result = await registry.dispatch(
         call.name,
         call.input,
@@ -307,35 +314,36 @@ Future<TurnResult> runTurn(
           sessionId: session.id,
           currentAgent: agent,
           depth: depth,
-          emit: call.name == 'bash' ? output.write : emit,
           cancelToken: cancelToken,
           runDelegate: (target, brief) async {
             // The sub-agent's request: the brief plus its own earlier entries.
             session.appendDelegateStart(agent, target, call.callId, brief);
             session.appendMessage('user', target, [TextBlock(brief)]);
-            final sub = await runTurn(registry, session, target,
-                emit: emit, cancelToken: cancelToken, depth: depth + 1);
-            delegateEnd = sub;
-            final summary = switch (sub) {
+            final ended = sub = await runTurn(registry, session, target, cancelToken: cancelToken, depth: depth + 1);
+            final summary = switch (ended) {
               (text: final text, stopReason: 'end_turn', error: _) => text,
               (text: final text, :final stopReason, error: _) =>
                 '[${agentName(target)} stopped: $stopReason]${text.isEmpty ? '' : '\n$text'}',
             };
             session.appendDelegateEnd(agent, target, call.callId, summary);
-            return delegateSummary = summary;
+            return ToolResult(content: summary, isError: ended.error != null);
           },
         ),
       );
-      output.finish();
       if (cancelToken.cancelled) result = ToolResult.cancelled;
       session.appendToolResult(agent, call.callId, result);
-      emit(switch ((delegateSummary, delegateEnd)) {
-        (_, _) when cancelToken.cancelled && delegateEnd != null => '  ${dim('∘')} delegate → cancelled\n',
-        (_, (stopReason: 'cancelled', text: _, error: _)?) => '  ${dim('∘')} delegate → cancelled\n',
-        (_, (stopReason: _, text: _, :final error?)?) => '  ${dim('∘')} ${red('delegate → error: $error')}\n',
-        (final summary?, _) when !cancelToken.cancelled => '  ${dim('∘')} delegate → ${summary.length} chars\n',
-        _ => '${toolResultLine(call.name, result)}\n',
+      console.line(switch (sub) {
+        _ when cancelToken.cancelled && sub != null => delegateLine('delegate → cancelled'),
+        (stopReason: 'cancelled', text: _, error: _) => delegateLine('delegate → cancelled'),
+        (stopReason: _, text: _, :final error?) => delegateLine('delegate → error: $error'),
+        (stopReason: _, text: _, error: null) => delegateLine('delegate → ${result.content.runes.length} chars'),
+        null => toolResultLine(call.name, result),
       });
+      // A sub-agent's provider error ends this turn too; it was printed
+      // once, in the delegate line above.
+      if (sub case (stopReason: 'error', text: _, :final error)) {
+        return (text: finalText, stopReason: 'error', error: error);
+      }
     }
     if (cancelToken.cancelled) return cancelled(finalText);
   }
