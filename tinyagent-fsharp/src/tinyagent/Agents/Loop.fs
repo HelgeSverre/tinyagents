@@ -40,6 +40,14 @@ type LoopCtx = {
 // ---------------------------------------------------------------------------
 // Rebuilding a request from the log (SPEC → Data model)
 
+let private textBlock (text: string) =
+    buildElement (fun w ->
+        w.WriteStartObject()
+        w.WriteString("type", "text")
+        w.WriteString("text", text)
+        w.WriteEndObject())
+
+
 let private agentOf = function
     | Log.Message (_, _, _, a, _, _, _) -> Some a
     | Log.ToolUse (_, _, _, _, _, a) -> Some a
@@ -47,14 +55,18 @@ let private agentOf = function
     | Log.SessionStart _ | Log.DelegateStart _ | Log.DelegateEnd _ -> None
 
 // The entries tagged with `agent`, minus everything inside a delegate that
-// `agent` itself started (rule 1). Untagged legacy tool results are kept here;
+// `agent` itself started (rule 1). A `delegate_start` addressed to `agent` is
+// its user turn: the brief lives only there, so a sub-agent remembers earlier
+// delegations to it without a duplicate user message in the log. Untagged legacy tool results are kept here;
 // pairing drops them unless their call belongs to this agent (rule 3).
 // Each kept entry comes with its index in the log (its JSONL line number).
 let private entriesFor (agent: string) (entries: Log.Entry[]) : (int * Log.Entry)[] =
     let callers = Stack<string>()
     [| for i, e in Array.indexed entries do
         match e with
-        | Log.DelegateStart (_, _, from, _, _, _) -> callers.Push from
+        | Log.DelegateStart (_, _, from, toA, _, _) ->
+            if toA = agent && not (callers.Contains agent) then yield i, e
+            callers.Push from
         | Log.DelegateEnd _ -> if callers.Count > 0 then callers.Pop() |> ignore
         | _ when callers.Contains agent -> ()
         | _ ->
@@ -73,8 +85,9 @@ let private toTurns (entries: Log.Entry[]) : Wire.Turn[] =
         | Log.Message (_, _, Log.UserRole, _, content, _, _) -> Some (Wire.User content)
         | Log.Message (_, _, Log.AssistantRole, _, content, _, _) -> Some (Wire.Assistant content)
         | Log.ToolResult (_, _, callId, isError, content, _, _, _) -> Some (Wire.ToolOutput(callId, content, isError))
+        | Log.DelegateStart (_, _, _, _, _, brief) -> Some (Wire.User [| textBlock brief |])
         | Log.Message (_, _, Log.SystemRole, _, _, _, _)
-        | Log.SessionStart _ | Log.ToolUse _ | Log.DelegateStart _ | Log.DelegateEnd _ -> None)
+        | Log.SessionStart _ | Log.ToolUse _ | Log.DelegateEnd _ -> None)
 
 let interruptedResult = "[tool call interrupted: no result recorded]"
 
@@ -113,7 +126,7 @@ let repair (turns: Wire.Turn[]) : Wire.Turn[] =
     out.ToArray()
 
 let private isUserMessage = function
-    | Log.Message (_, _, Log.UserRole, _, _, _, _) -> true
+    | Log.Message (_, _, Log.UserRole, _, _, _, _) | Log.DelegateStart _ -> true
     | _ -> false
 
 // Newest entries within 30% of the context window, over the entries that go
@@ -178,13 +191,6 @@ let rec isCancel (ex: exn) =
     | :? AggregateException as a -> a.InnerExceptions |> Seq.exists isCancel
     | _ -> false
 
-let private textBlock (text: string) =
-    buildElement (fun w ->
-        w.WriteStartObject()
-        w.WriteString("type", "text")
-        w.WriteString("text", text)
-        w.WriteEndObject())
-
 let private toolUseBlock (cid: string) (name: string) (rawInput: string) =
     let input =
         try jsonString (if String.IsNullOrWhiteSpace rawInput then "{}" else rawInput)
@@ -217,7 +223,7 @@ let private streamOnce (spec: AgentSpec) (req: Wire.Request) (cancel: Cancellati
         | Wire.TextDelta t ->
             if not prefixed then
                 Term.newline ()
-                Term.write (Term.cyan (sprintf "[%s] " agent))
+                Term.write (Term.agentPrefix agent + " ")
                 prefixed <- true
             text.Append t |> ignore
             Term.write t
@@ -267,10 +273,10 @@ let private oneLine (max: int) (s: string) =
     let s = s.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ').Trim()
     if s.Length > max then s.Substring(0, max - 1) + "…" else s   // 79 chars + `…`
 
+// Number of `\n`, plus one for a non-empty unterminated last line.
 let private lineCount (s: string) =
-    match s.TrimEnd('\n') with
-    | "" -> 0
-    | t -> t.Split('\n').Length
+    let newlines = s |> Seq.filter ((=) '\n') |> Seq.length
+    if s.Length > 0 && not (s.EndsWith "\n") then newlines + 1 else newlines
 
 let private argSummary (name: string) (input: JsonElement) =
     let str k = getString input k |> Option.defaultValue ""
@@ -303,7 +309,7 @@ let private resultSummary (name: string) (input: JsonElement) (r: ToolResult) =
         let t = r.Content.TrimEnd('\n')
         match t.LastIndexOf '\n' with
         | -1 -> "", t
-        | i -> t.Substring(0, i), t.Substring(i + 1)
+        | i -> t.Substring(0, i + 1), t.Substring(i + 1)
     match name with
     | "bash" when lastLine.StartsWith "exit=" -> sprintf "%s · %d lines" lastLine (lineCount body)
     | "bash" when lastLine.StartsWith "killed after " -> lastLine
@@ -321,16 +327,40 @@ let private resultSummary (name: string) (input: JsonElement) (r: ToolResult) =
 
 let cancelledResult = fail "[cancelled by user]"
 
-// Runs one call, printing its transcript lines. A cancel (SIGINT) during the
-// call yields `[cancelled by user]`; the caller logs it and then stops.
+// A provider failure ends the turn: no assistant message is written and the
+// top level prints `error: <message>`.
+exception ProviderError of string
+
+// A turn ended by a sub-agent's provider error. The message was already
+// printed once, in the `∘ delegate → error: …` line.
+exception TurnAborted of string
+
+// Raised by the `Delegate` callback when the sub-agent's turn failed: the
+// caller prints it in its delegate line, logs the result, then aborts.
+exception DelegateFailed of string
+
+let private firstLine (s: string) = s.TrimStart('\n').Split('\n').[0]
+
+// Transcript lines (SPEC → Transcript format → Colors): leading spaces default,
+// the rest one SGR span.
+let private callLine (s: string) = Term.line ("  " + Term.yellow s)
+let private delegateLine (s: string) = Term.line ("  " + Term.magenta s)
+let private resultLine (isError: bool) (s: string) =
+    Term.line ("    " + (if isError then Term.red else Term.grey) ("→ " + s))
+
+// Runs one call, printing its transcript lines (tool output itself is not
+// echoed). A cancel during the call yields `[cancelled by user]`; the caller
+// logs it and then stops. The second value is Some message when a sub-agent's
+// failure must end this turn too.
 let private runTool (spec: AgentSpec) (ctx: LoopCtx) (callId: string) (name: string) (input: JsonElement) (cancel: CancellationToken) =
     if name = "delegate" then
         let brief = (getString input "brief" |> Option.defaultValue "").Replace('\n', ' ')
         let brief = if brief.Length > 60 then brief.Substring(0, 60) else brief
-        Term.line (Term.grey (sprintf "  ∘ delegate(%s, \"%s\")" (getString input "agent" |> Option.defaultValue "") brief))
+        delegateLine (sprintf "∘ delegate(%s, \"%s\")" (getString input "agent" |> Option.defaultValue "") brief)
     else
-        Term.line (Term.grey (sprintf "  ⊙ %s(%s)" name (argSummary name input)))
+        callLine (sprintf "⊙ %s(%s)" name (argSummary name input))
     let mutable started = false
+    let mutable aborted = None
     let result =
         try
             if name = "delegate" then
@@ -340,35 +370,83 @@ let private runTool (spec: AgentSpec) (ctx: LoopCtx) (callId: string) (name: str
             else
                 match Registry.tryFind spec.Tools name with
                 | None -> fail (sprintf "tool not found: %s" name)
-                | Some tool ->
-                    let io = { Emit = (fun l -> Term.line (Term.grey ("    " + l))); Cancel = cancel }
-                    tool.Run input io
+                | Some tool -> tool.Run input { Emit = ignore; Cancel = cancel }
         with
         | ex when isCancel ex || cancel.IsCancellationRequested -> cancelledResult
+        | DelegateFailed msg ->
+            started <- true
+            aborted <- Some msg
+            fail msg
         | ex -> fail (sprintf "%s: %s" name ex.Message)
     let result = if cancel.IsCancellationRequested then cancelledResult else result
     match result with
-    | _ when cancel.IsCancellationRequested && name = "delegate" -> Term.line (Term.yellow "  ∘ delegate → cancelled")
-    | _ when cancel.IsCancellationRequested -> Term.line (Term.yellow "    → cancelled")
-    | r when name = "delegate" && not r.IsError -> Term.line (Term.grey (sprintf "  ∘ delegate → %d chars" r.Content.Length))
-    | r when name = "delegate" && started ->
-        Term.line (Term.red ("  ∘ delegate → error: " + oneLine 80 (r.Content.TrimStart('\n').Split('\n').[0])))
-    | r -> Term.line ((if r.IsError then Term.red else Term.grey) ("    → " + resultSummary name input r))
-    result
+    | _ when cancel.IsCancellationRequested && name = "delegate" -> delegateLine "∘ delegate → cancelled"
+    | _ when cancel.IsCancellationRequested -> resultLine false "cancelled"
+    | r when name = "delegate" && not r.IsError -> delegateLine (sprintf "∘ delegate → %d chars" r.Content.Length)
+    | r when name = "delegate" && started -> delegateLine ("∘ delegate → error: " + oneLine 80 (firstLine r.Content))
+    | r ->
+        let summary = resultSummary name input r
+        resultLine (summary.StartsWith "error: ") summary
+    result, aborted
+
+// ---------------------------------------------------------------------------
+// Resume: the earlier turns, printed again in the transcript format
+
+let replay (entries: Log.Entry[]) =
+    let calls = Dictionary<string, string * JsonElement>()
+    let started = HashSet<string>()   // delegates that ran (not refused)
+    for e in entries do
+        match e with
+        | Log.Message (_, _, Log.UserRole, _, content, _, _) ->
+            Term.line (Term.bold "> " + Wire.textOf content "")
+        | Log.Message (_, _, Log.AssistantRole, agent, content, _, stop) ->
+            match Wire.textOf content "" with
+            | "" -> ()
+            | text ->
+                Term.newline ()
+                Term.write (Term.agentPrefix agent + " " + text)
+                Term.newline ()
+            if stop = Some "cancelled" then Term.line (Term.yellow "[cancelled]")
+        | Log.ToolUse (_, _, callId, name, input, _) ->
+            calls.[callId] <- (name, input)
+            if name = "delegate" then
+                let brief = (getString input "brief" |> Option.defaultValue "").Replace('\n', ' ')
+                let brief = if brief.Length > 60 then brief.Substring(0, 60) else brief
+                delegateLine (sprintf "∘ delegate(%s, \"%s\")" (getString input "agent" |> Option.defaultValue "") brief)
+            else
+                callLine (sprintf "⊙ %s(%s)" name (argSummary name input))
+        | Log.ToolResult (_, _, callId, isError, content, truncated, originalBytes, _) ->
+            let r = { Content = content; IsError = isError; Truncated = truncated; OriginalBytes = originalBytes }
+            match calls.TryGetValue callId with
+            | true, (_, _) when content = cancelledResult.Content && isError ->
+                if fst calls.[callId] = "delegate" then delegateLine "∘ delegate → cancelled" else resultLine false "cancelled"
+            | true, ("delegate", _) when not isError -> delegateLine (sprintf "∘ delegate → %d chars" content.Length)
+            | true, ("delegate", _) when started.Contains callId ->
+                delegateLine ("∘ delegate → error: " + oneLine 80 (firstLine content))
+            | true, ("delegate", _) -> resultLine true ("error: " + oneLine 80 (firstLine content))
+            | true, (name, input) ->
+                let summary = resultSummary name input r
+                resultLine (summary.StartsWith "error: ") summary
+            | _ -> ()
+        | Log.DelegateStart (_, _, _, _, parentCallId, _) -> started.Add parentCallId |> ignore
+        | Log.SessionStart _ | Log.Message _ | Log.DelegateEnd _ -> ()
 
 // ---------------------------------------------------------------------------
 // The agent step
 
 // One agent loop for `spec`: stream, run every tool call in the reply
 // (whatever the stop_reason says), loop until a reply has no tool calls.
-// Returns the final assistant text and how the loop ended: the provider's
-// stop_reason, "error" (nothing written for that reply) or "loop_cap" (50
-// round-trips; a delegated sub-agent gets its own 50). A cancel logs what it
-// interrupted, then raises OperationCanceledException.
-let runAgent (spec: AgentSpec) (ctx: LoopCtx) (userText: string) (cancel: CancellationToken) : string * string =
+// `prompt` is the user text to log first; None for a delegated sub-agent,
+// whose brief is already in the log as its `delegate_start`. Returns the
+// final assistant text and the provider's stop_reason, or "loop_cap" (50
+// round-trips; a delegated sub-agent gets its own 50). A provider error raises
+// ProviderError; a cancel logs what it interrupted, then raises
+// OperationCanceledException.
+let runAgent (spec: AgentSpec) (ctx: LoopCtx) (prompt: string option) (cancel: CancellationToken) : string * string =
     let agent = kindStr spec.Kind
     let append e = ctx.Writer.Append e
-    append (Log.Message(Ulid.create(), Time.nowIso(), Log.UserRole, agent, [| textBlock userText |], None, None))
+    prompt |> Option.iter (fun text ->
+        append (Log.Message(Ulid.create(), Time.nowIso(), Log.UserRole, agent, [| textBlock text |], None, None)))
 
     let rec step round lastText =
         if round >= maxRoundTrips then
@@ -380,9 +458,7 @@ let runAgent (spec: AgentSpec) (ctx: LoopCtx) (userText: string) (cancel: Cancel
                 if partial.Length > 0 then
                     append (Log.Message(Ulid.create(), Time.nowIso(), Log.AssistantRole, agent, partial, None, Some "cancelled"))
                 raise (OperationCanceledException cancel)
-            | ProviderFailed msg ->
-                Term.line (Term.red ("error: " + msg))
-                lastText, "error"
+            | ProviderFailed msg -> raise (ProviderError msg)
             | Reply (blocks, stopReason, usage) ->
                 usage |> Option.iter ctx.OnUsage
                 let text = Wire.textOf blocks ""
@@ -395,8 +471,9 @@ let runAgent (spec: AgentSpec) (ctx: LoopCtx) (userText: string) (cancel: Cancel
                     for (callId, name, input) in calls do
                         cancel.ThrowIfCancellationRequested()
                         append (Log.ToolUse(Ulid.create(), Time.nowIso(), callId, name, input, agent))
-                        let r = runTool spec ctx callId name input cancel
+                        let r, aborted = runTool spec ctx callId name input cancel
                         append (Log.ToolResult(Ulid.create(), Time.nowIso(), callId, r.IsError, r.Content, r.Truncated, r.OriginalBytes, agent))
+                        aborted |> Option.iter (fun msg -> raise (TurnAborted msg))
                     cancel.ThrowIfCancellationRequested()
                     step (round + 1) text
     step 0 ""

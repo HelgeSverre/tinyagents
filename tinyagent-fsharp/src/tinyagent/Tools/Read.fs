@@ -42,7 +42,10 @@ let run (input: System.Text.Json.JsonElement) (_io: ToolIo) : ToolResult =
                 if isBinary bytes then fail (sprintf "read: '%s' looks binary; refuse" path)
                 else
                     let text = Encoding.UTF8.GetString bytes
-                    let lines = text.Split '\n'
+                    // A final `\n` ends the last line; it does not start another.
+                    let lines =
+                        if text = "" then [||]
+                        else (if text.EndsWith "\n" then text.Substring(0, text.Length - 1) else text).Split '\n'
                     let sliced =
                         lines
                         |> Array.skip (min offset lines.Length)

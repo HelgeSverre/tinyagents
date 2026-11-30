@@ -209,7 +209,10 @@ let streamSse
     headersCts.CancelAfter Timeout.InfiniteTimeSpan
     if not resp.IsSuccessStatusCode then
         let! body = resp.Content.ReadAsStringAsync ct
-        onError (sprintf "HTTP %d: %s" (int resp.StatusCode) (errorMessage body))
+        // The provider's `error.message` only (SPEC → Transcript format).
+        match (errorMessage body).Trim() with
+        | "" -> onError (sprintf "HTTP %d" (int resp.StatusCode))
+        | msg -> onError msg
     else
         let! raw = resp.Content.ReadAsStreamAsync ct
         use stream = new IdleStream(raw, idle, ct)

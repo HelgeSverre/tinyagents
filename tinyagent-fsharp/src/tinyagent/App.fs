@@ -37,11 +37,9 @@ let usage = """usage: tinyagent-fsharp [--agent explorer|planner|coder] [--resum
   --context-window <n>  override TINYAGENT_CONTEXT_WINDOW (track extra)
 
 REPL commands: /help; /exit, /quit (or Ctrl-D) quit.
-Ctrl-C cancels a running request or tool; at the idle prompt it exits."""
+Ctrl-C cancels a running request or tool; at the prompt it clears the line."""
 
-let commandHelp = """/help   list commands
-/exit   exit (same as Ctrl-D)
-/quit   exit (same as Ctrl-D)"""
+let commandHelp = "/help\n/exit\n/quit"
 
 let parseArgs (argv: string[]) : Result<ParsedArgs, string> =
     let rec go (p: ParsedArgs) args =
@@ -157,28 +155,40 @@ let openSession (args: ParsedArgs) : Result<Session, string> =
     | Some id -> resume id
 
 // ---------------------------------------------------------------------------
-// SIGINT: cancels the in-flight turn; at the idle prompt it exits like Ctrl-D.
+// Signals. SIGINT cancels the in-flight turn; with no turn running (piped
+// stdin, or a kill(1) at the prompt — the editor reads Ctrl-C as a key) it
+// exits like Ctrl-D. SIGTERM and SIGHUP restore the terminal, then exit.
 
 let mutable private inFlight : CancellationTokenSource option = None
 
-let private installSigint () =
-    PosixSignalRegistration.Create(PosixSignal.SIGINT, fun ctx ->
-        ctx.Cancel <- true
-        match Volatile.Read &inFlight with
-        | Some cts -> (try cts.Cancel() with _ -> ())
-        | None ->
-            Term.newline ()
-            exit 0)
+let private installSignals () : IDisposable =
+    let sigint =
+        PosixSignalRegistration.Create(PosixSignal.SIGINT, fun ctx ->
+            ctx.Cancel <- true
+            match Volatile.Read &inFlight with
+            | Some cts -> (try cts.Cancel() with _ -> ())
+            | None ->
+                Term.restore ()
+                Term.newline ()
+                exit 0)
+    let fatal (signal: PosixSignal) code =
+        PosixSignalRegistration.Create(signal, fun ctx ->
+            ctx.Cancel <- true
+            Term.restore ()
+            exit code)
+    let regs = [ sigint; fatal PosixSignal.SIGTERM 143; fatal PosixSignal.SIGHUP 129 ]
+    { new IDisposable with member _.Dispose() = for r in regs do r.Dispose() }
 
 // How a turn ended; maps onto the --prompt exit code.
 type TurnOutcome =
     | Finished of stopReason: string
     | Cancelled
     | Failed of string
+    | Aborted                           // already reported in a delegate line
 
 let exitCode = function
     | Finished "end_turn" -> 0
-    | Finished _ | Cancelled | Failed _ -> 1
+    | Finished _ | Cancelled | Failed _ | Aborted -> 1
 
 // ---------------------------------------------------------------------------
 // The session driver: interactive REPL or one headless turn.
@@ -196,7 +206,7 @@ let run (args: ParsedArgs) (resolved: Resolved) : int =
         2
     | None ->
 
-    use _sigint = installSigint ()
+    use _signals = installSignals ()
     let specs =
         Map.ofList [
             Coder,    buildCoder    (resolved Coder)    session.Id Delegate.tool
@@ -233,17 +243,21 @@ let run (args: ParsedArgs) (resolved: Resolved) : int =
             | Some ((Explorer | Planner) as sub) ->
                 let w = writer.Force()
                 w.Append (Log.DelegateStart(Ulid.create(), Time.nowIso(), kindStr caller, target, callId, brief))
-                let outcome = try Ok (Loop.runAgent specs.[sub] (makeCtx sub) brief ct) with ex -> Error ex
+                // The brief is the sub-agent's user turn via delegate_start.
+                let outcome = try Ok (Loop.runAgent specs.[sub] (makeCtx sub) None ct) with ex -> Error ex
                 let summary =
                     match outcome with
                     | Ok (text, _) -> text
                     | Error ex when Loop.isCancel ex -> "(cancelled)"
+                    | Error (Loop.ProviderError msg | Loop.TurnAborted msg) -> sprintf "(failed: %s)" msg
                     | Error ex -> sprintf "(failed: %s)" ex.Message
                 w.Append (Log.DelegateEnd(Ulid.create(), Time.nowIso(), kindStr caller, target, callId, summary))
                 match outcome with
                 | Ok (text, "end_turn") -> ok text, true
                 | Ok (text, stop) -> fail (sprintf "%s ended with stop_reason %s: %s" target stop text), true
                 | Error ex when Loop.isCancel ex -> raise ex
+                // A sub-agent's provider error ends the caller's turn too.
+                | Error (Loop.ProviderError msg | Loop.TurnAborted msg) -> raise (Loop.DelegateFailed msg)
                 | Error ex -> fail (sprintf "delegate error: %s" ex.Message), true
             | _ -> fail (sprintf "delegate: unknown agent %s (expected explorer or planner)" target), false
     and makeCtx (kind: AgentKind) : Loop.LoopCtx =
@@ -259,17 +273,20 @@ let run (args: ParsedArgs) (resolved: Resolved) : int =
         Volatile.Write(&inFlight, Some cts)
         let outcome =
             try
-                let _, stop = Loop.runAgent specs.[active] (makeCtx active) text cts.Token
+                let _, stop = Loop.runAgent specs.[active] (makeCtx active) (Some text) cts.Token
                 Finished stop
             with
             | _ when cts.IsCancellationRequested -> Cancelled
             | ex when Loop.isCancel ex -> Cancelled
+            | Loop.ProviderError msg -> Failed msg
+            | Loop.TurnAborted _ -> Aborted
             | ex -> Failed ex.Message
         Volatile.Write(&inFlight, None)
         match outcome with
-        | Finished _ -> ()
+        | Finished _ | Aborted -> ()
         | Cancelled -> Term.line (Term.yellow "[cancelled]")
         | Failed msg -> Term.line (Term.red ("error: " + msg))
+        Term.newline ()
         outcome
 
     let code =
@@ -279,35 +296,44 @@ let run (args: ParsedArgs) (resolved: Resolved) : int =
             Term.err (sprintf "session: %s" session.Path)
             exitCode (runTurn prompt)
         | Interactive | Help | DebugPrompt _ ->
-            // The status line is the first thing printed: no banner, no replay.
+            // The status line is the first thing printed (no banner); a resumed
+            // session then shows its earlier turns.
             if session.IsResume then used <- lastUsage active
+            let status () = Term.statusLine (Paths.homeShorten session.Cwd) (kindStr active) specs.[active].Model used ctxWindow
+            let editor = if Term.interactive then Some (LineEditor.Editor()) else None
+            let readInput () =
+                match editor with
+                | Some ed -> ed.Read status
+                | None ->
+                    Term.write (Term.bold "> ")
+                    Term.readLine () |> Option.map (fun l -> l.Trim())
+            Term.line (status ())
+            if session.IsResume then Loop.replay (Log.readAll session.Path)
+            // The status line follows every turn that reached a provider;
+            // commands and empty lines only bring back the prompt.
             let rec loop () =
-                Term.line (Term.dim (Term.statusLine (Paths.homeShorten session.Cwd) (kindStr active) specs.[active].Model used ctxWindow))
-                Term.write (Term.bold "> ")
-                match Term.readLine () with
+                match readInput () with
                 | None ->
                     Term.newline ()
                     0
-                | Some line ->
-                    // Commands match exactly; nothing starting with `/` reaches the model.
-                    match line with
-                    | "/exit" | "/quit" -> 0
-                    | "/help" ->
-                        Term.line commandHelp
+                | Some "" -> loop ()
+                | Some ("/exit" | "/quit") -> 0
+                | Some "/help" ->
+                    Term.line commandHelp
+                    loop ()
+                | Some cmd when cmd.StartsWith "/" ->
+                    Term.line (sprintf "unknown command: %s  (try /help)" cmd)
+                    loop ()
+                | Some text ->
+                    match missingKey resolved with
+                    | Some var ->
+                        Term.err (notSet var)   // before the user message is appended
+                        2
+                    | None ->
+                        runTurn text |> ignore
+                        Term.line (status ())
                         loop ()
-                    | cmd when cmd.StartsWith "/" ->
-                        Term.line (sprintf "unknown command: %s  (try /help)" cmd)
-                        loop ()
-                    | _ when String.IsNullOrWhiteSpace line -> loop ()
-                    | text ->
-                        match missingKey resolved with
-                        | Some var ->
-                            Term.err (notSet var)   // before the user message is appended
-                            2
-                        | None ->
-                            runTurn (text.Trim()) |> ignore
-                            loop ()
-            loop ()
+            try loop () finally Term.restore ()
 
     if writer.IsValueCreated then (writer.Value :> IDisposable).Dispose()
     code

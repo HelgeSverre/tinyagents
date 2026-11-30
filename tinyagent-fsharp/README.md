@@ -4,11 +4,11 @@ F# / .NET 10 implementation of [tinyagent](../SPECIFICATION.md) — a minimal, s
 
 ## Status
 
-Steps 1–8 complete and conforming to the current spec (2026-11-30): one agent per session, the transcript format, `/help`-only commands, byte-based safe-buffer estimate, cancelled-turn logging, `git_branch` in `session_start`, 0700/0600 permissions. `scripts/smoke.sh <bin> full` passes 23/23 against real OpenAI and Anthropic.
+Steps 1–8 complete and conforming to the current spec (2026-11-30), including the terminal-UI contract: prompt line editor, cell-exact rendering and colors. `scripts/smoke.sh <bin> full` passes against real OpenAI and Anthropic; `scripts/tui-test <bin>` passes 15/15.
 
 | Step                                       | Status                                                                                       |
 | ------------------------------------------ | -------------------------------------------------------------------------------------------- |
-| 1. Hello REPL                              | done — plain line REPL, status line first and per turn, Ctrl-D / `/exit` exits               |
+| 1. Hello REPL                              | done — prompt line editor (raw mode only while editing), status line, Ctrl-D / `/exit` exits |
 | 2. Provider client (non-streaming)         | done — `--debug-prompt "…"` against the coder's provider (default `openai` / `gpt-6-luna`)   |
 | 3. Streaming (OpenAI + Anthropic)          | done — tokens appear inline                                                                  |
 | 4. JSONL session log                       | done — `~/.tinyagent/sessions/<ulid>.jsonl` only (no `.meta.json`), `--resume <id\|last>`    |
@@ -65,34 +65,36 @@ Unknown flags, a bad `--agent`, an unknown provider and a missing session exit 2
 
 ## Interactive REPL
 
-Plain line-based. The first line printed is the status line (`cwd · agent · model · used/budget`, dim on a TTY), repeated before each `> ` prompt; `used` is in+out of the session agent's latest assistant message. Input is read with the kernel's canonical line discipline. Replies and tool calls follow the spec's transcript format:
+The first line printed is the status line (`cwd · agent · model · used/budget`, bright black); it is printed again after every turn that reached a provider, not after commands, empty lines or Ctrl-C at the prompt. `used` is in+out of the session agent's latest assistant message. A resumed session prints the status line, then its earlier turns in the transcript format.
+
+When stdin and stdout are both terminals, input goes through the built-in prompt line editor (`LineEditor.fs`): termios raw mode via P/Invoke `tcgetattr`/`tcsetattr` only while editing, bracketed paste, UTF-8 decoding, the spec's key table (arrows, Home/End, word moves, Ctrl-U/K/W, Delete, history, Ctrl-L, Ctrl-C clears the line), horizontal scrolling with the spec's display-width table. Before every turn the saved termios comes back with `ECHOCTL` cleared (so a cancelling Ctrl-C is not echoed as `^C`); every exit path restores it exactly (Ctrl-D, `/exit`, exceptions, SIGTERM → 143, SIGHUP → 129). With piped stdin the REPL reads plain lines (`printf 'say hi\n' | tinyagent-fsharp`).
 
 ```
+> prompt
 [coder] text…
   ⊙ bash(ls)
-    <bash output, indented>
     → exit=0 · 4 lines
   ∘ delegate(explorer, "<brief, 60 chars>")
 [explorer] …
   ∘ delegate → 312 chars
 [cancelled]
-error: <provider error>
+error: <provider error.message>
 ```
 
-No raw mode, no alternate screen, no cursor movement. Color only when stdout is a TTY and `NO_COLOR` is unset or empty.
+Tool output is not echoed. Color only when stdout is a TTY and `NO_COLOR` is unset or empty.
 
-- Commands: `/help`; `/exit`, `/quit` or Ctrl-D quit (exit 0). Any other `/…` prints `unknown command: /…  (try /help)` and sends nothing.
-- There is no agent switching; the other agents are reached through `delegate`.
-- Ctrl-C (SIGINT) while a request or tool runs cancels it (the bash process tree is killed), logs partial text with `stop_reason: "cancelled"` / the tool as `[cancelled by user]`, and returns to the prompt; at the idle prompt it exits 0. In `--prompt` mode it exits 1.
+- Commands: `/help` (prints `/help`, `/exit`, `/quit`); `/exit`, `/quit` or Ctrl-D on an empty line quit (exit 0). Any other `/…` prints `unknown command: /…  (try /help)` and sends nothing.
+- Ctrl-C (SIGINT) while a request or tool runs cancels it (the bash process tree is killed), logs partial text with `stop_reason: "cancelled"` / the tool as `[cancelled by user]`, and returns to the prompt. At the editor prompt Ctrl-C is a key and clears the line. With piped stdin SIGINT at the idle read exits 0; in `--prompt` mode it exits 1.
+- A sub-agent's provider error ends the caller's turn; the error is printed once, in `∘ delegate → error: …`.
 - A missing API key on the first submit exits 2; the session file is created lazily, so nothing is left behind.
-- Works with piped stdin or a fifo: `printf 'say hi\n' | tinyagent-fsharp`.
 
 ## Layout
 
 ```
 src/tinyagent/
   Common.fs                # Ulid, Time, Paths, Git
-  Term.fs                  # fd-level stdout/stderr/stdin, color gate, status line
+  Term.fs                  # fd-level stdout/stderr/stdin, termios raw/cooked, TIOCGWINSZ, colors, status line
+  LineEditor.fs            # prompt line editor: Key DU, pure edit/history, byte decoder, horizontal scroll
   Resources.fs             # embedded prompt reader
   Providers/
     Json.fs                # JsonElement helpers (no DU JSON dep)
