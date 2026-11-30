@@ -50,15 +50,30 @@ _Not started. These get picked up once the spec and the reference tracks are tig
 _Pick any track and run it. The command surface is identical across every complete track._
 
 ```sh
-export ANTHROPIC_API_KEY=sk-replace-with-your-key
-export GROQ_API_KEY=gsk_replace_with_your_key
+cp .env.example .env        # add OPENAI_API_KEY (and ANTHROPIC_API_KEY if you use it)
 
 cd tinyagent-ocaml          # or -fsharp, -nim, -dart
 just                        # list recipes
 just dev ~/code/my-project  # build and launch the agent in that directory
+tinyagent-ocaml --prompt "summarize this repo"   # one headless turn, after `just install`
 ```
 
-**Per-implementation prerequisites** (OCaml switch, .NET SDK, Nim toolchain, and so on) are documented in each `tinyagent-<lang>/README.md`.
+Every `Justfile` loads the repo-root `.env`. **Per-implementation prerequisites** (OCaml switch, .NET SDK, Nim toolchain, and so on) are documented in each `tinyagent-<lang>/README.md`.
+
+### Providers
+
+Two wire formats, no provider-specific clients. Defaults to OpenAI `gpt-6-luna` for all three agents.
+
+| Variable                                                  | Effect                                                              |
+| --------------------------------------------------------- | ------------------------------------------------------------------- |
+| `TINYAGENT_PROVIDER`                                      | `openai` (default, Chat Completions) or `anthropic` (Messages)      |
+| `TINYAGENT_MODEL`                                         | Model for every agent                                               |
+| `TINYAGENT_<AGENT>_PROVIDER`, `TINYAGENT_<AGENT>_MODEL`   | Per agent: `EXPLORER`, `PLANNER`, `CODER`                           |
+| `OPENAI_BASE_URL`                                         | Any OpenAI-compatible server — Groq, OpenRouter, Ollama, vLLM, …    |
+| `ANTHROPIC_BASE_URL`                                      | Any Anthropic-compatible server or proxy                            |
+| `OPENAI_REASONING_EFFORT`                                 | Defaults to `none` (required for tools on OpenAI reasoning models); empty omits it |
+
+Full contract: [`SPECIFICATION.md` → Providers](SPECIFICATION.md#providers).
 
 ---
 
