@@ -6,33 +6,30 @@ local_bin := env_var_or_default("LOCAL_BIN", env_var("HOME") + "/.local/bin")
 project_dir := justfile_directory()
 built_bin := project_dir + "/tinyagent-sema"
 
+[private]
 default:
     @just --list
 
-# Build + run. Optional path is used as the session's starting cwd.
+# Build and run in [path]
 dev path=".":
     @just build
     cd "{{path}}" && "{{built_bin}}"
 
-# Build the binary (debug profile).
 build:
     cd "{{project_dir}}" && sema build src/main.sema --include prompts -o tinyagent-sema
 
-# Release build (optimized, for install).
 build-release:
     cd "{{project_dir}}" && sema build src/main.sema --include prompts -o tinyagent-sema  # no distinct release profile yet; revisit if sema grows one
 
-# Remove build artifacts.
 clean:
     rm -f "{{built_bin}}"
 
-# Install the release binary to ~/.local/bin (or $LOCAL_BIN).
+# Release build → $LOCAL_BIN (default ~/.local/bin)
 install: build-release
     mkdir -p "{{local_bin}}"
     install -m 0755 "{{built_bin}}" "{{local_bin}}/{{bin_name}}"
     @echo "installed: {{local_bin}}/{{bin_name}}"
 
-# Remove the installed binary.
 uninstall:
     rm -f "{{local_bin}}/{{bin_name}}"
     @echo "uninstalled: {{local_bin}}/{{bin_name}}"

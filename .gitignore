@@ -33,3 +33,6 @@ tmp/
 # --- Agent scratch ---
 .claude/
 .aider*
+
+# just test logs
+.smoke/

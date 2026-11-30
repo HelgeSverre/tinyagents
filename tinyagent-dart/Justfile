@@ -7,33 +7,30 @@ project_dir := justfile_directory()
 built_bin := project_dir + "/build/debug/tinyagent-dart"
 release_bin := project_dir + "/build/release/tinyagent-dart"
 
+[private]
 default:
     @just --list
 
-# Build + run. Optional path is used as the session's starting cwd.
+# Build and run in [path]
 dev path=".":
     cd "{{project_dir}}" && dart pub get && dart run tool/embed_prompts.dart
     cd "{{path}}" && dart run "{{project_dir}}/bin/tinyagent.dart"
 
-# Build the binary (debug profile).
 build:
     cd "{{project_dir}}" && dart pub get && dart run tool/embed_prompts.dart && mkdir -p build/debug && dart compile exe bin/tinyagent.dart -o build/debug/tinyagent-dart
 
-# Release build (optimized, for install).
 build-release:
     cd "{{project_dir}}" && dart pub get && dart run tool/embed_prompts.dart && mkdir -p build/release && dart compile exe bin/tinyagent.dart -o build/release/tinyagent-dart
 
-# Remove build artifacts.
 clean:
     rm -rf "{{project_dir}}/build" "{{project_dir}}/.dart_tool" "{{project_dir}}/pubspec.lock"
 
-# Install the release binary to ~/.local/bin (or $LOCAL_BIN).
+# Release build → $LOCAL_BIN (default ~/.local/bin)
 install: build-release
     mkdir -p "{{local_bin}}"
     install -m 0755 "{{release_bin}}" "{{local_bin}}/{{bin_name}}"
     @echo "installed: {{local_bin}}/{{bin_name}}"
 
-# Remove the installed binary.
 uninstall:
     rm -f "{{local_bin}}/{{bin_name}}"
     @echo "uninstalled: {{local_bin}}/{{bin_name}}"

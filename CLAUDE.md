@@ -13,7 +13,9 @@ Read `SPECIFICATION.md` before making any architectural change. It's the authori
 **Top-level** (from repo root):
 
 ```sh
-just dev <lang>     # delegates into tinyagent-<lang>/Justfile — e.g. `just dev ocaml`
+just <lang> [prompt]  # build that track, then REPL (no args), one --prompt turn ("text"), or pass -flags through
+just smoke <lang>     # scripts/smoke.sh against real providers
+just test             # smoke all eight tracks in parallel, logs in .smoke/
 just                # lists the top-level recipe
 ```
 

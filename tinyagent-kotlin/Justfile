@@ -6,32 +6,28 @@ local_bin := env_var_or_default("LOCAL_BIN", env_var("HOME") + "/.local/bin")
 project_dir := justfile_directory()
 launcher := project_dir + "/build/install/tinyagent-kotlin/bin/tinyagent-kotlin"
 
+[private]
 default:
     @just --list
 
-# Build + run. Optional path is used as the session's starting cwd.
+# Build and run in [path]
 dev path=".":
     @just build
     cd "{{path}}" && "{{launcher}}"
 
-# Build the JVM launcher (build/install/tinyagent-kotlin/bin/tinyagent-kotlin).
 build:
     cd "{{project_dir}}" && gradle -q installDist
 
-# Release build. nativeCompile added at step 1.
 build-release:
     cd "{{project_dir}}" && gradle -q build
 
-# Remove build artifacts.
 clean:
     cd "{{project_dir}}" && gradle -q clean
 
-# Install the release binary to ~/.local/bin (or $LOCAL_BIN).
-# Deferred at scaffold time — activates at step 1 once nativeCompile is wired.
+# No native binary yet (GraalVM not wired): prints a notice
 install: build-release
     @echo "install deferred: nativeCompile landing at step 1"
 
-# Remove the installed binary.
 uninstall:
     rm -f "{{local_bin}}/{{bin_name}}"
     @echo "uninstalled: {{local_bin}}/{{bin_name}}"

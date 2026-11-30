@@ -1,34 +1,100 @@
 set dotenv-load
-# List all available commands
+set positional-arguments
+
+root := justfile_directory()
+tracks := "ocaml fsharp nim dart kotlin haxe sema swift"
+
+[private]
 default:
     @just --list
 
-# Example: just dev kotlin -> runs dev in tinyagent-kotlin/Justfile
-dev project:
+# Agents: no args opens the REPL, "text" runs one turn, -flags pass through.
+# They run in your current directory: `just -f ~/code/tinyagent/Justfile nim "…"`.
+
+[group('agents')]
+[no-cd]
+ocaml *args:
+    @"{{ root }}/scripts/track.sh" run ocaml "$@"
+
+[group('agents')]
+[no-cd]
+fsharp *args:
+    @"{{ root }}/scripts/track.sh" run fsharp "$@"
+
+[group('agents')]
+[no-cd]
+nim *args:
+    @"{{ root }}/scripts/track.sh" run nim "$@"
+
+[group('agents')]
+[no-cd]
+dart *args:
+    @"{{ root }}/scripts/track.sh" run dart "$@"
+
+[group('agents')]
+[no-cd]
+kotlin *args:
+    @"{{ root }}/scripts/track.sh" run kotlin "$@"
+
+[group('agents')]
+[no-cd]
+haxe *args:
+    @"{{ root }}/scripts/track.sh" run haxe "$@"
+
+[group('agents')]
+[no-cd]
+sema *args:
+    @"{{ root }}/scripts/track.sh" run sema "$@"
+
+[group('agents')]
+[no-cd]
+swift *args:
+    @"{{ root }}/scripts/track.sh" run swift "$@"
+
+# Work in progress: REPL only, a prompt is piped into it
+[group('agents')]
+[no-cd]
+php *args:
+    @"{{ root }}/scripts/track.sh" run php "$@"
+
+# Smoke-test one track against the real providers
+[group('test')]
+smoke lang:
+    bin=$(scripts/track.sh bin {{ lang }}) && scripts/smoke.sh "$bin" full
+
+# Smoke-test every track in parallel; logs in .smoke/
+[group('test')]
+test:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    mkdir -p .smoke
+    for t in {{ tracks }}; do
+      ( bin=$(scripts/track.sh bin "$t" 2>".smoke/$t.log") && timeout 1500 scripts/smoke.sh "$bin" full >".smoke/$t.log" 2>&1 ) &
+    done
+    wait
+    fail=0
+    for t in {{ tracks }}; do
+      line=$(grep -h 'passed,' ".smoke/$t.log" || echo "build failed or no result")
+      printf '%-7s %s\n' "$t" "${line%%(*}"
+      grep -q ' 0 failed' ".smoke/$t.log" || fail=1
+    done
+    exit $fail
+
+[group('build')]
+build *langs:
     #!/usr/bin/env bash
     set -euo pipefail
+    for t in ${*:-{{ tracks }}}; do echo "== $t"; scripts/track.sh build "$t"; done
 
-    DIR="tinyagent-{{ project }}"
-    RED='\033[0;31m'
-    NC='\033[0m' # No Color
+# Release build → $LOCAL_BIN (default ~/.local/bin)
+[group('build')]
+install *langs:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for t in ${*:-{{ tracks }}}; do just --justfile "tinyagent-$t/Justfile" install; done
 
-    if [ ! -d "$DIR" ]; then
-        echo -e "${RED}ERROR: Project directory '$DIR' does not exist.${NC}"
-        echo "Available projects:"
-        ls -d tinyagent-* 2>/dev/null | sed 's/tinyagent-/  - /' || echo "  (none found)"
-        exit 1
-    fi
-
-    if [ ! -f "$DIR/Justfile" ] && [ ! -f "$DIR/justfile" ]; then
-        echo -e "${RED}ERROR: No Justfile found in '$DIR'.${NC}"
-        echo "Please create a Justfile in $DIR with a 'dev' recipe."
-        exit 1
-    fi
-
-    echo "Running 'dev' inside $DIR..."
-
-    just --justfile $DIR/Justfile --working-directory $DIR dev
-
-# Headless smoke test against the real providers: just smoke tinyagent-nim/tinyagent [full|partial]
-smoke bin level="full":
-    scripts/smoke.sh "{{ bin }}" "{{ level }}"
+[group('build')]
+clean *langs:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for t in ${*:-{{ tracks }}}; do just --justfile "tinyagent-$t/Justfile" clean; done

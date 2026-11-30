@@ -6,15 +6,15 @@ local_bin := env_var_or_default("LOCAL_BIN", env_var("HOME") + "/.local/bin")
 project_dir := justfile_directory()
 built_bin := project_dir + "/_build/default/bin/main.exe"
 
+[private]
 default:
     @just --list
 
-# Build + run. Optional path is used as the session's starting cwd.
+# Build and run in [path]
 dev path=".":
     @just build
     cd "{{path}}" && "{{built_bin}}"
 
-# Build the binary (debug profile).
 build:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -22,7 +22,6 @@ build:
     cd "{{project_dir}}"
     dune build
 
-# Release build (optimized, for install).
 build-release:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -30,7 +29,6 @@ build-release:
     cd "{{project_dir}}"
     dune build --release
 
-# Remove build artifacts.
 clean:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -38,13 +36,12 @@ clean:
     cd "{{project_dir}}"
     dune clean
 
-# Install the release binary to ~/.local/bin (or $LOCAL_BIN).
+# Release build → $LOCAL_BIN (default ~/.local/bin)
 install: build-release
     mkdir -p "{{local_bin}}"
     install -m 0755 "{{project_dir}}/_build/default/bin/main.exe" "{{local_bin}}/{{bin_name}}"
     @echo "installed: {{local_bin}}/{{bin_name}}"
 
-# Remove the installed binary.
 uninstall:
     rm -f "{{local_bin}}/{{bin_name}}"
     @echo "uninstalled: {{local_bin}}/{{bin_name}}"

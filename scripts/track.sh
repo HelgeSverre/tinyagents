@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Build and launch a track from anywhere.
+#
+#   scripts/track.sh run <lang> [args...]   no args: REPL · "text…": one --prompt turn · -flags: passed through
+#   scripts/track.sh bin <lang>             build quietly, print the binary path
+#   scripts/track.sh build <lang>           build with output
+#
+# Runs in the caller's working directory. Build output is shown only when the build fails.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cmd=${1:?usage: track.sh run|bin|build <lang> [args...]}
+lang=${2:?usage: track.sh run|bin|build <lang> [args...]}
+shift 2
+
+dir="$root/tinyagent-$lang"
+case $lang in
+  ocaml)  bin=$dir/_build/default/bin/main.exe ;;
+  fsharp) bin=$dir/src/tinyagent/bin/Debug/net10.0/tinyagent ;;
+  nim)    bin=$dir/tinyagent ;;
+  dart)   bin=$dir/build/debug/tinyagent-dart ;;
+  kotlin) bin=$dir/build/install/tinyagent-kotlin/bin/tinyagent-kotlin ;;
+  haxe)   bin=$dir/bin/Main ;;
+  sema)   bin=$dir/tinyagent-sema ;;
+  swift)  bin=$dir/.build/debug/tinyagent-swift ;;
+  php)    bin=$dir/bin/run.php ;;
+  *) echo "unknown track: $lang" >&2; exit 2 ;;
+esac
+
+build() {
+  if [[ $lang == php ]]; then
+    [[ -d $dir/vendor ]] || composer install --quiet --working-dir "$dir"
+  else
+    just --justfile "$dir/Justfile" --working-directory "$dir" build
+  fi
+}
+
+quiet_build() {
+  local log; log=$(mktemp)
+  if ! build >"$log" 2>&1; then
+    cat "$log" >&2; rm -f "$log"
+    echo "build failed: $lang" >&2; exit 1
+  fi
+  rm -f "$log"
+}
+
+case $cmd in
+  build) build ;;
+  bin)   quiet_build; echo "$bin" ;;
+  run)
+    quiet_build
+    if [[ $lang == php ]]; then
+      # The PHP track has no --prompt yet: a prompt is fed to its REPL, which exits at EOF.
+      if [[ $# -gt 0 && $1 != -* ]]; then printf '%s\n' "$*" | php "$bin"; exit "${PIPESTATUS[1]}"; fi
+      exec php "$bin" "$@"
+    fi
+    if [[ $# -eq 0 || $1 == -* ]]; then exec "$bin" "$@"; fi
+    exec "$bin" --prompt "$*"
+    ;;
+  *) echo "unknown command: $cmd" >&2; exit 2 ;;
+esac

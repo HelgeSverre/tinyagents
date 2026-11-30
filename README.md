@@ -52,11 +52,15 @@ _Pick any track and run it. The command surface is identical across every comple
 ```sh
 cp .env.example .env        # add OPENAI_API_KEY (and ANTHROPIC_API_KEY if you use it)
 
-cd tinyagent-ocaml          # or -fsharp, -nim, -dart
 just                        # list recipes
-just dev ~/code/my-project  # build and launch the agent in that directory
-tinyagent-ocaml --prompt "summarize this repo"   # one headless turn, after `just install`
+just nim                    # build the Nim track and open its REPL in the current directory
+just ocaml "summarize this repo"           # one headless turn (--prompt)
+just dart --resume last --prompt "and now?"  # flags pass straight through
+just smoke kotlin           # smoke-test one track against the real providers
+just test                   # smoke-test all eight in parallel
 ```
+
+To run an agent on another project, call the Justfile from there: `cd ~/code/my-project && just -f ~/code/tinyagent/Justfile swift`. Each `tinyagent-<lang>/` also keeps its own `just dev [path]`, `build`, `install`.
 
 Every `Justfile` loads the repo-root `.env`. **Per-implementation prerequisites** (OCaml switch, .NET SDK, Nim toolchain, and so on) are documented in each `tinyagent-<lang>/README.md`.
 
@@ -149,7 +153,8 @@ _Where to look for what. Every `tinyagent-<lang>/` has the same shape on the out
 tinyagent/
 ├── README.md              – this file
 ├── SPECIFICATION.md                – authoritative design contract
-├── Justfile               – top-level delegator (`just dev <lang>`)
+├── Justfile               – `just <lang> [prompt]`, `just smoke <lang>`, `just test`
+├── scripts/               – smoke.sh (conformance check), track.sh (build + launch any track)
 ├── tui/                   – reference ANSI/DECSTBM prototypes for the footer pattern
 │
 ├── tinyagent-ocaml/       – OCaml    · dune, stdlib-only
