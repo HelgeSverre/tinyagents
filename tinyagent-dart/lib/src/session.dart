@@ -13,37 +13,48 @@ String homeDir() {
 
 String sessionsDir() => '${homeDir()}/.tinyagent/sessions';
 
-/// Creates `~/.tinyagent/sessions` with mode 0700 (sessions hold tool output).
-/// Dart has no chmod API, so the mode is applied with `chmod` on creation.
-String ensureSessionsDir() {
-  final dir = Directory(sessionsDir());
-  if (!dir.existsSync()) {
-    dir.createSync(recursive: true);
-    if (!Platform.isWindows) {
-      Process.runSync('chmod', ['700', dir.parent.path, dir.path]);
-    }
+/// Creates [file] (and `~/.tinyagent/sessions/`) on first use: directories
+/// 0700, the session file 0600, since sessions hold tool output. dart:io has
+/// no chmod, so one `chmod` call sets all three modes.
+void _createPrivate(File file) {
+  final dir = file.parent;
+  dir.createSync(recursive: true);
+  file.createSync();
+  if (!Platform.isWindows) {
+    Process.runSync('chmod', ['700', dir.parent.path, dir.path]);
+    Process.runSync('chmod', ['600', file.path]);
   }
-  return dir.path;
 }
 
-String gitBranchOf(String dir) {
-  final head = File('$dir/.git/HEAD');
-  if (!head.existsSync()) {
-    return '';
-  }
-  try {
-    final raw = head.readAsStringSync().trim();
-    const prefix = 'ref: refs/heads/';
-    if (raw.startsWith(prefix)) {
-      return raw.substring(prefix.length);
+/// The current branch (or short detached sha) of the repository containing
+/// [dir], or null outside git. Walks up to the nearest `.git`, which may be
+/// a directory or a worktree's `gitdir:` pointer file.
+String? gitBranchOf(String dir) {
+  for (var current = Directory(dir).absolute;; current = current.parent) {
+    final dotGit = '${current.path}/.git';
+    String? head;
+    try {
+      if (FileSystemEntity.isDirectorySync(dotGit)) {
+        head = File('$dotGit/HEAD').readAsStringSync();
+      } else if (FileSystemEntity.isFileSync(dotGit)) {
+        final pointer = File(dotGit).readAsStringSync().trim();
+        if (pointer.startsWith('gitdir:')) {
+          var gitDir = pointer.substring('gitdir:'.length).trim();
+          if (!gitDir.startsWith('/')) gitDir = '${current.path}/$gitDir';
+          head = File('$gitDir/HEAD').readAsStringSync();
+        }
+      }
+    } on FileSystemException {
+      return null;
     }
-    if (raw.length >= 7) {
-      return raw.substring(0, 7);
+    if (head != null) {
+      final raw = head.trim();
+      const prefix = 'ref: refs/heads/';
+      if (raw.startsWith(prefix)) return raw.substring(prefix.length);
+      return raw.length >= 7 ? raw.substring(0, 7) : null;
     }
-  } catch (_) {
-    return '';
+    if (current.parent.path == current.path) return null;
   }
-  return '';
 }
 
 /// One append-only JSONL file. Nothing touches the filesystem until the first
@@ -53,15 +64,16 @@ class SessionLog {
   SessionLog._({
     required this.id,
     required this.pwd,
-    required this.lastAgent,
+    required this.agent,
     this.lastUsage,
+    this.missingCwd,
     String? pendingStartModel,
   })  : gitBranch = gitBranchOf(pwd),
         _pendingStartModel = pendingStartModel;
 
   /// A new session; its `session_start` line is written with the first entry.
   factory SessionLog.create(String pwd, AgentKind agent, String model) =>
-      SessionLog._(id: newUlid(), pwd: pwd, lastAgent: agent, pendingStartModel: model);
+      SessionLog._(id: newUlid(), pwd: pwd, agent: agent, pendingStartModel: model);
 
   /// Reopens `<id>.jsonl`. Returns null when the file does not exist.
   static SessionLog? resume(String id) {
@@ -75,40 +87,41 @@ class SessionLog {
       orElse: () => const <String, dynamic>{},
     );
     final cwd = stringValue(start['cwd']);
-    var agent = _tryAgent(stringValue(start['agent'])) ?? AgentKind.coder;
+    final agent = _tryAgent(stringValue(start['agent'])) ?? AgentKind.coder;
+    // Status line: the session agent's latest assistant usage.
     Usage? usage;
-    var depth = 0;
     for (final entry in entries) {
-      switch (stringValue(entry['type'])) {
-        case 'delegate_start':
-          depth += 1;
-        case 'delegate_end':
-          depth = depth > 0 ? depth - 1 : 0;
-        case 'message' when depth == 0:
-          agent = _tryAgent(stringValue(entry['agent'])) ?? agent;
-          if (entry['usage'] case final Map<String, dynamic> raw) {
-            usage = Usage(
-              inTokens: intValue(raw['in']),
-              outTokens: intValue(raw['out']),
-              cacheRead: intValue(raw['cache_read']),
-            );
-          }
+      if (entry case {'type': 'message', 'role': 'assistant', 'usage': final Map<String, dynamic> raw}
+          when entry['agent'] == agentName(agent)) {
+        usage = Usage(
+          inTokens: intValue(raw['in']),
+          outTokens: intValue(raw['out']),
+          cacheRead: intValue(raw['cache_read']),
+        );
       }
     }
+    final exists = cwd.isNotEmpty && Directory(cwd).existsSync();
     return SessionLog._(
       id: id,
-      pwd: cwd.isNotEmpty ? cwd : Directory.current.path,
-      lastAgent: agent,
+      pwd: exists ? cwd : Directory.current.path,
+      agent: agent,
       lastUsage: usage,
+      missingCwd: exists ? null : cwd,
     );
   }
 
   final String id;
-  final String pwd;
-  final String gitBranch;
-  AgentKind lastAgent;
 
-  /// Usage of the latest top-level assistant message (status line).
+  /// The session's working directory: `session_start.cwd` on resume when it
+  /// still exists, else the current directory (and [missingCwd] is set).
+  final String pwd;
+  final String? missingCwd;
+  final String? gitBranch;
+
+  /// The one agent this session runs; the others are reached by `delegate`.
+  final AgentKind agent;
+
+  /// Usage of the session agent's latest assistant message (status line).
   Usage? lastUsage;
   String? _pendingStartModel;
 
@@ -121,8 +134,9 @@ class SessionLog {
       };
 
   void _writeLine(Map<String, dynamic> entry) {
-    ensureSessionsDir();
-    File(path).writeAsStringSync('${jsonEncode(entry)}\n', mode: FileMode.append, flush: true);
+    final file = File(path);
+    if (!file.existsSync()) _createPrivate(file);
+    file.writeAsStringSync('${jsonEncode(entry)}\n', mode: FileMode.append, flush: true);
   }
 
   /// Every entry's header; the first one also writes the pending `session_start`.
@@ -132,8 +146,8 @@ class SessionLog {
       _writeLine({
         ..._header('session_start'),
         'cwd': pwd,
-        if (gitBranch.isNotEmpty) 'git_branch': gitBranch,
-        'agent': agentName(lastAgent),
+        'git_branch': gitBranch,
+        'agent': agentName(agent),
         'model': model,
       });
     }
@@ -146,7 +160,6 @@ class SessionLog {
     List<ContentBlock> blocks, {
     Usage? usage,
     String stopReason = '',
-    bool topLevel = true,
   }) {
     _writeLine({
       ..._header('message'),
@@ -156,12 +169,7 @@ class SessionLog {
       if (usage != null) 'usage': usage.toJson(),
       if (stopReason.isNotEmpty) 'stop_reason': stopReason,
     });
-    if (topLevel) {
-      lastAgent = agent;
-      if (usage != null) {
-        lastUsage = usage;
-      }
-    }
+    if (usage != null && agent == this.agent) lastUsage = usage;
   }
 
   void appendToolUse(AgentKind agent, ToolUseBlock call) => _writeLine({

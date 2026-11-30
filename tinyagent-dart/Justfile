@@ -12,16 +12,16 @@ default:
 
 # Build + run. Optional path is used as the session's starting cwd.
 dev path=".":
-    cd "{{project_dir}}" && dart pub get
+    cd "{{project_dir}}" && dart pub get && dart run tool/embed_prompts.dart
     cd "{{path}}" && dart run "{{project_dir}}/bin/tinyagent.dart"
 
 # Build the binary (debug profile).
 build:
-    cd "{{project_dir}}" && dart pub get && mkdir -p build/debug && dart compile exe bin/tinyagent.dart -o build/debug/tinyagent-dart
+    cd "{{project_dir}}" && dart pub get && dart run tool/embed_prompts.dart && mkdir -p build/debug && dart compile exe bin/tinyagent.dart -o build/debug/tinyagent-dart
 
 # Release build (optimized, for install).
 build-release:
-    cd "{{project_dir}}" && dart pub get && mkdir -p build/release && dart compile exe bin/tinyagent.dart -o build/release/tinyagent-dart
+    cd "{{project_dir}}" && dart pub get && dart run tool/embed_prompts.dart && mkdir -p build/release && dart compile exe bin/tinyagent.dart -o build/release/tinyagent-dart
 
 # Remove build artifacts.
 clean:

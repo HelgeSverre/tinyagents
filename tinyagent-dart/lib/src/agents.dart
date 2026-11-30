@@ -86,14 +86,14 @@ void checkKeys() {
 String renderPrompt(
   String template,
   String pwd,
-  String gitBranch,
+  String? gitBranch,
   String model,
   String tasksMd,
   String toolsMd,
 ) {
   return template
       .replaceAll('{{pwd}}', pwd)
-      .replaceAll('{{git_branch}}', gitBranch.isEmpty ? '-' : gitBranch)
+      .replaceAll('{{git_branch}}', gitBranch ?? 'no git branch')
       .replaceAll('{{date}}', nowIso().split('T').first)
       .replaceAll('{{model}}', model)
       .replaceAll('{{tools}}', toolsMd)

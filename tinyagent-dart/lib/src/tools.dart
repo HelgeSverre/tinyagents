@@ -626,7 +626,10 @@ ToolRegistry makeRegistry() {
       inputSchema: {
         'type': 'object',
         'properties': {
-          'agent': {'type': 'string'},
+          'agent': {
+            'type': 'string',
+            'enum': ['explorer', 'planner'],
+          },
           'brief': {'type': 'string'},
         },
         'required': ['agent', 'brief'],
@@ -644,14 +647,20 @@ ToolRegistry makeRegistry() {
         return ToolResult(content: error, isError: true);
       }
       final brief = stringValue(input['brief']);
-      AgentKind agent;
-      try {
-        agent = parseAgentKind(stringValue(input['agent']));
-      } catch (_) {
-        return ToolResult(content: 'unknown agent: ${stringValue(input['agent'])}', isError: true);
+      final agent = switch (stringValue(input['agent'])) {
+        'explorer' => AgentKind.explorer,
+        'planner' => AgentKind.planner,
+        _ => null,
+      };
+      if (agent == null) {
+        return ToolResult(
+            content: 'unknown delegate target: ${stringValue(input['agent'])} (expected explorer|planner)',
+            isError: true);
       }
       if (agent == context.currentAgent) {
-        return ToolResult(content: 'cannot delegate to the same agent', isError: true);
+        return ToolResult(
+            content: 'cannot delegate to ${agentName(agent)}: it is the agent making the call',
+            isError: true);
       }
       if (context.depth >= 4) {
         return const ToolResult(content: 'max delegate depth reached', isError: true);
@@ -723,18 +732,21 @@ Future<ToolResult> runBash(String command, Duration timeout, ToolExecutionContex
     }
   }
 
-  final timer = Timer(timeout, () => killGroup('killed after ${timeout.inSeconds}s timeout'));
-  final unregister = context.cancelToken.onCancel(() => killGroup('canceled'));
+  final timedOut = 'killed after ${timeout.inSeconds}s timeout';
+  final timer = Timer(timeout, () => killGroup(timedOut));
+  final unregister = context.cancelToken.onCancel(() => killGroup('cancelled'));
   final exitCode = await process.exitCode;
   await drained;
   await stderrDone;
   timer.cancel();
   unregister();
 
+  if (killedBy == 'cancelled') return ToolResult.cancelled;
   final truncated = truncateOutput(output.toString());
+  final body = truncated.body;
   final status = killedBy ?? 'exit=$exitCode';
   return ToolResult(
-    content: '${truncated.body}${truncated.body.isEmpty || truncated.body.endsWith('\n') ? '' : '\n'}[$status]',
+    content: '$body${body.isEmpty || body.endsWith('\n') ? '' : '\n'}[$status]',
     isError: killedBy != null || exitCode != 0,
     truncated: truncated.truncated,
     originalBytes: truncated.originalBytes,

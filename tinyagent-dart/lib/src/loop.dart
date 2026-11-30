@@ -6,58 +6,82 @@ import 'providers.dart';
 import 'session.dart';
 import 'term.dart';
 import 'tools.dart';
+import 'transcript.dart';
 
-/// Model round-trips allowed per user turn before stopping with `loop_cap`.
+/// Model round-trips allowed per agent loop (a delegate gets its own 50).
 const loopCap = 50;
 
-typedef _Msg = ({int index, String role, List<Map<String, dynamic>> content});
+typedef _Msg = ({String role, List<Map<String, dynamic>> content});
+typedef _Indexed = (int, Map<String, dynamic>);
+
+/// Safe-buffer cost of one log entry: `ceil(utf8_bytes(JSON line) / 4)`.
+int entryTokens(Map<String, dynamic> entry) => (utf8.encode(jsonEncode(entry)).length + 3) ~/ 4;
 
 /// The request messages for [forAgent], rebuilt from the log and repaired
-/// (spec rules 1–5), plus the log index where the safe buffer starts
+/// (spec rules 0–5), plus the log index where the safe buffer starts
 /// (0 when nothing was dropped).
 ({List<Map<String, dynamic>> messages, int dropped}) buildMessages(
   List<Map<String, dynamic>> entries,
-  AgentKind forAgent,
-) {
+  AgentKind forAgent, {
+  int? budgetTokens,
+}) {
   final agent = agentName(forAgent);
+
+  // The agent's own entries. Rule 1: inside a delegate span only the
+  // delegate's entries count, whatever their tag says.
   final spans = <String>[];
-  final results = <String, Map<String, dynamic>>{};
-  final included = <(int, Map<String, dynamic>)>[];
+  final scoped = <_Indexed>[];
   for (final (index, entry) in entries.indexed) {
-    final type = stringValue(entry['type']);
-    switch (type) {
+    switch (stringValue(entry['type'])) {
       case 'delegate_start':
         spans.add(stringValue(entry['to']));
-        continue;
       case 'delegate_end':
         if (spans.isNotEmpty) spans.removeLast();
-        continue;
+      case 'message' || 'tool_use' || 'tool_result':
+        if (spans.isNotEmpty && spans.last != agent) continue;
+        final tag = stringValue(entry['agent']);
+        if (tag.isEmpty || tag == agent) scoped.add((index, entry));
     }
-    // Rule 1: inside a delegate span only the delegate's own entries count.
-    if (spans.isNotEmpty && spans.last != agent) continue;
-    final tag = stringValue(entry['agent']);
-    if (tag.isNotEmpty && tag != agent) continue;
-    switch (type) {
-      case 'message':
-        included.add((index, entry));
-      case 'tool_result':
-        // Rule 4: duplicate call ids keep the first.
-        results.putIfAbsent(stringValue(entry['call_id']), () => entry);
-    }
+  }
+
+  // Safe buffer: newest first while the total fits; stop at the first entry
+  // that doesn't (the newest one is always kept).
+  final budget = budgetTokens ?? (safeBufferRatio * contextWindow).floor();
+  var used = 0;
+  var start = scoped.length;
+  while (start > 0) {
+    final cost = entryTokens(scoped[start - 1].$2);
+    if (used + cost > budget && start < scoped.length) break;
+    used += cost;
+    start -= 1;
+  }
+  // Rule 0: open at a user turn. When the buffer holds none, fall back to the
+  // latest user message rather than send no question at all.
+  bool isUser(_Indexed item) => item.$2['type'] == 'message' && item.$2['role'] == 'user';
+  final firstUser = scoped.indexWhere(isUser, start);
+  start = firstUser >= 0 ? firstUser : scoped.lastIndexWhere(isUser).clamp(0, scoped.length);
+  final kept = scoped.sublist(start);
+
+  // Rule 4: duplicate call ids keep the first result.
+  final results = <String, Map<String, dynamic>>{};
+  for (final (_, entry) in kept) {
+    if (entry['type'] == 'tool_result') results.putIfAbsent(stringValue(entry['call_id']), () => entry);
   }
 
   final seen = <String>{};
   final messages = <_Msg>[];
-  void push(int index, String role, List<Map<String, dynamic>> content) {
+  void push(String role, List<Map<String, dynamic>> content) {
     // Rule 5: merge consecutive same-role messages (results stay first).
     if (messages.isNotEmpty && messages.last.role == role) {
       messages.last.content.addAll(content);
     } else {
-      messages.add((index: index, role: role, content: content));
+      messages.add((role: role, content: content));
     }
   }
 
-  for (final (index, entry) in included) {
+  // Standalone tool_use entries are skipped: calls come from the assistant
+  // message's content, so they are never sent twice.
+  for (final (_, entry) in kept.where((item) => item.$2['type'] == 'message')) {
     final role = stringValue(entry['role']);
     final blocks = <Map<String, dynamic>>[];
     final calls = <String>[];
@@ -77,11 +101,11 @@ typedef _Msg = ({int index, String role, List<Map<String, dynamic>> content});
       }
     }
     if (blocks.isEmpty) continue;
-    push(index, role, blocks);
+    push(role, blocks);
     if (calls.isEmpty) continue;
     // Rules 2 + 3: every call gets exactly its result, synthetic if missing;
     // results whose call isn't in the request never get here.
-    push(index, 'user', [
+    push('user', [
       for (final id in calls)
         switch (results[id]) {
           final result? => ToolResultBlock(
@@ -95,36 +119,11 @@ typedef _Msg = ({int index, String role, List<Map<String, dynamic>> content});
     ]);
   }
 
-  // A tool call and its results move in and out of the buffer together.
-  final units = <List<_Msg>>[];
-  for (var i = 0; i < messages.length; i++) {
-    final hasCalls = messages[i].role == 'assistant' &&
-        messages[i].content.any((block) => block['type'] == 'tool_use');
-    if (hasCalls && i + 1 < messages.length) {
-      units.add([messages[i], messages[++i]]);
-    } else {
-      units.add([messages[i]]);
-    }
-  }
-  final budget = (safeBufferRatio * contextWindow * 4).toInt();
-  var size = 0;
-  var start = units.length;
-  while (start > 0) {
-    final chunk = jsonEncode([for (final m in units[start - 1]) m.content]).length;
-    if (size + chunk > budget && start < units.length) break;
-    size += chunk;
-    start -= 1;
-  }
-  // Both providers want the conversation to open with a user message.
-  while (start < units.length - 1 && units[start].first.role != 'user') {
-    start += 1;
-  }
-  final kept = [for (final unit in units.skip(start)) ...unit];
   return (
     messages: [
-      for (final m in kept) {'role': m.role, 'content': m.content},
+      for (final m in messages) {'role': m.role, 'content': m.content},
     ],
-    dropped: start == 0 || kept.isEmpty ? 0 : kept.first.index,
+    dropped: start == 0 || kept.isEmpty ? 0 : kept.first.$1,
   );
 }
 
@@ -139,7 +138,7 @@ String renderToolsMarkdown(ToolRegistry registry, List<String> names) => [
         if (registry.entries[name] case final entry?) '- ${entry.spec.name} — ${entry.spec.description}',
     ].join('\n');
 
-String renderSystemPrompt(ToolRegistry registry, AgentSpec spec, String pwd, String gitBranch, String tasks) =>
+String renderSystemPrompt(ToolRegistry registry, AgentSpec spec, String pwd, String? gitBranch, String tasks) =>
     renderPrompt(spec.promptTemplate, pwd, gitBranch, spec.model, tasks,
         renderToolsMarkdown(registry, spec.toolNames));
 
@@ -197,7 +196,8 @@ Future<StreamOutcome> runStreamLoop(Stream<Delta> stream, AgentKind agent, void 
           ..outTokens = max(u.outTokens, usage.outTokens)
           ..cacheRead = max(u.cacheRead, usage.cacheRead);
       case ErrorDelta(:final message):
-        emit('\n${red('[provider error] $message')}\n');
+        flushText();
+        emit('${red('error: ${message.trim()}')}\n');
       case Stop(:final reason):
         stopReason = reason;
     }
@@ -210,7 +210,9 @@ Future<StreamOutcome> runStreamLoop(Stream<Delta> stream, AgentKind agent, void 
     if (raw.isNotEmpty) {
       try {
         input = asMap(jsonDecode(raw));
-      } catch (_) {}
+      } on FormatException {
+        // Leave the input empty; the tool reports its missing fields.
+      }
     }
     blocks[index] = ToolUseBlock(callId, toolNames[callId] ?? '', input);
   }
@@ -222,25 +224,13 @@ String extractText(List<ContentBlock> blocks) => [
         if (block case TextBlock(:final value)) value,
     ].join();
 
-String _preview(ToolUseBlock call) {
-  final input = call.input;
-  final arg = switch (call.name) {
-    'bash' => stringValue(input['command']),
-    'read' || 'write' => stringValue(input['path']),
-    'grep' => stringValue(input['pattern']),
-    'delegate' => '${stringValue(input['agent'])}, "${stringValue(input['brief'])}"',
-    _ => input.isEmpty ? '' : jsonEncode(input),
-  };
-  final line = arg.replaceAll('\n', ' ');
-  return line.length > 80 ? '${line.substring(0, 80)}…' : line;
-}
-
 /// How a turn ended: the agent's final text plus the last stop reason
-/// (`end_turn`, `error`, `canceled`, `max_tokens`, `loop_cap`, ...).
+/// (`end_turn`, `error`, `cancelled`, `max_tokens`, `loop_cap`, ...).
 typedef TurnResult = ({String text, String stopReason});
 
-/// One user turn for [agent]: stream, run every tool call, loop until the
+/// One agent loop for [agent]: stream, run every tool call, loop until the
 /// model stops calling tools, the token is cancelled, or [loopCap] is hit.
+/// [depth] is 0 for the session agent and grows with each `delegate`.
 Future<TurnResult> runTurn(
   ToolRegistry registry,
   SessionLog session,
@@ -250,10 +240,15 @@ Future<TurnResult> runTurn(
   int depth = 0,
 }) async {
   final spec = agentSpec(agent);
+  TurnResult cancelled(String text) {
+    if (depth == 0) emit('${dim('[cancelled]')}\n');
+    return (text: text, stopReason: 'cancelled');
+  }
+
   var finalText = '';
   for (var round = 1;; round++) {
     if (round > loopCap) {
-      emit('${red('[loop cap] $loopCap model round-trips in one turn')}\n');
+      emit('${red('error: ${agentName(agent)} hit the loop cap ($loopCap model round-trips)')}\n');
       return (text: finalText, stopReason: 'loop_cap');
     }
     final outcome = await runStreamLoop(
@@ -261,31 +256,40 @@ Future<TurnResult> runTurn(
       agent,
       emit,
     );
-    if (cancelToken.cancelled || outcome.stopReason == 'canceled') {
-      emit('${dim('[canceled]')}\n');
-      return (text: finalText, stopReason: 'canceled');
+    if (cancelToken.cancelled || outcome.stopReason == 'cancelled') {
+      // Keep partial text (no usage); half-streamed tool calls are dropped.
+      final partial = [
+        for (final block in outcome.blocks)
+          if (block case TextBlock(:final value) when value.isNotEmpty) block,
+      ];
+      if (partial.isNotEmpty) {
+        session.appendMessage('assistant', agent, partial, stopReason: 'cancelled');
+      }
+      return cancelled(extractText(partial));
     }
     if (outcome.stopReason == 'error' || outcome.blocks.isEmpty) {
       // Never log an empty assistant message: it poisons every later request.
       return (text: finalText, stopReason: outcome.stopReason == 'error' ? 'error' : outcome.stopReason);
     }
     session.appendMessage('assistant', agent, outcome.blocks,
-        usage: outcome.usage, stopReason: outcome.stopReason, topLevel: depth == 0);
+        usage: outcome.usage, stopReason: outcome.stopReason);
     finalText = extractText(outcome.blocks);
     final calls = outcome.blocks.whereType<ToolUseBlock>().toList();
     // Tools run whenever the turn has calls, whatever the stop_reason says.
     if (calls.isEmpty) {
       return (text: finalText, stopReason: outcome.stopReason);
     }
+    // Sequential, in model order; entries interleave tool_use, tool_result.
     for (final call in calls) {
       session.appendToolUse(agent, call);
       if (cancelToken.cancelled) {
-        session.appendToolResult(agent, call.callId,
-            const ToolResult(content: '[tool call canceled]', isError: true));
+        session.appendToolResult(agent, call.callId, ToolResult.cancelled);
         continue;
       }
-      emit('  ${dim('∘')} ${yellow(call.name)}${dim('(${_preview(call)})')}\n');
-      final result = await registry.dispatch(
+      emit('${toolCallLine(call.name, call.input)}\n');
+      final output = IndentedOutput(emit);
+      String? delegateSummary;
+      var result = await registry.dispatch(
         call.name,
         call.input,
         ToolExecutionContext(
@@ -294,11 +298,12 @@ Future<TurnResult> runTurn(
           sessionId: session.id,
           currentAgent: agent,
           depth: depth,
-          emit: call.name == 'bash' ? (chunk) => emit(dim(chunk)) : emit,
+          emit: call.name == 'bash' ? output.write : emit,
           cancelToken: cancelToken,
           runDelegate: (target, brief) async {
+            // The sub-agent's request: the brief plus its own earlier entries.
             session.appendDelegateStart(agent, target, call.callId, brief);
-            session.appendMessage('user', target, [TextBlock(brief)], topLevel: false);
+            session.appendMessage('user', target, [TextBlock(brief)]);
             final sub = await runTurn(registry, session, target,
                 emit: emit, cancelToken: cancelToken, depth: depth + 1);
             final summary = switch (sub) {
@@ -307,19 +312,18 @@ Future<TurnResult> runTurn(
                 '[${agentName(target)} stopped: $stopReason]${text.isEmpty ? '' : '\n$text'}',
             };
             session.appendDelegateEnd(agent, target, call.callId, summary);
-            return summary;
+            return delegateSummary = summary;
           },
         ),
       );
+      output.finish();
+      if (cancelToken.cancelled) result = ToolResult.cancelled;
       session.appendToolResult(agent, call.callId, result);
-      final lines = const LineSplitter().convert(result.content);
-      final last = lines.isEmpty ? '' : lines.last;
-      final shown = last.length > 100 ? '${last.substring(0, 100)}…' : last;
-      emit('  ${result.isError ? red('✗') : green('⊙')} ${dim('${lines.length} lines · $shown')}\n');
+      emit(switch (delegateSummary) {
+        final summary? when !cancelToken.cancelled => '  ${dim('∘')} delegate → ${summary.length} chars\n',
+        _ => '${toolResultLine(call.name, result)}\n',
+      });
     }
-    if (cancelToken.cancelled) {
-      emit('${dim('[canceled]')}\n');
-      return (text: finalText, stopReason: 'canceled');
-    }
+    if (cancelToken.cancelled) return cancelled(finalText);
   }
 }

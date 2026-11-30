@@ -216,7 +216,7 @@ sealed class Provider {
       await for (final rawLine
           in response.transform(utf8.decoder).transform(const LineSplitter())) {
         if (token.cancelled) {
-          yield const Stop('canceled');
+          yield const Stop('cancelled');
           return;
         }
         final line = rawLine.endsWith('\r') ? rawLine.substring(0, rawLine.length - 1) : rawLine;
@@ -248,7 +248,7 @@ sealed class Provider {
       yield* Stream.fromIterable(decode.end());
     } catch (error) {
       if (token.cancelled) {
-        yield const Stop('canceled');
+        yield const Stop('cancelled');
         return;
       }
       yield ErrorDelta(error.toString());

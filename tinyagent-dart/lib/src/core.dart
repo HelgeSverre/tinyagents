@@ -113,6 +113,10 @@ class ToolResult {
     this.originalBytes = 0,
   });
 
+  /// What a cancelled tool call records (SPECIFICATION.md → Data model).
+  static const cancelled = ToolResult(content: cancelledContent, isError: true);
+  static const cancelledContent = '[cancelled by user]';
+
   final String content;
   final bool isError;
   final bool truncated;

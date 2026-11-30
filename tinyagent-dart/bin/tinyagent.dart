@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:tinyagent_dart/src/agents.dart';
 import 'package:tinyagent_dart/src/core.dart';
@@ -9,13 +10,14 @@ import 'package:tinyagent_dart/src/providers.dart';
 import 'package:tinyagent_dart/src/session.dart';
 import 'package:tinyagent_dart/src/term.dart';
 import 'package:tinyagent_dart/src/tools.dart';
+import 'package:tinyagent_dart/src/transcript.dart';
 
 const usageText = '''
 tinyagent — minimal AI coding agent (Dart)
 
   tinyagent-dart                         Start a new coder session in \$PWD.
   tinyagent-dart --agent <kind>          Start in a specific agent (coder|planner|explorer).
-  tinyagent-dart --resume <id|last>      Resume a prior session (last = most recent).
+  tinyagent-dart --resume <id|last>      Resume a session with its own agent (last = most recent).
   tinyagent-dart --prompt "…"            Headless single turn; prints `session: <path>` to stderr.
   tinyagent-dart --resume last --prompt "…"   Append one headless turn to a session.
   tinyagent-dart --debug-prompt "…"      Non-streaming one-shot; dumps raw JSON to stderr.
@@ -119,88 +121,161 @@ Future<int> debugPrompt(ToolRegistry registry, String prompt) async {
   }
 }
 
-/// Headless `--prompt`: one user turn. 0 on end_turn, 1 on any other ending.
+/// Headless `--prompt`: one user turn. 0 on end_turn, 1 on any other ending
+/// (SIGINT included: it cancels the turn and kills the tool's group).
 /// The key check has already passed, so nothing here exits 2.
-Future<int> runPrompt(ToolRegistry registry, SessionLog session, AgentKind agent, String prompt) async {
+Future<int> runPrompt(ToolRegistry registry, SessionLog session, String prompt) async {
   stderr.writeln('session: ${session.path}');
-  session.appendMessage('user', agent, [TextBlock(prompt)]);
-  final result = await runTurn(registry, session, agent, emit: stdout.write, cancelToken: CancelToken());
-  await stdout.flush();
-  return result.stopReason == 'end_turn' ? 0 : 1;
+  session.appendMessage('user', session.agent, [TextBlock(prompt)]);
+  final token = CancelToken();
+  final sigint = ProcessSignal.sigint.watch().listen((_) => token.cancel());
+  try {
+    final result = await runTurn(registry, session, session.agent, emit: stdout.write, cancelToken: token);
+    return result.stopReason == 'end_turn' ? 0 : 1;
+  } finally {
+    await sigint.cancel();
+    await stdout.flush();
+  }
 }
 
+/// Replays a resumed session's log in the live transcript format.
 void printResumed(List<Map<String, dynamic>> entries) {
-  stdout.writeln(dim('[resumed session — ${entries.length} entries]'));
+  final toolNames = <String, String>{};
   for (final entry in entries) {
-    switch (stringValue(entry['type'])) {
-      case 'message':
+    switch (entry) {
+      case {'type': 'message', 'role': final role, 'content': final List<dynamic> content}:
         final text = [
-          for (final block in asList(entry['content']).map(asMap))
+          for (final block in content.map(asMap))
             if (block['type'] == 'text') stringValue(block['text']),
         ].join(' ').trim();
         if (text.isEmpty) break;
-        final prefix = entry['role'] == 'user' ? bold('> ') : cyan('[${stringValue(entry['agent'])}] ');
+        final prefix = role == 'user' ? bold('> ') : cyan('[${stringValue(entry['agent'])}] ');
         stdout.writeln('$prefix$text');
-      case 'tool_use':
-        stdout.writeln(dim('  ∘ ${stringValue(entry['name'])}(…)'));
+      case {'type': 'tool_use', 'name': final String name} when name != 'delegate':
+        toolNames[stringValue(entry['call_id'])] = name;
+        stdout.writeln(toolCallLine(name, asMap(entry['input'])));
+      case {'type': 'tool_result', 'call_id': final String callId}:
+        if (toolNames[callId] case final name?) {
+          final result = ToolResult(content: stringValue(entry['content']), isError: boolValue(entry['is_error']));
+          stdout.writeln(toolResultLine(name, result));
+        }
+      case {'type': 'delegate_start', 'to': final to, 'brief': final brief}:
+        stdout.writeln(toolCallLine('delegate', {'agent': to, 'brief': brief}));
+      case {'type': 'delegate_end', 'summary': final String summary}:
+        stdout.writeln('  ${dim('∘')} delegate → ${summary.length} chars');
     }
   }
 }
 
+const helpText = '''
+/help   list these commands
+/exit   exit (same as Ctrl-D)
+/quit   exit (same as Ctrl-D)''';
+
+/// Blocking line reads on a helper isolate. The read is `readLineSync` on
+/// purpose (dart:io's async stdin never reports EOF on a FIFO on macOS); it
+/// runs off the main isolate so the main one stays free to handle SIGINT at
+/// the idle prompt. One line is read per request, so nothing is read ahead.
+final class LineReader {
+  LineReader._(this._requests, this._replies);
+
+  final SendPort _requests;
+  final StreamIterator<Object?> _replies;
+
+  static Future<LineReader> start() async {
+    final port = ReceivePort();
+    await Isolate.spawn(_serve, port.sendPort);
+    final replies = StreamIterator<Object?>(port);
+    await replies.moveNext();
+    return LineReader._(replies.current! as SendPort, replies);
+  }
+
+  static void _serve(SendPort replies) {
+    final requests = ReceivePort();
+    replies.send(requests.sendPort);
+    requests.listen((_) => replies.send(stdin.readLineSync(encoding: utf8)));
+  }
+
+  /// The next line, or null at EOF.
+  Future<String?> readLine() async {
+    _requests.send(null);
+    await _replies.moveNext();
+    return _replies.current as String?;
+  }
+}
+
 /// The plain line REPL: status line, `> ` prompt, a blocking line read, then
-/// the streamed turn. SIGINT is only watched while a turn is in flight (it
-/// cancels the turn); at the idle prompt the default disposition applies and
-/// SIGINT exits. The read is `readLineSync` on purpose: dart:io's async stdin
-/// never reports EOF on a FIFO on macOS, and nothing else runs while idle.
-Future<int> runInteractive(ToolRegistry registry, SessionLog session, AgentKind startAgent, bool resumed) async {
+/// the streamed turn. SIGINT cancels the turn in flight, and at the idle
+/// prompt exits 0 like Ctrl-D.
+Future<int> runInteractive(ToolRegistry registry, SessionLog session, bool resumed) async {
+  final agent = session.agent;
+  final spec = agentSpec(agent);
+  String status() => statusLine(session.pwd, agentName(agent), spec.model, session.contextUsed, contextWindow);
+  stdout.writeln(status());
   if (resumed) printResumed(loadEntries(session.path));
-  var agent = startAgent;
-  var keysChecked = false;
-  while (true) {
-    final spec = agentSpec(agent);
-    stdout.writeln(statusLine(session.pwd, agentName(agent), spec.model, session.contextUsed, contextWindow));
-    stdout.write(bold('> '));
-    await stdout.flush();
-    final line = stdin.readLineSync(encoding: utf8);
-    if (line == null) {
-      stdout.writeln();
-      return 0;
-    }
-    final input = line.trim();
-    if (input.isEmpty) continue;
-    if (input == '/exit') return 0;
-    if (input.startsWith('/agent')) {
-      final name = input.substring('/agent'.length).trim();
-      try {
-        agent = parseAgentKind(name);
-        stdout.writeln(dim('[switched to ${agentName(agent)}]'));
-      } on ArgumentError {
-        stdout.writeln(red('unknown agent: $name'));
-      }
-      continue;
-    }
-    if (!keysChecked) {
-      try {
-        checkKeys();
-        keysChecked = true;
-      } on MissingKeyError catch (error) {
-        stderr.writeln('error: $error');
-        return 2;
-      }
-    }
-    session.appendMessage('user', agent, [TextBlock(input)]);
-    final token = CancelToken();
-    final sigint = ProcessSignal.sigint.watch().listen((_) {
-      stdout.write('\n');
+  final reader = await LineReader.start();
+
+  CancelToken? inFlight;
+  final sigint = ProcessSignal.sigint.watch().listen((_) async {
+    if (inFlight case final token?) {
       token.cancel();
-    });
-    try {
-      await runTurn(registry, session, agent, emit: stdout.write, cancelToken: token);
-    } catch (error) {
-      stdout.writeln(red('[error] $error'));
-    } finally {
-      await sigint.cancel();
+    } else {
+      stdout.writeln();
+      await stdout.flush();
+      exit(0);
     }
+  });
+  var keysChecked = false;
+  var printStatus = false;
+  try {
+    while (true) {
+      if (printStatus) stdout.writeln(status());
+      printStatus = true;
+      stdout.write(bold('> '));
+      await stdout.flush();
+      final line = await reader.readLine();
+      if (line == null) {
+        stdout.writeln();
+        return 0;
+      }
+      final input = line.trim();
+      if (input.isEmpty) {
+        printStatus = false;
+        continue;
+      }
+      if (input.startsWith('/')) {
+        switch (input) {
+          case '/exit' || '/quit':
+            return 0;
+          case '/help':
+            stdout.writeln(helpText);
+          default:
+            stdout.writeln('unknown command: $input  (try /help)');
+        }
+        printStatus = false;
+        continue;
+      }
+      if (!keysChecked) {
+        try {
+          checkKeys();
+          keysChecked = true;
+        } on MissingKeyError catch (error) {
+          stderr.writeln('error: $error');
+          return 2;
+        }
+      }
+      session.appendMessage('user', agent, [TextBlock(input)]);
+      final token = inFlight = CancelToken();
+      try {
+        await runTurn(registry, session, agent, emit: stdout.write, cancelToken: token);
+      } on Exception catch (error) {
+        stdout.writeln(red('error: $error'));
+      } finally {
+        inFlight = null;
+      }
+    }
+  } finally {
+    await sigint.cancel();
   }
 }
 
@@ -230,12 +305,20 @@ Future<int> run(List<String> args) async {
       return 2;
     }
     session = found;
-    if (Directory(session.pwd).existsSync()) Directory.current = session.pwd;
+    // One agent per session: --agent may only repeat the session's own.
+    if (options.agent case final agent? when agent != session.agent) {
+      stderr.writeln('error: session ${session.id} runs ${agentName(session.agent)}; '
+          '--agent ${agentName(agent)} cannot switch it');
+      return 2;
+    }
+    if (session.missingCwd case final missing?) {
+      stderr.writeln('warning: session directory $missing no longer exists; staying in ${session.pwd}');
+    }
+    Directory.current = session.pwd;
   } else {
     final agent = options.agent ?? AgentKind.coder;
     session = SessionLog.create(Directory.current.path, agent, agentSpec(agent).model);
   }
-  final agent = options.agent ?? session.lastAgent;
 
   if (options.prompt case final prompt?) {
     // Key check before the session file exists or gets another line.
@@ -245,9 +328,9 @@ Future<int> run(List<String> args) async {
       stderr.writeln('error: $error');
       return 2;
     }
-    return runPrompt(registry, session, agent, prompt);
+    return runPrompt(registry, session, prompt);
   }
-  return runInteractive(registry, session, agent, options.resume != null);
+  return runInteractive(registry, session, options.resume != null);
 }
 
 /// Unknown provider values are startup errors (exit 2).

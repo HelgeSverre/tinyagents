@@ -6,7 +6,7 @@ See `../SPECIFICATION.md` for the shared architecture.
 
 ## Status
 
-Full v1 surface is implemented in code:
+Complete: steps 1–8, and the shared smoke test (`scripts/smoke.sh <bin> full`) passes 23/23 against real OpenAI and Anthropic.
 
 | Step | Feature                                    | Status |
 | ---- | ------------------------------------------ | ------ |
@@ -37,7 +37,7 @@ just install        # copy to ~/.local/bin/tinyagent-dart
 
 ```sh
 tinyagent-dart
-tinyagent-dart --agent planner
+tinyagent-dart --agent planner          # the session's agent, for its whole life
 tinyagent-dart --resume last
 tinyagent-dart --resume 01K...Z
 tinyagent-dart --debug-prompt "hello"
@@ -45,17 +45,16 @@ tinyagent-dart --prompt "create /tmp/x with hi" [--agent explorer]
 tinyagent-dart --resume last --prompt "what file did you create?"
 ```
 
-Unknown flags and stray arguments exit 2, as does `--resume` with no matching session. `--prompt` exits 0 on `end_turn`, 1 on any other ending (provider error, `max_tokens`, `loop_cap` after 50 round-trips, cancel), 2 on a missing key.
+Unknown flags and stray arguments exit 2, as does `--resume` with no matching session and `--resume` with an `--agent` other than the session's own. `--resume` continues with the session's agent and `chdir`s into its `session_start.cwd` (warning and staying put when that directory is gone). `--prompt` exits 0 on `end_turn`, 1 on any other ending (provider error, `max_tokens`, `loop_cap` after 50 round-trips, cancel), 2 on a missing key.
 
 ### Interactive
 
-A plain line REPL: a status line (`cwd · agent · model · used/budget`), then a `> ` prompt read with a blocking line read. No raw mode, no footer, no escape sequences except color, and color only when stdout is a TTY and `NO_COLOR` is unset or empty.
+A plain line REPL: the status line (`cwd · agent · model · used/budget`, where `used` is in+out of the session agent's latest reply) is the first line printed, then a `> ` prompt. No raw mode, no footer, no escape sequences except color, and color only when stdout is a TTY and `NO_COLOR` is unset or empty. The transcript follows SPECIFICATION.md → Transcript format (`[coder] …`, `  ⊙ tool(args)`, `    → result`, `  ∘ delegate(…)`, `[cancelled]`, `error: …`); `--resume` replays the log in the same format.
 
 - Enter — submit prompt
-- Ctrl-C — cancel the in-flight request or tool (kills the `bash` process group) and return to the prompt; at the idle prompt it exits
-- Ctrl-D — exit
-- `/agent <kind>` — switch active agent
-- `/exit` — quit
+- Ctrl-C — cancel the in-flight request or tool (kills the `bash` process group) and return to the prompt; at the idle prompt it exits 0
+- Ctrl-D, `/exit`, `/quit` — exit 0
+- `/help` — list the commands; any other `/…` prints `unknown command: /…  (try /help)` and sends nothing
 
 ## Environment
 
@@ -80,19 +79,20 @@ Provider defaults: `openai` runs `gpt-6-luna` for all three agents; `anthropic` 
 ```text
 bin/tinyagent.dart     sealed Cli parse, --prompt / --debug-prompt, line REPL
 lib/src/loop.dart      request rebuild + repair, safe buffer, stream loop, agent turn
+lib/src/transcript.dart transcript lines: tool call/result summaries, indented bash output
 lib/src/core.dart      core types, content blocks, ULID, timestamps, truncation
 lib/src/session.dart   JSONL session log (lazy create, resume derived from the log)
 lib/src/providers.dart sealed Provider (openai / anthropic), Delta, SSE decoders
 lib/src/tools.dart     tool registry + all seven tools (bash in its own process group)
 lib/src/term.dart      color gating + status line
 lib/src/agents.dart    per-agent provider/model resolution, key check, prompt rendering
+lib/src/embedded_prompts.dart  GENERATED from prompts/*.md by tool/embed_prompts.dart
+tool/embed_prompts.dart regenerates the embedded prompts; `just build` runs it first
 prompts/*.md           shared prompt sources
 ```
 
 ## Notable deviations from SPEC
 
-- Safe-buffer budgeting uses serialized JSON character count (÷4) as a token proxy instead of a tokenizer round-trip.
 - Repair rule 5 (merge consecutive same-role messages, results first) runs for both providers, not only Anthropic; the OpenAI converter then splits the merged message back into `tool` messages followed by user text, so the wire result is the same.
-- When an assistant turn has several tool calls, entries are written `tool_use → tool_result` per call, not all `tool_use` entries first.
-- SIGINT at the idle prompt uses the default disposition (the process dies with status 130) rather than a handler that exits 0: the prompt is a blocking `readLineSync`, so no Dart handler can run there.
+- No startup warning when SIGINT is inherited as ignored: dart:io cannot query a signal's disposition.
 - Esc-to-cancel is not implemented (needs raw mode; optional in the spec).
