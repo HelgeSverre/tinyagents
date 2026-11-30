@@ -10,14 +10,6 @@
 -resource prompts/planner.md@planner
 -resource prompts/coder.md@coder
 
-# Step 3: streaming needs threads + queues for the reader / render split.
-# haxe-concurrent provides OS threads, mutexes, and a lock-based queue.
-#
-# Haxelib name is `haxe-concurrent`; the top-level package it exposes is
-# `hx.concurrent.*`. (Alternate casings seen in the wild: `hxConcurrent`,
-# `hx-concurrent`. The canonical haxelib page is lib.haxe.org/p/haxe-concurrent.)
--lib haxe-concurrent
-
 # HTTP: every request (streaming and --debug-prompt) shells out to curl via
 # sys.io.Process. haxe.Http.onData on hxcpp does not stream — it fires once
 # with the full body — so curl is a **runtime requirement**. The request

@@ -1,17 +1,12 @@
-// Step 6 — Agent loop.
+// Agent loop (SPEC §Agent step).
 //
-// SPEC §Agent step: build request → stream → on tool_use execute tools,
-// append tool_result entries → re-request → repeat until the provider stops
-// for any reason other than tool_use.
-//
-// The conversation sent to the provider is rebuilt from the session JSONL
-// (History.fromEntries), which stores provider-neutral Anthropic-shaped
-// blocks. Provider.requestBody converts to the active wire format, so the
-// same loop drives both `openai` and `anthropic`, and `--resume` can switch
-// provider between turns.
-//
-// Glue between Provider.stream (SSE → callbacks), Registry (tool dispatch),
-// SessionLog (JSONL) and a sink (stdout in headless mode, Tui otherwise).
+// Each model round-trip rebuilds the request from the session JSONL
+// (History.build), streams the reply, logs the assistant message, then runs
+// every tool call it carried — whatever the stop_reason — logging a
+// `tool_use` / `tool_result` pair per call, and loops. The JSONL stores
+// provider-neutral (Anthropic-shaped) blocks; Provider converts per wire
+// format, so the same loop drives `openai` and `anthropic`, and a resumed
+// session can switch provider between turns.
 
 import haxe.Json;
 import sys.io.Process;
@@ -19,94 +14,80 @@ import Provider.ModelSpec;
 import Provider.Providers;
 import Provider.Usage;
 import Session.SessionLog;
-import Session.Entries;
 import Session.Clock;
 import Session.Git;
+import Session.Ulid;
 import Tool.ToolResult;
 import Tool.Registry;
 
 typedef AgentSink = {
     var onText       : (text:String) -> Void;
-    var onToolNotice : (name:String, input:String) -> Void;
+    var onToolCall   : (name:String, input:String) -> Void;
     var onToolResult : (name:String, result:ToolResult) -> Void;
     var onTurnStart  : (turnIndex:Int) -> Void;
-    var onTurnEnd    : (turnIndex:Int, stopReason:String) -> Void;
     var onError      : (msg:String) -> Void;
 };
 
 typedef AgentRunResult = {
-    var stopReason : String;  // end_turn | max_tokens | cancelled | error | max_turns
+    var stopReason : String;  // end_turn | max_tokens | cancelled | error | loop_cap
     var turns      : Int;
     var toolCalls  : Int;
     var tokensIn   : Int;
     var tokensOut  : Int;
-    var assistantText : String;
+    var context    : Int;     // in + out of the last round-trip
 };
 
 typedef ToolCall = { id:String, name:String, input:Dynamic };
 
-class AgentLoop {
-    // Safety cap on provider round-trips within one user turn.
-    public static inline var MAX_TURNS = 50;
+typedef Cancel = {
+    function get():Bool;
+    function set(p:Process):Void;
+    function clear():Void;
+};
 
-    // Runs one user turn to a terminal state. The caller has already
-    // appended the user message to `session`; with no session the prompt
-    // alone is sent. Throws Provider.MissingKey before any request if the
-    // agent's provider key is unset.
-    public static function run(
-        spec       : ModelSpec,
-        userPrompt : String,
-        session    : SessionLog,
-        sink       : AgentSink,
-        stopFlag   : { function get():Bool; },
-        handle     : { function set(p:Process):Void; function clear():Void; }
-    ):AgentRunResult {
+class AgentLoop {
+    public static inline var MAX_ROUND_TRIPS = 50;
+
+    // Runs one user turn; the caller has appended the user message to
+    // `session` and checked the provider keys.
+    public static function run(spec:ModelSpec, session:SessionLog, sink:AgentSink, cancel:Cancel):AgentRunResult {
         var key = Providers.apiKey(spec.wire);
         var agent = spec.agent;
         var tools = toolsFor(agent);
-        var system = Prompts.render(agent, spec.model, tools);
-
-        var messages = session != null
-            ? History.fromEntries(SessionLog.readAllEntries(session.id), agent)
-            : [];
-        if (messages.length == 0) messages.push({ role: "user", content: [{ type: "text", text: userPrompt }] });
-
+        var system = Prompts.render(agent, spec.model, tools, session.cwd);
         var result:AgentRunResult = {
             stopReason: "end_turn", turns: 0, toolCalls: 0,
-            tokensIn: 0, tokensOut: 0, assistantText: ""
+            tokensIn: 0, tokensOut: 0, context: 0
         };
-        var allText = new StringBuf();
-        inline function nextId(kind:String) return session.id + "-" + kind + EntrySeq.next();
 
-        var turn = 0;
         while (true) {
-            if (turn >= MAX_TURNS) {
-                result.stopReason = "max_turns";
-                break;
-            }
-            if (stopFlag.get()) {
+            if (cancel.get()) {
                 result.stopReason = "cancelled";
                 break;
             }
-            sink.onTurnStart(turn);
+            if (result.turns >= MAX_ROUND_TRIPS) {
+                result.stopReason = "loop_cap";
+                break;
+            }
+            var messages = History.build(session.entries(), agent);
+            sink.onTurnStart(result.turns);
+            result.turns++;
 
-            var turnText = new StringBuf();
+            var text = new StringBuf();
             var calls:Array<ToolCall> = [];
             var errored = false;
-            var stopReason:String = null;
+            var stopReason:Null<String> = null;
             var usage:Usage = { inTok: 0, outTok: 0, cacheRead: 0 };
 
-            Provider.stream(spec, key, system, messages, tools, {
-                onChunk: function(text) {
-                    turnText.add(text);
-                    allText.add(text);
-                    sink.onText(text);
+            Provider.stream(spec, key, system, messages, tools, Provider.MAX_TOKENS, {
+                onChunk: function(t) {
+                    text.add(t);
+                    sink.onText(t);
                 },
                 onToolStart: function(_, _) {},
                 onToolStop: function(callId, name, inputJson) {
                     var parsed:Dynamic = try Json.parse(inputJson) catch (_:Dynamic) {};
                     calls.push({ id: callId, name: name, input: parsed });
-                    sink.onToolNotice(name, inputJson);
                 },
                 onStop: function(sr, u) {
                     stopReason = sr;
@@ -116,79 +97,63 @@ class AgentLoop {
                     errored = true;
                     sink.onError(msg);
                 }
-            }, stopFlag, function(p) handle.set(p));
-            handle.clear();
+            }, cancel, cancel.set);
+            cancel.clear();
 
             result.tokensIn += usage.inTok;
             result.tokensOut += usage.outTok;
 
-            var cancelled = stopFlag.get();
-            if (cancelled || errored || stopReason == null) {
-                // Persist partial text only; dangling tool calls are dropped
-                // so the log never holds a tool_use without its result.
-                var reason = cancelled ? "cancelled" : "error";
-                if (session != null && turnText.length > 0) {
-                    try session.append(Entries.assistantMessage(nextId("a"), agent, turnText.toString(), false, 0, 0, 0, reason))
-                    catch (_:Dynamic) {}
-                }
-                result.stopReason = reason;
+            if (cancel.get()) {
+                // Keep the partial text; the unfinished tool calls never ran.
+                if (text.length > 0) session.append(assistant(agent, [{ type: "text", text: text.toString() }], null, "cancelled"));
+                result.stopReason = "cancelled";
                 break;
             }
+            if (errored || stopReason == null) {
+                // A provider error never writes an assistant message.
+                result.stopReason = "error";
+                break;
+            }
+            result.context = usage.inTok + usage.outTok;
 
             var content:Array<Dynamic> = [];
-            if (turnText.length > 0) content.push({ type: "text", text: turnText.toString() });
+            if (text.length > 0) content.push({ type: "text", text: text.toString() });
             for (c in calls) content.push({ type: "tool_use", id: c.id, name: c.name, input: c.input });
+            if (content.length > 0) session.append(assistant(agent, content, usage, stopReason));
 
-            if (session != null) {
-                try {
-                    session.append({
-                        type: "message", id: nextId("a"), ts: Clock.nowIso(),
-                        role: "assistant", agent: agent, content: content,
-                        usage: { "in": usage.inTok, out: usage.outTok, cache_read: usage.cacheRead },
-                        stop_reason: stopReason
-                    });
-                    session.recordUsage(usage.inTok, usage.outTok, usage.cacheRead);
-                } catch (_:Dynamic) {}
-            }
-            if (content.length > 0) messages.push({ role: "assistant", content: content });
-
-            if (stopReason != "tool_use" || calls.length == 0) {
-                sink.onTurnEnd(turn, stopReason);
+            // Tools run whenever the turn carries calls: some OpenAI-compatible
+            // servers report `stop` alongside tool calls.
+            if (calls.length == 0) {
                 result.stopReason = stopReason;
                 break;
             }
-
-            // Every tool_use gets a tool_result, even if cancelled mid-batch,
-            // so the history stays valid for both wire formats.
-            var results:Array<Dynamic> = [];
             for (c in calls) {
-                var tr = stopFlag.get() ? fail("cancelled before execution") : execute(c);
+                session.append({
+                    type: "tool_use", id: Ulid.generate(), ts: Clock.nowIso(),
+                    agent: agent, call_id: c.id, name: c.name, input: c.input
+                });
+                sink.onToolCall(c.name, Json.stringify(c.input));
+                var tr = cancel.get() ? fail("cancelled before execution") : execute(c);
                 result.toolCalls++;
+                session.append({
+                    type: "tool_result", id: Ulid.generate(), ts: Clock.nowIso(),
+                    agent: agent, call_id: c.id, is_error: tr.isError, content: tr.content,
+                    truncated: tr.truncated, original_bytes: tr.originalBytes
+                });
                 sink.onToolResult(c.name, tr);
-                if (session != null) {
-                    try {
-                        session.append({
-                            type: "tool_use", id: nextId("tu"), ts: Clock.nowIso(),
-                            call_id: c.id, name: c.name, input: c.input
-                        });
-                        session.append({
-                            type: "tool_result", id: nextId("tr"), ts: Clock.nowIso(),
-                            call_id: c.id, is_error: tr.isError, content: tr.content,
-                            truncated: tr.truncated, original_bytes: tr.originalBytes
-                        });
-                    } catch (_:Dynamic) {}
-                }
-                results.push({ type: "tool_result", tool_use_id: c.id, content: tr.content, is_error: tr.isError });
             }
-            messages.push({ role: "user", content: results });
-
-            sink.onTurnEnd(turn, stopReason);
-            turn++;
-            result.turns = turn;
         }
-
-        result.assistantText = allText.toString();
         return result;
+    }
+
+    static function assistant(agent:String, content:Array<Dynamic>, usage:Null<Usage>, stopReason:String):Dynamic {
+        var e:Dynamic = {
+            type: "message", id: Ulid.generate(), ts: Clock.nowIso(),
+            role: "assistant", agent: agent, content: content
+        };
+        if (usage != null) e.usage = { "in": usage.inTok, out: usage.outTok, cache_read: usage.cacheRead };
+        e.stop_reason = stopReason;
+        return e;
     }
 
     static function execute(c:ToolCall):ToolResult {
@@ -221,74 +186,107 @@ class AgentLoop {
     }
 }
 
-// Entry ids within a session only need to be unique; a counter seeded from
-// the clock keeps ids from colliding across resumed runs.
-private class EntrySeq {
-    static var n:Int = -1;
-    public static function next():String {
-        if (n < 0) n = Std.int((Sys.time() * 1000) % 100000000);
-        return Std.string(++n);
-    }
-}
-
-// JSONL entries → neutral `{role, content:[blocks]}` messages for one agent.
+// JSONL entries → neutral `{role, content:[blocks]}` messages for one agent,
+// repaired per SPEC §Rebuilding a request from the log. The log itself is
+// never rewritten.
 class History {
-    public static function fromEntries(entries:Array<Dynamic>, agent:String):Array<Dynamic> {
-        // Results are stored as separate entries; index them by call id.
-        var results = new Map<String, Dynamic>();
-        for (e in entries) if (e.type == "tool_result" && e.call_id != null) results.set(e.call_id, e);
+    public static inline var INTERRUPTED = "[tool call interrupted: no result recorded]";
 
+    public static function build(entries:Array<Dynamic>, agent:String):Array<Dynamic> {
         var out:Array<Dynamic> = [];
         function push(role:String, blocks:Array<Dynamic>) {
             if (blocks.length == 0) return;
             var last = out.length > 0 ? out[out.length - 1] : null;
-            if (last != null && last.role == role) {
-                var merged:Array<Dynamic> = last.content;
-                last.content = merged.concat(blocks);
-            } else {
-                out.push({ role: role, content: blocks });
-            }
+            // Rule 5: consecutive same-role messages merge.
+            if (last != null && last.role == role) last.content = (last.content : Array<Dynamic>).concat(blocks);
+            else out.push({ role: role, content: blocks });
         }
 
+        var inRequest = new Map<String, Bool>();  // tool_use ids already sent
+        var pending:Array<String> = [];           // calls of the open assistant turn
+        var results = new Map<String, Dynamic>();
+        var lateText:Array<Dynamic> = [];         // user text that arrived before the results
+
+        // Results for one assistant turn: one user message, before any text.
+        function closeTurn() {
+            if (pending.length == 0) return;
+            var blocks:Array<Dynamic> = [for (id in pending) results.exists(id) ? results.get(id)
+                : { type: "tool_result", tool_use_id: id, content: INTERRUPTED, is_error: true }]; // rule 2
+            push("user", blocks.concat(lateText));
+            pending = [];
+            results.clear();
+            lateText = [];
+        }
+
+        var delegateDepth = 0;
         for (e in entries) {
-            if (e.type != "message") continue;
+            var type:String = e.type;
+            // Rule 1: a delegate's span belongs to the sub-agent.
+            if (delegateDepth > 0) {
+                if (type == "delegate_start") delegateDepth++;
+                else if (type == "delegate_end") delegateDepth--;
+                continue;
+            }
+            if (type == "delegate_start" && e.from == agent) {
+                delegateDepth = 1;
+                continue;
+            }
+            // Entries without a tag predate the `agent` requirement.
             if (e.agent != null && e.agent != agent) continue;
             var content:Array<Dynamic> = Std.isOfType(e.content, Array) ? e.content : [];
-            if (e.role == "user") {
-                push("user", [for (b in content) if (b.type == "text" && b.text != null && b.text != "") b]);
-            } else if (e.role == "assistant") {
-                var blocks:Array<Dynamic> = [];
-                var answered:Array<Dynamic> = [];
-                for (b in content) {
-                    if (b.type == "text" && b.text != null && b.text != "") blocks.push(b);
-                    else if (b.type == "tool_use" && results.exists(b.id)) {
-                        blocks.push(b);
-                        var r = results.get(b.id);
-                        answered.push({ type: "tool_result", tool_use_id: b.id, content: Std.string(r.content), is_error: r.is_error == true });
+
+            switch (type) {
+                case "message" if (e.role == "user"):
+                    var texts = [for (b in content) if (b.type == "text" && b.text != null && b.text != "") b];
+                    if (pending.length > 0) lateText = lateText.concat(texts) else push("user", texts);
+                case "message" if (e.role == "assistant"):
+                    closeTurn();
+                    var blocks:Array<Dynamic> = [];
+                    for (b in content) {
+                        if (b.type == "text" && b.text != null && b.text != "") blocks.push(b);
+                        else if (b.type == "tool_use" && b.id != null && !inRequest.exists(b.id)) { // rule 4
+                            inRequest.set(b.id, true);
+                            pending.push(b.id);
+                            blocks.push(b);
+                        }
                     }
-                }
-                push("assistant", blocks);
-                push("user", answered);
+                    push("assistant", blocks);
+                case "tool_result":
+                    // Rule 3 (no matching tool_use in the request) and rule 4
+                    // (a second result for the same call) both drop it.
+                    var id:String = e.call_id;
+                    if (pending.indexOf(id) >= 0 && !results.exists(id))
+                        results.set(id, { type: "tool_result", tool_use_id: id, content: Std.string(e.content), is_error: e.is_error == true });
+                default:
+                    // session_start, and standalone tool_use entries (calls are
+                    // taken from the assistant message's content).
             }
         }
-        // Providers require the conversation to start with a user turn.
-        while (out.length > 0 && out[0].role != "user") out.shift();
+        closeTurn();
+
+        // Providers want a user turn first. Dropping a leading assistant turn
+        // orphans its results, so strip those too.
+        while (out.length > 0 && out[0].role != "user") {
+            out.shift();
+            if (out.length > 0) {
+                out[0].content = [for (b in (out[0].content : Array<Dynamic>)) if (b.type != "tool_result") b];
+                if ((out[0].content : Array<Dynamic>).length == 0) out.shift();
+            }
+        }
         return out;
     }
 }
 
 // prompts/*.md, embedded at compile time via `-resource` in build.hxml.
 class Prompts {
-    public static function render(agent:String, model:String, tools:Array<Dynamic>):String {
+    public static function render(agent:String, model:String, tools:Array<Dynamic>, pwd:String):String {
         var tpl = haxe.Resource.getString(agent);
         if (tpl == null) tpl = haxe.Resource.getString("coder");
-        var pwd = try Sys.getCwd() catch (_:Dynamic) ".";
-        if (pwd.length > 1 && StringTools.endsWith(pwd, "/")) pwd = pwd.substr(0, pwd.length - 1);
-        var branch = Git.currentBranch(pwd);
+        var branch = Git.currentBranch();
         var toolList = [for (t in tools) "- `" + t.name + "` — " + firstLine(t.description)].join("\n");
         var vars = [
             "pwd" => pwd,
-            "git_branch" => (branch == null || branch == "") ? "no git" : branch,
+            "git_branch" => branch == "" ? "no git" : branch,
             "date" => DateTools.format(Date.now(), "%Y-%m-%d"),
             "model" => model,
             "tools" => toolList,

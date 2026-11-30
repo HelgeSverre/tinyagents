@@ -1,77 +1,11 @@
-// Step 5 — Tool catalog.
+// Tool catalog (SPEC §Tool catalog): read, write, bash, grep — the step-5
+// subset. Each tool is a `Tool` record (name, description, JSON Schema,
+// run); the registry is a map, and an agent's toolset is a list of names.
 //
-// Four tools with JSON Schema input definitions + structured `ToolResult`:
-//   read   — UTF-8 file read with offset/limit and binary rejection
-//   write  — parent-mkdir + overwrite, returns bytes_written
-//   bash   — streaming stdout+stderr, 100KB/2000-line cap, process-tree
-//            kill on timeout, exit ≠ 0 → isError
-//   grep   — `rg` first, fallback `grep -R`; respects .gitignore via rg
-//
-// SPEC §Architectural contracts:
-//   Tool { name; description; input_schema; run(input) -> ToolResult }
-//   ToolResult { content: string; is_error: bool; truncated: bool;
-//                original_bytes: int }
-//
-// Haxe-specific choices:
-//
-// 1. Tool typedef as an anon-struct. Haxe's structural typing lets any
-//    object with the right fields satisfy the typedef — no class hierarchy.
-//    `run` is `Dynamic -> ToolResult`; each implementation casts `input`
-//    to the shape it expects via Reflect or direct dot access. A typed
-//    per-tool input struct is tempting (we use one internally for
-//    readability) but the boundary with the agent loop in step 6 will be
-//    JSON, so Dynamic wins at the public edge.
-//
-// 2. ToolResult as a typedef of an anon struct — NOT a class. Lets the
-//    agent loop construct / pattern-match without constructor ceremony.
-//    Matches SPEC §Architectural contracts' `ToolResult` sketch 1:1.
-//
-// 3. Registry as a static `Map<String, Tool>` populated at class init.
-//    SPEC's tool set is tiny and stable; a macro-generated registry would
-//    buy us nothing at 4 entries. Revisit if step 7+ adds delegation +
-//    task_* and the list doubles.
-//
-// 4. JSON schemas are built as `haxe.DynamicAccess<Dynamic>` trees — the
-//    idiomatic way to build a heterogeneous JSON object in Haxe without
-//    fighting the type checker. Anon-struct literals would be nicer but
-//    JSON Schema has `type`, `description`, `properties`, `required`,
-//    etc. and the nested-typed shape gets awkward. DynamicAccess keeps
-//    it flat. Serialised once at construction (lazily on first access
-//    would be premature).
-//
-// 5. `bash` timeout uses a watchdog Thread rather than a SIGALRM /
-//    select() pattern. SPEC says "kill process tree on timeout" — we
-//    approximate with `Process.kill()` which on hxcpp SIGTERMs the
-//    direct child. True process-tree kill would need `kill -- -PID` on
-//    the pgid, which Haxe's stdlib doesn't expose. Documented trap:
-//    children of the `bash -c` shell that detach into their own pgroup
-//    may outlive the watchdog. Acceptable for step 5; revisit if a tool
-//    LLM starts spawning daemons.
-//
-// 6. `bash` streaming cap: we accumulate up to 100 KiB OR 2000 lines
-//    (whichever first), then drain+discard the rest until EOF. `truncated`
-//    is set on the result; `originalBytes` tracks the full byte count
-//    including discarded output. This matches SPEC §Tool catalog's
-//    "Truncate at 100KB / 2000 lines" and the ToolResult field name.
-//
-// APIs a real `haxe build.hxml` would most need to validate:
-//   - `sys.io.Process.stdout.readByte()` / `readLine()` lifecycle across
-//     a live child — used successfully in Provider.hx step 3, reused here.
-//   - `sys.io.Process.kill()` on hxcpp — documented, not verified.
-//   - `sys.io.Process.exitCode()` after `.kill()` — should return a
-//     non-zero code (SIGTERM maps to 143 on POSIX; we don't assert the
-//     specific number).
-//   - `sys.FileSystem.stat(path).size` field availability on hxcpp —
-//     docs claim `size: Int`, haven't seen a compile on 4.3 macOS yet.
-//   - `sys.io.File.getContent(path)` throwing on binary / non-UTF-8 input
-//     — docs describe it as "read the contents as a String". We detect
-//     binary heuristically (NUL byte in first 8 KiB) rather than relying
-//     on the throw.
-//   - `haxe.Json.stringify` on deeply-nested DynamicAccess / Map trees —
-//     Haxe docs say it handles DynamicAccess via Reflect fields; same
-//     assumption step 2 already rests on.
-//   - `sys.thread.Thread.create` callback seeing an outer-scope mutable
-//     `timedOut` bool — Haxe closures capture by reference on sys targets.
+// Inputs arrive as decoded JSON (`Dynamic`); each tool pulls its fields
+// through `Args`, which normalises hxcpp's Float-for-every-number decoding.
+// Schemas are `DynamicAccess` trees: JSON Schema's `required` arrays and
+// per-field `default`s read worse as anon-object literals.
 
 import haxe.DynamicAccess;
 import haxe.Json;
@@ -80,8 +14,10 @@ import haxe.io.Eof;
 import sys.FileSystem;
 import sys.io.File;
 import sys.io.Process;
+import sys.thread.Lock;
 import sys.thread.Mutex;
 import sys.thread.Thread;
+import Posix.Interrupt;
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -468,34 +404,38 @@ class WriteTool {
 // bash
 // ---------------------------------------------------------------------------
 //
-// `bash(command, timeout_s? = 120)` → captured stdout+stderr, truncated
-// at 100 KiB / 2000 lines.
+// `bash(command, timeout_s? = 120)` → stdout+stderr, truncated at 100 KiB /
+// 2000 lines, then an `exit=<n>` line (or `killed after <n>s timeout`).
 //
-// Concurrency shape:
-//   - Main (calling) thread reads stdout line-by-line.
-//   - Stderr is drained by a reader thread into a shared StringBuf (guarded
-//     by a Mutex) so a stderr-heavy command doesn't deadlock on a full
-//     pipe.
-//   - Watchdog thread sleeps `timeout_s` seconds; if the process is still
-//     alive, calls `.kill()` and sets `timedOut = true`.
+// Process group: `sys.io.Process` has no pre-exec hook, so the command runs
+// through this binary in wrapper mode (`WRAPPER_FLAG`), which calls
+// setpgid(0, 0), points stdin at /dev/null and execs `bash -c <command>`.
+// The child's pid is therefore its process-group id. The parent also calls
+// setpgid(pid, pid), the classic shell double-set, so the group exists
+// whichever side runs first. On timeout or cancel the watchdog sends SIGTERM
+// to the group, then SIGKILL after 2 s if output has not reached EOF.
 //
-// On return, combined output is: captured stdout+stderr in the order
-// lines completed, NOT strictly interleaved — we don't get timestamps
-// from the pipes. "Good enough" for an LLM reading a compile log.
+// Draining: stdout on the calling thread, stderr on a second thread — reading
+// one to EOF first deadlocks once the other fills its 64 KiB pipe.
 
 class BashTool {
     public static inline var DEFAULT_TIMEOUT_S = 120;
     public static inline var MAX_BYTES         = 100 * 1024;
     public static inline var MAX_LINES         = 2000;
+    public static inline var WRAPPER_FLAG      = "--internal-bash-in-own-group";
+    public static inline var KILL_GRACE_S      = 2.0;
+
+    // Absolute path of this executable, set by Main before any chdir.
+    public static var selfPath:String = null;
 
     public static function spec():Tool {
         var props = new DynamicAccess<Dynamic>();
         props.set("command",   Schema.prop("string", "Shell command to execute via bash -c."));
-        props.set("timeout_s", Schema.propWithDefault("integer", "Seconds before the process is killed.", DEFAULT_TIMEOUT_S));
+        props.set("timeout_s", Schema.propWithDefault("integer", "Seconds before the process group is killed.", DEFAULT_TIMEOUT_S));
 
         return {
             name: "bash",
-            description: "Run a shell command via bash -c. Captures stdout+stderr. Truncates at 100KB / 2000 lines. Kills on timeout.",
+            description: "Run a shell command via bash -c (stdin is /dev/null). Captures stdout+stderr. Truncates at 100KB / 2000 lines. Kills the process group on timeout.",
             inputSchema: Schema.obj("Input for the bash tool.", props, ["command"]),
             run: run
         };
@@ -514,105 +454,77 @@ class BashTool {
 
         var p:Process = null;
         try {
-            p = new Process("bash", ["-c", command]);
+            p = new Process(selfPath != null ? selfPath : Sys.programPath(), [WRAPPER_FLAG, command]);
         } catch (e:Dynamic) {
             return Results.error("bash: spawn: " + Std.string(e));
         }
+        var pgid = p.getPid();
+        Posix.setGroup(pgid, pgid);
+        try p.stdin.close() catch (_:Dynamic) {}
 
         var state = new BashState();
-        state.startWatchdog(p, timeoutS);
+        state.watch(pgid, timeoutS);
 
-        // Drain stderr on a thread so the pipe doesn't fill up while we
-        // block on stdout (the classic deadlock — bash writes 70 KB of
-        // compiler errors to stderr, kernel pipe buffer is 64 KB, child
-        // blocks on write(stderr), parent blocks on read(stdout), both
-        // wait forever).
-        var stderrThread = Thread.create(function() {
-            try {
-                while (true) {
-                    var line:String;
-                    try { line = p.stderr.readLine(); }
-                    catch (_:Eof) break;
-                    if (line == null) break;
-                    state.addLine(line);
-                }
-            } catch (_:Dynamic) {}
+        var stderrDone = new Lock();
+        Thread.create(function() {
+            drain(p.stderr, state);
+            stderrDone.release();
         });
+        drain(p.stdout, state);
+        stderrDone.wait();
 
-        // stdout is read on the calling thread — same pattern.
-        try {
-            while (true) {
-                var line:String;
-                try { line = p.stdout.readLine(); }
-                catch (_:Eof) break;
-                if (line == null) break;
-                state.addLine(line);
-            }
-        } catch (_:Dynamic) {
-            // Swallow: either the watchdog killed us, or the pipe broke.
-            // We'll still report exit code + whatever we captured.
-        }
+        var code = try p.exitCode() catch (_:Dynamic) -1;
+        try p.close() catch (_:Dynamic) {}
+        state.finish();
 
-        // Best effort: wait for exit. hxcpp's exitCode() blocks until
-        // the child actually exits, which may be delayed if the
-        // watchdog just SIGTERM'd it. No timeout on this wait — in the
-        // worst case we hang on an uninterruptible child, but that's
-        // why the LLM set a timeout in the first place.
-        var code:Int = -1;
-        try { code = p.exitCode(); } catch (_:Dynamic) {}
-        try { p.close(); } catch (_:Dynamic) {}
-
-        var output = state.snapshot();
-        var truncated = state.truncated;
-        var originalBytes = state.originalBytes;
-
-        if (state.timedOut) {
-            var prefix = "bash: timed out after " + timeoutS + "s\n";
-            return {
-                content: prefix + output,
-                isError: true,
-                truncated: truncated,
-                originalBytes: originalBytes
-            };
-        }
-
-        return {
-            content: output,
-            isError: (code != 0),
-            truncated: truncated,
-            originalBytes: originalBytes
+        var trailer = switch (state.reason) {
+            case TimedOut: "killed after " + timeoutS + "s timeout";
+            case Cancelled: "cancelled: process group killed";
+            case Running: "exit=" + code;
         };
+        return {
+            content: state.snapshot() + trailer,
+            isError: state.reason != Running || code != 0,
+            truncated: state.truncated,
+            originalBytes: state.originalBytes
+        };
+    }
+
+    static function drain(from:haxe.io.Input, state:BashState):Void {
+        try {
+            while (true) state.addLine(from.readLine());
+        } catch (_:Dynamic) {} // Eof, or the pipe closed under a kill
+    }
+
+    // The group first; if it does not exist yet, the process itself.
+    public static function killGroup(pgid:Int, sig:Int):Void {
+        if (!Posix.sendSignal(-pgid, sig)) Posix.sendSignal(pgid, sig);
     }
 }
 
-// Thread-safe accumulator for bash stdout+stderr with the 100KB/2000-line
-// cap. Extracted as a class so the watchdog thread, stderr reader thread,
-// and main thread all share one lock.
+private enum BashEnd {
+    Running;
+    TimedOut;
+    Cancelled;
+}
+
+// Output accumulator with the 100 KiB / 2000-line cap, shared by the stdout
+// reader, the stderr thread and the watchdog.
 private class BashState {
-    var lock:Mutex;
-    var buf:StringBuf;
-    var lines:Int;
-    var bytes:Int;
-    public var truncated(default, null):Bool;
-    public var originalBytes(default, null):Int;
-    public var timedOut:Bool;
+    var lock = new Mutex();
+    var buf = new StringBuf();
+    var lines = 0;
+    var bytes = 0;
+    var finished = false;
+    public var truncated(default, null) = false;
+    public var originalBytes(default, null) = 0;
+    public var reason(default, null):BashEnd = Running;
 
-    public function new() {
-        this.lock = new Mutex();
-        this.buf = new StringBuf();
-        this.lines = 0;
-        this.bytes = 0;
-        this.truncated = false;
-        this.originalBytes = 0;
-        this.timedOut = false;
-    }
+    public function new() {}
 
-    // Append a line to the buffer; mark truncated if cap exceeded.
-    // Still advances originalBytes regardless of truncation — that's
-    // what SPEC's `original_bytes` field reports.
     public function addLine(line:String):Void {
         lock.acquire();
-        var lineBytes = line.length + 1; // +1 for the newline
+        var lineBytes = Bytes.ofString(line).length + 1;
         originalBytes += lineBytes;
         if (!truncated) {
             if (lines >= BashTool.MAX_LINES || bytes + lineBytes > BashTool.MAX_BYTES) {
@@ -634,35 +546,43 @@ private class BashState {
         return s;
     }
 
-    // Launch the watchdog. `timeoutS` in seconds; Sys.sleep accepts
-    // seconds as a Float.
-    public function startWatchdog(p:Process, timeoutS:Int):Void {
+    public function finish():Void {
+        lock.acquire();
+        finished = true;
+        lock.release();
+    }
+
+    function isFinished():Bool {
+        lock.acquire();
+        var f = finished;
+        lock.release();
+        return f;
+    }
+
+    // Polls for the deadline or a cancel; never signals after `finish`, so a
+    // recycled pid is never hit.
+    public function watch(pgid:Int, timeoutS:Int):Void {
         var self = this;
         Thread.create(function() {
-            try {
-                Sys.sleep(timeoutS);
-            } catch (_:Dynamic) {}
-            // After the sleep: if the child has already exited, kill()
-            // is a no-op (or throws ESRCH) — swallow. If it hasn't,
-            // SIGTERM + flag the timeout.
-            var stillAlive = true;
-            try {
-                // There's no non-blocking "is still running" on
-                // sys.io.Process. We send SIGTERM unconditionally; if
-                // the child already exited, the kernel ignores it.
-                p.kill();
-            } catch (_:Dynamic) {
-                stillAlive = false;
+            var deadline = Sys.time() + timeoutS;
+            var why = Running;
+            while (!self.isFinished()) {
+                if (Interrupt.shared.get()) why = Cancelled;
+                else if (Sys.time() >= deadline) why = TimedOut;
+                if (why != Running) break;
+                Sys.sleep(0.05);
             }
-            if (stillAlive) {
-                self.lock.acquire();
-                self.timedOut = true;
-                self.lock.release();
-            }
+            if (why == Running) return;
+            self.lock.acquire();
+            self.reason = why;
+            self.lock.release();
+            BashTool.killGroup(pgid, Posix.TERM);
+            var killAt = Sys.time() + BashTool.KILL_GRACE_S;
+            while (!self.isFinished() && Sys.time() < killAt) Sys.sleep(0.05);
+            if (!self.isFinished()) BashTool.killGroup(pgid, Posix.KILL);
         });
     }
 }
-
 // ---------------------------------------------------------------------------
 // grep
 // ---------------------------------------------------------------------------

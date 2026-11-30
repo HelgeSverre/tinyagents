@@ -16,11 +16,12 @@
 // on stdin (`-K -`), so the API key never appears in argv (`ps`) or on disk.
 //
 // Threading: `stream` blocks its calling thread. The caller hands in a
-// StopFlag (polled per SSE line) and gets the curl Process via onProcess so a
-// second thread can kill() it to unblock a pending readLine().
+// StopFlag (polled per SSE line) and gets the curl Process via onProcess, so
+// the SIGINT watcher can SIGTERM it to unblock a pending readLine().
 
 import haxe.Json;
 import sys.io.Process;
+import Posix.Interrupt;
 
 enum Wire {
     OpenAI;
@@ -66,12 +67,12 @@ class Providers {
     // An empty variable counts as unset.
     public static function resolve(agent:String):ModelSpec {
         var up = agent.toUpperCase();
-        var name = firstSet(["TINYAGENT_" + up + "_PROVIDER", "TINYAGENT_PROVIDER"]);
-        if (name == null) name = "openai";
+        var variable = firstSetName(["TINYAGENT_" + up + "_PROVIDER", "TINYAGENT_PROVIDER"]);
+        var name = variable != null ? env(variable) : "openai";
         var wire = switch (name) {
             case "openai": OpenAI;
             case "anthropic": Anthropic;
-            case other: throw 'unknown provider "$other" for $agent (expected openai or anthropic)';
+            case other: throw '$variable: unknown provider "$other" (expected openai or anthropic)';
         };
         var model = firstSet(["TINYAGENT_" + up + "_MODEL", "TINYAGENT_MODEL"]);
         if (model == null) model = defaultModel(wire, agent);
@@ -102,7 +103,13 @@ class Providers {
         };
     }
 
-    // Read lazily, at the first request for that provider.
+    // Every provider some agent resolves to must have its key — checked
+    // before the first request and before anything is written, so a missing
+    // explorer key fails up front rather than mid-turn.
+    public static function checkKeys():Void {
+        for (a in AGENTS) apiKey(resolve(a).wire);
+    }
+
     public static function apiKey(wire:Wire):String {
         var v = keyVariable(wire);
         var k = env(v);
@@ -137,6 +144,11 @@ class Providers {
         return StringTools.endsWith(b, "/") ? b.substr(0, b.length - 1) : b;
     }
 
+    static function firstSetName(names:Array<String>):Null<String> {
+        for (n in names) if (env(n) != null) return n;
+        return null;
+    }
+
     static function firstSet(names:Array<String>):Null<String> {
         for (n in names) {
             var v = env(n);
@@ -158,26 +170,28 @@ class Providers {
 class Provider {
     public static inline var ANTHROPIC_VERSION = "2023-06-01";
     public static inline var MAX_TOKENS = 32000;
+    // Anthropic rejects large max_tokens on non-streaming requests.
+    public static inline var DEBUG_MAX_TOKENS = 1024;
 
     // `messages` are neutral (Anthropic-shaped); `tools` are
     // `{name, description, input_schema}`.
     public static function requestBody(
         spec:ModelSpec, system:Null<String>, messages:Array<Dynamic>,
-        tools:Array<Dynamic>, stream:Bool
+        tools:Array<Dynamic>, stream:Bool, maxTokens:Int
     ):String {
         var hasTools = tools != null && tools.length > 0;
         var body:Dynamic = switch (spec.wire) {
             case OpenAI:
                 var b:Dynamic = { model: spec.model, stream: stream };
                 if (stream) b.stream_options = { include_usage: true };
-                b.max_completion_tokens = MAX_TOKENS;
+                b.max_completion_tokens = maxTokens;
                 var effort = Providers.reasoningEffort();
                 if (effort != null) b.reasoning_effort = effort;
                 b.messages = OpenAiCodec.messages(system, messages);
                 if (hasTools) b.tools = OpenAiCodec.tools(tools);
                 b;
             case Anthropic:
-                var b:Dynamic = { model: spec.model, max_tokens: MAX_TOKENS };
+                var b:Dynamic = { model: spec.model, max_tokens: maxTokens };
                 if (system != null && system.length > 0) b.system = system;
                 b.messages = messages;
                 if (hasTools) b.tools = tools;
@@ -193,7 +207,7 @@ class Provider {
         spec:ModelSpec, key:String, system:Null<String>,
         messages:Array<Dynamic>, tools:Array<Dynamic>
     ):String {
-        var p = spawnCurl(spec, key, requestBody(spec, system, messages, tools, false), false);
+        var p = spawnCurl(spec, key, requestBody(spec, system, messages, tools, false, DEBUG_MAX_TOKENS), false);
         var out = p.stdout.readAll().toString();
         var err = p.stderr.readAll().toString();
         var code = p.exitCode();
@@ -206,12 +220,12 @@ class Provider {
     // cancelled. Callbacks never fire after cancellation is observed.
     public static function stream(
         spec:ModelSpec, key:String, system:Null<String>,
-        messages:Array<Dynamic>, tools:Array<Dynamic>,
+        messages:Array<Dynamic>, tools:Array<Dynamic>, maxTokens:Int,
         cb:AgentCallbacks, stopFlag:StopFlag, onProcess:(p:Process) -> Void
     ):Void {
-        var p:Process;
+        var p:Process = null;
         try {
-            p = spawnCurl(spec, key, requestBody(spec, system, messages, tools, true), true);
+            p = spawnCurl(spec, key, requestBody(spec, system, messages, tools, true, maxTokens), true);
             onProcess(p);
         } catch (e:Dynamic) {
             cb.onError("spawn curl: " + Std.string(e));
@@ -256,7 +270,7 @@ class Provider {
         }
 
         var cancelled = stopFlag.get();
-        if (cancelled) try p.kill() catch (_:Dynamic) {}
+        if (cancelled) Interrupt.terminate(p);
         var code = try p.exitCode() catch (_:Dynamic) -1;
         var err = try p.stderr.readAll().toString() catch (_:Dynamic) "";
         try p.close() catch (_:Dynamic) {}
@@ -358,7 +372,7 @@ private class OpenAiCodec {
                 for (b in blocks) switch (b.type) {
                     case "tool_result":
                         var c:String = b.content;
-                        out.push({ role: "tool", tool_call_id: b.tool_use_id, content: b.is_error == true ? "[error] " + c : c });
+                        out.push({ role: "tool", tool_call_id: b.tool_use_id, content: b.is_error == true ? "Error: " + c : c });
                     case "text": text.add(b.text);
                     default:
                 }

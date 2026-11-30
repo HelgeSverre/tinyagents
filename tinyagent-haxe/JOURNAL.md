@@ -12,11 +12,11 @@ Clean debug build ~23 s wall (82 s CPU) on an M2; Haxe → C++ itself takes unde
 
 ## LOC
 
-`wc -l src/*.hx` after step 6 (2026-11-30): 3265.
+`wc -l src/*.hx` after step 6 (2026-11-30): 3265. After the SPEC-conformance pass the same day: 2426.
 
 ## Startup
 
-`--tool-test read` end to end: ~4 ms. Binary 2.4 MB, links only system frameworks.
+`--tool-test read` end to end: ~4 ms. Binary 1.3 MB after dropping haxe-concurrent (2.4 MB before), links only system frameworks.
 
 ## Per-step notes
 
@@ -481,4 +481,47 @@ Request bodies were also checked offline (dummy key, `nc -l` listener): `reasoni
 **LOC delta** (`wc -l src/*.hx`): 3473 → 3265 (−208). Provider.hx 577 → 542 with two formats instead of one (the two near-identical Anthropic stream loops became one shared loop plus decoders); AgentLoop.hx 429 → 306; Main.hx 657 → 607.
 
 **Left alone.** The TUI is still the step-1 raw-mode footer design, which the current SPEC no longer asks for. Steps 7–8 not started.
+
+## 2026-11-30 — SPEC conformance: plain REPL, SIGINT cancel, process groups, request repair
+
+**Spec change.** The SPEC tightened (3c5472d): plain line REPL, SIGINT cancel, `agent` on every entry, request-repair rules, no `.meta.json`, exit codes, the 50-round-trip `loop_cap`, keys checked before anything is written, and a Platform notes section. This pass brings steps 1–6 in line.
+
+**The big surprise: `sys.io.Process.kill()` is a no-op.** In hxcpp 4.3.2, `_hx_std_process_kill` has a Windows branch and an `#elif defined(APPLETV) && !defined(HX_APPLEWATCH)` branch, and nothing else. On macOS and Linux it compiles to an empty function. The step-3 Esc-cancel ("kill the curl child so a blocked readLine returns") and the step-5 `bash` watchdog both relied on it. Neither ever killed anything; the watchdog's `timedOut` flag was set, then the tool waited for the command to finish on its own. It surfaced in the first mid-stream SIGINT test, where output stopped (the stop flag worked) but the agent hung in `exitCode()` with curl still alive.
+
+**Native calls without a binding library.** hxcpp lets a class carry C++ (`@:cppFileCode` for includes and a C signal handler, `untyped __cpp__("::kill({0}, {1})", pid, sig)` for calls), so `src/Posix.hx` is the whole FFI layer in 150 lines: `kill`, `setpgid`, `sigaction` with `SA_RESTART`, `isatty`, `chmod`, `_exit` and `execlp`. Two traps: a Haxe constant named `SIGTERM` becomes a C++ member that `<signal.h>`'s macro rewrites into a syntax error, and hxcpp's process reads return 0 on `EINTR`, so a handler without `SA_RESTART` makes a Ctrl-C look like EOF from curl.
+
+**Process groups.** `sys.io.Process` forks and execs with no hook in between, so there is no way to call `setpgid` in the child. Options considered: `bash -c 'set -m; …'` (job control puts *background* jobs in new groups, not the shell itself, and needs quoting gymnastics), and looking up the pgid with `ps` after the fact (the child is still in our group, so that pgid is ours). Instead, the `bash` tool re-executes this binary with a hidden `--internal-bash-in-own-group <cmd>` flag. That mode does `setpgid(0, 0)`, `dup2(open("/dev/null"), 0)` and `execlp("bash", "bash", "-c", cmd)` before any Haxe code runs, so the child's pid is its pgid. The parent also calls `setpgid(pid, pid)`, the classic shell double-set, so the group exists whichever side runs first. Cost: ~4 ms of process start per `bash` call. The watchdog polls every 50 ms for the deadline or a cancel, sends `SIGTERM` to `-pgid`, then `SIGKILL` after 2 s if output has not reached EOF, and never signals after the tool finished, so a recycled pid can't be hit.
+
+**SIGINT.** A C handler sets a `sig_atomic_t`, and a Haxe thread polls it every 50 ms. While a turn is running it marks the turn cancelled and `SIGTERM`s the registered curl pid; the bash watchdog sees the same flag. At the idle prompt it calls `_exit(0)` (exiting from a non-main thread without running static destructors). One object, `Interrupt.shared`, is both the stop flag and the curl handle that `AgentLoop` and `Provider` take, structurally typed, so nothing had to learn a new interface.
+
+**Plain REPL.** `Tui.hx` (347 lines: raw mode, a redrawn footer, a mutex around every write, Esc-vs-arrow-key guessing) is gone. The loop is now status line, `> `, `readLine`, then the turn on the main thread. That also removed the reader thread, the shared `activeStream` statics and `haxe-concurrent`. The library was declared in `build.hxml` but nothing imported it, and dropping it took the binary from 2.4 MB to 1.3 MB.
+
+**History repair.** `History.build` used to pair `tool_use` blocks with results by `call_id` across the whole file and silently drop unanswered calls. It now filters by `agent` and applies the SPEC rules in one pass. A delegate span is skipped for the caller. A dangling call gets a synthetic `[tool call interrupted: no result recorded]` result. Orphaned and duplicate results are dropped, and so are duplicate `call_id`s. The results for one assistant turn go in one user message, ahead of any user text that arrived first (a cancelled turn followed by a new prompt), and same-role neighbours merge. The request is rebuilt from the log before every round-trip, so the log and the request can't drift. Checked against a deliberately broken log (dangling call, duplicated id, orphan result, an explorer-tagged call) on both providers: no 400s.
+
+**Smaller fixes.** No `.meta.json` (`SessionLog` lost its `Meta` class; the status line's token count comes from the last assistant `usage` in the file). `tool_use`/`tool_result` entries carry `agent`. Tool calls run whenever a turn carries them, whatever the `stop_reason`. A provider error writes no assistant message, and neither does a turn with no content. The cap stops with `loop_cap`. `--debug-prompt` writes no session and sends `max_tokens` 1024. OpenAI error results are prefixed `Error: `. Unknown flags and stray arguments exit 2, and an unknown provider names its variable. Timestamps were local time stamped `Z` and now use `getUTC*`. The sessions dir is created 0700. `bash` results end with `exit=<n>` or `killed after <n>s timeout`. Entry ids are ULIDs.
+
+**Smoke (real APIs, headless, scratch `HOME`).**
+
+| Check | Result |
+| --- | --- |
+| A `--debug-prompt hello` openai / anthropic haiku | exit 0, raw `chat.completion` / `message` JSON; no file under `HOME` |
+| B hello.txt via `--prompt`, openai (piped through `cat`) | `⊙ write` → `⊙ read`, "Created `hello.txt` containing exactly `hi`…", exit 0, 0 ESC bytes |
+| B same, `anthropic`/`claude-haiku-5-5`, `NO_COLOR=1` | write, read, `bash od -c`, exit 0, 0 ESC bytes |
+| N2 `env -u OPENAI_API_KEY --prompt` / `--debug-prompt` / `OPENAI_API_KEY=` | `OPENAI_API_KEY not set`, exit 2, 0 files under `HOME` |
+| N3 `--resume last --prompt` with no `.meta.json` anywhere | "resumed", exit 0 |
+| cross-provider `--resume <id> --prompt`, both directions | correct tool history recalled; resumed session ran `pwd` in its original cwd though started from `/` |
+| N4 `jq` over both sessions | every message/tool_use/tool_result has `agent`; `ts` like `2026-11-30T10:07:04.348Z` |
+| G `OPENAI_BASE_URL=…/v1/` | exit 0 |
+| N5 `sleep 30`, `timeout_s` 2 | `killed after 2s timeout` after 2 s; `pgrep` 0 |
+| N5 `bash -c 'sleep 31 & sleep 32'` | both gone |
+| `trap '' TERM; sleep 33`, `timeout_s` 1 | SIGKILL at 3 s; gone |
+| N6 `printf 'say hi\n' \| bin/Main` | status line, `> [coder] Hi!`, second status line, exit 0, no ESC |
+| N7 REPL from a fifo, `sleep 30` running, `kill -INT` | sleep gone in ~200 ms, `→ cancelled: process group killed`, `[cancelled]`, next prompt answered |
+| SIGINT mid-stream | output stops, curl reaped, `[cancelled]`, next turn works (partial text logged as `stop_reason: cancelled`) |
+| SIGINT at idle prompt | exit 0 |
+| `ps` key check during openai and anthropic streams | 0 command lines containing either key prefix |
+| fake SSE server: tool call with `finish_reason: "stop"`, forever | tools run every time; 50 round-trips, `stop=loop_cap`, exit 1 |
+| unknown flag / stray arg / bad provider / no session | exit 2 |
+
+**LOC delta** (`wc -l src/*.hx`): 3265 → 2426 (−839). `Tui.hx` −347, `Session.hx` 568 → 196, `Main.hx` 607 → 401; `Posix.hx` +154.
 
