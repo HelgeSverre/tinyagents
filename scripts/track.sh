@@ -23,16 +23,11 @@ case $lang in
   haxe)   bin=$dir/bin/Main ;;
   sema)   bin=$dir/tinyagent-sema ;;
   swift)  bin=$dir/.build/debug/tinyagent-swift ;;
-  php)    bin=$dir/bin/run.php ;;
   *) echo "unknown track: $lang" >&2; exit 2 ;;
 esac
 
 build() {
-  if [[ $lang == php ]]; then
-    [[ -d $dir/vendor ]] || composer install --quiet --working-dir "$dir"
-  else
-    just --justfile "$dir/Justfile" --working-directory "$dir" build
-  fi
+  just --justfile "$dir/Justfile" --working-directory "$dir" build
 }
 
 quiet_build() {
@@ -49,11 +44,6 @@ case $cmd in
   bin)   quiet_build; echo "$bin" ;;
   run)
     quiet_build
-    if [[ $lang == php ]]; then
-      # The PHP track has no --prompt yet: a prompt is fed to its REPL, which exits at EOF.
-      if [[ $# -gt 0 && $1 != -* ]]; then printf '%s\n' "$*" | php "$bin"; exit "${PIPESTATUS[1]}"; fi
-      exec php "$bin" "$@"
-    fi
     if [[ $# -eq 0 || $1 == -* ]]; then exec "$bin" "$@"; fi
     exec "$bin" --prompt "$*"
     ;;

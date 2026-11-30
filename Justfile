@@ -51,32 +51,35 @@ sema *args:
 swift *args:
     @"{{ root }}/scripts/track.sh" run swift "$@"
 
-# Work in progress: REPL only, a prompt is piped into it
-[group('agents')]
-[no-cd]
-php *args:
-    @"{{ root }}/scripts/track.sh" run php "$@"
 
 # Smoke-test one track against the real providers
 [group('test')]
 smoke lang:
     bin=$(scripts/track.sh bin {{ lang }}) && scripts/smoke.sh "$bin" full
 
-# Smoke-test every track in parallel; logs in .smoke/
+# Render-test one track's terminal UI against tests/tui goldens
+[group('test')]
+tui lang *scenarios:
+    scripts/tui-test {{ lang }} {{ scenarios }}
+
+# Smoke + TUI tests for every track in parallel; logs in .smoke/
 [group('test')]
 test:
     #!/usr/bin/env bash
     set -uo pipefail
     mkdir -p .smoke
     for t in {{ tracks }}; do
-      ( bin=$(scripts/track.sh bin "$t" 2>".smoke/$t.log") && timeout 1500 scripts/smoke.sh "$bin" full >".smoke/$t.log" 2>&1 ) &
+      ( bin=$(scripts/track.sh bin "$t" 2>".smoke/$t.log") \
+        && timeout 1500 scripts/smoke.sh "$bin" full >".smoke/$t.log" 2>&1
+        timeout 900 scripts/tui-test "$bin" >".smoke/$t.tui.log" 2>&1 ) &
     done
     wait
     fail=0
     for t in {{ tracks }}; do
-      line=$(grep -h 'passed,' ".smoke/$t.log" || echo "build failed or no result")
-      printf '%-7s %s\n' "$t" "${line%%(*}"
-      grep -q ' 0 failed' ".smoke/$t.log" || fail=1
+      smoke=$(grep -h 'passed,' ".smoke/$t.log" | sed 's/^smoke: //; s/ *(.*//' || true)
+      tui=$(grep -h '^tui-test:' ".smoke/$t.tui.log" | sed 's/^tui-test: //; s/ *(.*//' || true)
+      printf '%-7s smoke %-22s tui %s\n' "$t" "${smoke:-no result}" "${tui:-no result}"
+      grep -q ' 0 failed' ".smoke/$t.log" && grep -q ' 0 failed' ".smoke/$t.tui.log" || fail=1
     done
     exit $fail
 
