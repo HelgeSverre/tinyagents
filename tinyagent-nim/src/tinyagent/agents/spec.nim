@@ -36,8 +36,12 @@ proc envPrefix(kind: AgentKind): string = "TINYAGENT_" & toUpperAscii($kind)
 proc resolveProvider*(kind: AgentKind): ProviderKind =
   ## `TINYAGENT_<AGENT>_PROVIDER` -> `TINYAGENT_PROVIDER` -> openai.
   ## Raises ValueError on an unknown value (a startup error).
-  let v = firstEnv(envPrefix(kind) & "_PROVIDER", "TINYAGENT_PROVIDER")
-  if v.len == 0: pkOpenai else: parseProvider(v)
+  for name in [envPrefix(kind) & "_PROVIDER", "TINYAGENT_PROVIDER"]:
+    let v = getEnv(name)
+    if v.len == 0: continue
+    try: return parseProvider(v)
+    except ValueError: raise newException(ValueError, name & "=" & v & " is not a known provider")
+  pkOpenai
 
 proc resolveModel*(kind: AgentKind, p: ProviderKind): string =
   result = firstEnv(envPrefix(kind) & "_MODEL", "TINYAGENT_MODEL")

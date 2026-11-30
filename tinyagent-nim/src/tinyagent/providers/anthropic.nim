@@ -63,20 +63,22 @@ proc runStream*(job: StreamJob) =
   ## Streams one response, pushing Deltas; always ends with exactly one Stop.
   let ch = job.ch
   try:
-    let c = newHttpClient(timeout = 600_000)
-    defer: c.close()
-    c.headers = headersOf(job.req)
-    c.headers["accept"] = "text/event-stream"
-    let resp = c.request(endpoint(job.req), HttpPost,
-                         body = $buildBody(job.req, true))
-    if resp.code.int != 200:
+    let headers = headersOf(job.req)
+    headers["accept"] = "text/event-stream"
+    let resp = postStream(endpoint(job.req), headers,
+                          $buildBody(job.req, true), job.cancelFlag)
+    defer: resp.close()
+    if resp.code == 0:
+      send(ch, Delta(kind: dkStop, reason: "canceled"))
+      return
+    if resp.code div 100 != 2:
       send(ch, Delta(kind: dkError, message: "http " & $resp.code & ": " &
-                     errorMessage(resp.body)))
+                     errorMessage(resp.errorBody)))
       send(ch, Delta(kind: dkStop, reason: "error"))
       return
     var toolIds: seq[string] = @[]   # content-block index -> tool call id
     var stop = "end_turn"
-    for data in sseData(resp.bodyStream, job.cancelFlag):
+    for data in sseData(resp, job.cancelFlag):
       var j: JsonNode
       try: j = parseJson(data)
       except CatchableError: continue
@@ -109,9 +111,12 @@ proc runStream*(job: StreamJob) =
         if r != nil and r.kind == JString: stop = r.getStr
         if j.hasKey("usage"):
           send(ch, Delta(kind: dkUsage, usage: usageOf(j["usage"])))
+      of "message_stop":
+        break   # after message_delta, so the output-token count is in
       of "error":
         send(ch, Delta(kind: dkError, message: errorMessage(data)))
         stop = "error"
+        break
       else: discard
     if job.cancelFlag != nil and job.cancelFlag[]: stop = "canceled"
     send(ch, Delta(kind: dkStop, reason: stop))

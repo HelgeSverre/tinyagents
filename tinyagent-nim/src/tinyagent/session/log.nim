@@ -1,8 +1,9 @@
-## Append-only JSONL session log + sibling meta.json.
+## Append-only JSONL session log.
 ##
-## Entry shapes follow SPECIFICATION.md verbatim. This module owns file handles
-## and exposes typed `append*` helpers plus `loadEntries`/`lastSessionId`
-## for `--resume`.
+## Entry shapes follow SPECIFICATION.md verbatim. This module owns the file
+## handle and exposes typed `append*` helpers plus `loadEntries`/
+## `lastSessionId` for `--resume`. There is no sidecar metadata: `cwd` comes
+## from the `session_start` line, everything else is derived by scanning.
 
 import std/[json, os, strutils, times, algorithm, options]
 import ../core
@@ -20,16 +21,10 @@ type
   SessionLog* = ref object
     id*: string
     path*: string
-    metaPath*: string
     tasksDir*: string
     f: File
-    entryCount*: int
     pwd*: string
     gitBranch*: string
-    lastAgent*: AgentKind
-    lastModel*: string
-    tokens*: Usage
-    createdAt*: string
 
 proc gitBranchOf*(dir: string): string =
   let head = dir / ".git" / "HEAD"
@@ -42,29 +37,10 @@ proc gitBranchOf*(dir: string): string =
       return raw[0 ..< 7]
   except CatchableError: discard
 
-proc writeMeta*(s: SessionLog) =
-  let meta = %*{
-    "id": s.id,
-    "created_at": s.createdAt,
-    "updated_at": nowIso(),
-    "pwd": s.pwd,
-    "git_branch": s.gitBranch,
-    "last_agent": $s.lastAgent,
-    "last_model": s.lastModel,
-    "entry_count": s.entryCount,
-    "tokens": {
-      "in": s.tokens.inTok,
-      "out": s.tokens.outTok,
-      "cache_read": s.tokens.cacheRead
-    }
-  }
-  writeFile(s.metaPath, meta.pretty(2))
-
 proc writeLine(s: SessionLog, n: JsonNode) =
   s.f.write($n)
   s.f.write("\n")
   s.f.flushFile
-  inc s.entryCount
 
 proc appendSessionStart*(s: SessionLog, agent: AgentKind, model: string) =
   let n = %*{
@@ -75,8 +51,6 @@ proc appendSessionStart*(s: SessionLog, agent: AgentKind, model: string) =
     "agent": $agent,
     "model": model
   }
-  s.lastAgent = agent
-  s.lastModel = model
   s.writeLine(n)
 
 proc appendMessage*(s: SessionLog, role: string, agent: AgentKind,
@@ -94,12 +68,8 @@ proc appendMessage*(s: SessionLog, role: string, agent: AgentKind,
   if usage.isSome:
     let u = usage.get
     n["usage"] = %*{"in": u.inTok, "out": u.outTok, "cache_read": u.cacheRead}
-    s.tokens.inTok     += u.inTok
-    s.tokens.outTok    += u.outTok
-    s.tokens.cacheRead += u.cacheRead
   if stopReason.len > 0:
     n["stop_reason"] = %stopReason
-  s.lastAgent = agent
   s.writeLine(n)
 
 proc appendToolUse*(s: SessionLog, callId, name: string, input: JsonNode,
@@ -130,73 +100,51 @@ proc appendToolResult*(s: SessionLog, callId: string, res: ToolResult,
   }
   s.writeLine(n)
 
-proc appendDelegateStart*(s: SessionLog, fromA, toA: AgentKind, brief: string,
-                          parentCallId = "") =
-  var n = %*{
+proc appendDelegateStart*(s: SessionLog, fromA, toA: AgentKind,
+                          parentCallId, brief: string) =
+  s.writeLine %*{
     "type": $ekDelegateStart,
     "id":   newUlid(),
     "ts":   nowIso(),
     "from": $fromA,
     "to":   $toA,
+    "parent_call_id": parentCallId,
     "brief": brief
   }
-  if parentCallId.len > 0:
-    n["parent_call_id"] = %parentCallId
-  s.writeLine(n)
 
-proc appendDelegateEnd*(s: SessionLog, parentCallId, summary: string) =
-  let n = %*{
+proc appendDelegateEnd*(s: SessionLog, fromA, toA: AgentKind,
+                        parentCallId, summary: string) =
+  s.writeLine %*{
     "type": $ekDelegateEnd,
     "id":   newUlid(),
     "ts":   nowIso(),
+    "from": $fromA,
+    "to":   $toA,
     "parent_call_id": parentCallId,
     "summary": summary
   }
-  s.writeLine(n)
 
-proc openSession*(id: string, pwd: string): SessionLog =
+proc openSession*(id, pwd: string): SessionLog =
+  ## Opens (creating or appending) `sessions/<id>.jsonl`. The task directory
+  ## is created lazily by the task tools.
   let dir = sessionsDir()
   let logPath = dir / (id & ".jsonl")
-  let metaPath = dir / (id & ".meta.json")
-  let tasksDir = dir / id
-  if not dirExists(tasksDir): createDir(tasksDir)
-  let isNew = not fileExists(logPath)
-  let f = open(logPath, if isNew: fmWrite else: fmAppend)
-  var s = SessionLog(
-    id: id,
-    path: logPath,
-    metaPath: metaPath,
-    tasksDir: tasksDir,
-    f: f,
-    entryCount: 0,
-    pwd: pwd,
-    gitBranch: gitBranchOf(pwd),
-    lastAgent: akCoder,
-    lastModel: "",
-    tokens: Usage(),
-    createdAt: nowIso()
-  )
-  # If resuming, recover entry count + tokens from meta if available.
-  if not isNew and fileExists(metaPath):
-    try:
-      let m = parseJson(readFile(metaPath))
-      if m.hasKey("created_at"): s.createdAt = m["created_at"].getStr
-      if m.hasKey("entry_count"): s.entryCount = m["entry_count"].getInt
-      if m.hasKey("tokens"):
-        s.tokens.inTok     = m["tokens"]{"in"}.getInt
-        s.tokens.outTok    = m["tokens"]{"out"}.getInt
-        s.tokens.cacheRead = m["tokens"]{"cache_read"}.getInt
-      if m.hasKey("last_agent"):
-        try: s.lastAgent = parseAgentKind(m["last_agent"].getStr) except: discard
-      if m.hasKey("last_model"): s.lastModel = m["last_model"].getStr
-    except CatchableError: discard
-  return s
+  SessionLog(id: id, path: logPath, tasksDir: dir / id,
+             f: open(logPath, fmAppend),
+             pwd: pwd, gitBranch: gitBranchOf(pwd))
 
 proc close*(s: SessionLog) =
   if s.f != nil:
     s.f.close
     s.f = nil
-    writeMeta(s)
+
+proc sessionPath*(id: string): string = sessionsDir() / (id & ".jsonl")
+
+proc sessionCwd*(logPath: string): string =
+  ## `cwd` from the `session_start` line (the first line of the file).
+  for line in lines(logPath):
+    try: return parseJson(line){"cwd"}.getStr
+    except CatchableError: return ""
 
 # ---------------------------------------------------------------------------
 # Reading back (for --resume + read_history).

@@ -1,17 +1,17 @@
-## App orchestration — ties together tools, providers, session log, TUI.
+## App orchestration — ties together tools, providers, session log, REPL.
 ##
 ## Responsibilities:
 ##   - Build the tool registry up front, wire session + history contexts.
-##   - Provide `runTurn` that streams a provider response, executes
-##     tool calls inline, appends entries to the JSONL log, and loops
-##     until the provider says `end_turn`.
-##   - Provide `debugPrompt` for `--debug-prompt` (non-streaming one shot).
-##   - Provide `runPrompt` (headless `--prompt`) and `runInteractive`.
+##   - Rebuild a well-formed request from the JSONL for one agent.
+##   - `runTurn`: stream a provider response, execute tool calls inline,
+##     append entries to the log, loop until the model stops asking for tools.
+##   - `debugPrompt` (`--debug-prompt`), `runPrompt` (`--prompt`) and
+##     `runInteractive` (the plain line-based REPL).
 
-import std/[json, strutils, options, tables, terminal, os]
+import std/[json, strutils, options, tables, sets, os, strformat, sequtils]
 
 import ./core
-import ./tui
+import ./term
 import ./session/log
 import ./providers
 import ./tools/registry
@@ -27,11 +27,13 @@ import ./agents/spec as agents
 const
   safeBufferRatio = 0.30
   maxOutputTokens = 32_000
+  debugOutputTokens = 1_024
+  maxRoundTrips = 50
 
 proc contextWindow*(): int =
-  ## `TINYAGENT_CONTEXT_WINDOW` (tokens), default 1M.
+  ## `TINYAGENT_CONTEXT_WINDOW` (tokens), default 1M; empty counts as unset.
   result = 1_000_000
-  try: result = parseInt(getEnv("TINYAGENT_CONTEXT_WINDOW", "1000000").strip)
+  try: result = parseInt(getEnv("TINYAGENT_CONTEXT_WINDOW").strip)
   except ValueError: discard
 
 proc makeRegistry*(): ToolRegistry =
@@ -48,17 +50,13 @@ proc makeRegistry*(): ToolRegistry =
   result.register(delmod.spec(),       delmod.delegateTool)
 
 proc ensureKeys*() =
-  ## Fail fast at the first request: every provider some agent resolves to
-  ## must have its key. Raises MissingKeyError naming the variable.
+  ## Every provider some agent resolves to must have its key — checked before
+  ## the first request and before anything is written. Raises MissingKeyError.
   for kind in AgentKind:
     discard apiKey(agentSpec(kind).provider)
 
 # ---------------------------------------------------------------------------
-# Session log -> provider-neutral messages + safe buffer.
-#
-# The JSONL is the source of truth; we rebuild Anthropic-shaped messages for
-# one agent and let the wire module convert them. Entries from other agents
-# (delegation) are skipped — the caller only sees delegate tool_use/result.
+# Session log -> provider-neutral messages + safe buffer + repair.
 
 proc isTurnStart(m: JsonNode): bool =
   ## A user message with real text — a safe first message for either wire
@@ -68,10 +66,51 @@ proc isTurnStart(m: JsonNode): bool =
     if b{"type"}.getStr == "tool_result": return false
   true
 
+proc blocksOf(m: JsonNode, kind: string): seq[JsonNode] =
+  for b in m{"content"}:
+    if b{"type"}.getStr == kind: result.add b
+
+proc repair(msgs: seq[JsonNode]): JsonNode =
+  ## The spec's rebuild rules 2–5, applied to the request only:
+  ## every tool_use gets a result (synthetic if none was recorded), results
+  ## without a tool_use are dropped, duplicate call ids keep the first, and
+  ## consecutive same-role messages merge with tool results before any text.
+  var results = initTable[string, JsonNode]()
+  for m in msgs:
+    for b in m.blocksOf("tool_result"):
+      let id = b{"tool_use_id"}.getStr
+      if id notin results: results[id] = b
+  var seen = initHashSet[string]()
+  var ordered: seq[JsonNode] = @[]
+  for m in msgs:
+    var content = newJArray()
+    var answers = newJArray()
+    for b in m{"content"}:
+      case b{"type"}.getStr
+      of "tool_result": discard   # re-attached after its tool_use below
+      of "tool_use":
+        let id = b{"id"}.getStr
+        if seen.containsOrIncl(id): continue
+        content.add b
+        answers.add results.getOrDefault(id, %*{
+          "type": "tool_result", "tool_use_id": id, "is_error": true,
+          "content": "[tool call interrupted: no result recorded]"})
+      else: content.add b
+    if content.len > 0:
+      ordered.add %*{"role": m{"role"}.getStr, "content": content}
+    if answers.len > 0:
+      ordered.add %*{"role": "user", "content": answers}
+  result = newJArray()
+  for m in ordered:
+    if result.len > 0 and result[^1]{"role"}.getStr == m{"role"}.getStr:
+      for b in m{"content"}: result[^1]["content"].add b
+    else:
+      result.add m
+
 proc buildMessages(entries: seq[JsonNode], forAgent: AgentKind):
     tuple[messages: JsonNode, cutoff: int] =
-  ## Returns the safe-buffer messages for `forAgent` plus the index of the
-  ## first entry still in the buffer (everything before goes in the manifest).
+  ## Returns the repaired safe-buffer messages for `forAgent` plus the index
+  ## of the first entry still in the buffer (older ones go in the manifest).
   var msgs: seq[JsonNode] = @[]
   var firstEntry: seq[int] = @[]
   var pending = newJArray()
@@ -82,7 +121,16 @@ proc buildMessages(entries: seq[JsonNode], forAgent: AgentKind):
       firstEntry.add pendingFrom
       pending = newJArray()
   let agentStr = $forAgent
+  var callers: seq[string] = @[]   # `from` of each open delegate span
   for i, e in entries:
+    case e{"type"}.getStr
+    of "delegate_start": callers.add e{"from"}.getStr; continue
+    of "delegate_end":
+      if callers.len > 0: discard callers.pop
+      continue
+    else: discard
+    # Rule 1: inside a delegation this agent made, everything is the callee's.
+    if agentStr in callers: continue
     if e.hasKey("agent") and e["agent"].getStr != agentStr: continue
     case e{"type"}.getStr
     of "message":
@@ -97,7 +145,7 @@ proc buildMessages(entries: seq[JsonNode], forAgent: AgentKind):
         "content":     e{"content"}.getStr,
         "is_error":    e{"is_error"}.getBool(false)
       }
-    else: discard   # tool_use entries duplicate the assistant's inline blocks
+    else: discard   # standalone tool_use entries duplicate the assistant's blocks
   flush()
   # Budget in characters (~4 per token), newest first; keep at least 2.
   let budget = int(safeBufferRatio * contextWindow().float * 4.0)
@@ -110,8 +158,7 @@ proc buildMessages(entries: seq[JsonNode], forAgent: AgentKind):
     start = i
   while start < msgs.len and not isTurnStart(msgs[start]): inc start
   if start >= msgs.len: start = 0
-  result.messages = newJArray()
-  for i in start ..< msgs.len: result.messages.add msgs[i]
+  result.messages = repair(msgs[start .. ^1])
   result.cutoff = if msgs.len == 0: 0 else: firstEntry[start]
 
 # ---------------------------------------------------------------------------
@@ -134,6 +181,8 @@ proc renderSystem*(reg: ToolRegistry, spec: AgentSpec, pwd, gitBranch: string,
 # Stream driver — consumes Deltas from the worker thread.
 
 type
+  Emit = proc(s: string)
+
   StreamOutcome = object
     blocks: seq[ContentBlock]
     stopReason: string
@@ -143,26 +192,30 @@ type
     text*: string
     stopReason*: string
 
-proc runStreamLoop(ch: ptr Channel[Delta], cancel: ptr bool,
-                   emit: proc(s: string), pollStdin: bool): StreamOutcome =
+proc runStreamLoop(ch: ptr Channel[Delta], jobCancel: ptr bool, agent: AgentKind,
+                   emit: Emit): StreamOutcome =
   var acc: seq[ContentBlock] = @[]
   var toolNames = initTable[string, string]()
   var toolInputs = initTable[string, string]()
   var toolOrder: seq[string] = @[]
   var currentText = ""
-  var reason = "end_turn"
-  var usage = Usage()
+  var started = false
+  result.stopReason = "end_turn"
   while true:
-    if pollStdin:
-      let b = tui.tryReadByte()
-      if b.isSome and b.get.ord == 27:
-        cancel[] = true
+    if gCancel:
+      # The worker polls this flag every 50 ms, even mid-read.
+      jobCancel[] = true
+      result.stopReason = "canceled"
+      break
     let (has, d) = ch[].tryRecv()
     if not has:
       os.sleep(5)
       continue
     case d.kind
     of dkText:
+      if not started:
+        emit(cyan("[" & $agent & "] "))
+        started = true
       currentText.add d.text
       emit(d.text)
     of dkToolUseStart:
@@ -172,20 +225,20 @@ proc runStreamLoop(ch: ptr Channel[Delta], cancel: ptr bool,
       toolNames[d.callId] = d.toolName
       toolInputs[d.callId] = ""
       toolOrder.add d.callId
-      emit("\n" & dim("◦ ") & yellow(d.toolName) & dim("(…)\n"))
     of dkToolUseDelta:
       if toolInputs.hasKey(d.tdCallId):
         toolInputs[d.tdCallId].add d.chunk
     of dkThinking: discard
     of dkUsage:
-      usage.inTok     = max(usage.inTok, d.usage.inTok)
-      usage.outTok    = max(usage.outTok, d.usage.outTok)
-      usage.cacheRead = max(usage.cacheRead, d.usage.cacheRead)
+      result.usage.inTok     = max(result.usage.inTok, d.usage.inTok)
+      result.usage.outTok    = max(result.usage.outTok, d.usage.outTok)
+      result.usage.cacheRead = max(result.usage.cacheRead, d.usage.cacheRead)
     of dkError:
       emit("\n" & red("[provider error] " & d.message) & "\n")
     of dkStop:
-      reason = d.reason
+      result.stopReason = d.reason
       break
+  if started: emit("\n")
   if currentText.len > 0: acc.add textBlock(currentText)
   for cid in toolOrder:
     var input = newJObject()
@@ -193,14 +246,29 @@ proc runStreamLoop(ch: ptr Channel[Delta], cancel: ptr bool,
     if buf.len > 0:
       try: input = parseJson(buf) except CatchableError: discard
     acc.add toolUseBlock(cid, toolNames[cid], input)
-  StreamOutcome(blocks: acc, stopReason: reason, usage: usage)
+  result.blocks = acc
+
+proc streamOnce(req: ProviderRequest, agent: AgentKind, emit: Emit): StreamOutcome =
+  ## One provider round-trip on a worker thread. The channel and the cancel
+  ## flag live in shared memory; the thread handle stays in this frame.
+  let ch = createShared(Channel[Delta])
+  ch[].open()
+  let jobCancel = createShared(bool)
+  var thr: Thread[StreamJob]
+  createThread(thr, providers.runStream,
+               StreamJob(req: req, ch: ch, cancelFlag: jobCancel))
+  result = runStreamLoop(ch, jobCancel, agent, emit)
+  joinThread(thr)
+  ch[].close()
+  deallocShared(ch)
+  deallocShared(jobCancel)
 
 # ---------------------------------------------------------------------------
 # `--debug-prompt`: one non-streaming request to the coder's provider/model.
 
 proc debugPrompt*(reg: ToolRegistry, prompt: string): int =
   ## Prints the raw response JSON to stderr. Returns the exit code:
-  ## 0 ok, 1 transport/HTTP error, 2 missing key.
+  ## 0 ok, 1 transport/HTTP error, 2 missing key. Writes no session file.
   let spec = agentSpec(akCoder)
   let pwd = getCurrentDir()
   try:
@@ -208,7 +276,7 @@ proc debugPrompt*(reg: ToolRegistry, prompt: string): int =
                          renderSystem(reg, spec, pwd, gitBranchOf(pwd), ""),
                          %*[{"role": "user",
                              "content": [{"type": "text", "text": prompt}]}],
-                         toolsJson(reg, spec.toolNames), 4096)
+                         toolsJson(reg, spec.toolNames), debugOutputTokens)
     let (code, body) = providers.callOnce(req)
     stderr.writeLine body
     if code != 200:
@@ -228,21 +296,34 @@ proc debugPrompt*(reg: ToolRegistry, prompt: string): int =
 # Pre: the user's message has already been appended to the session log.
 
 var currentCallId = ""   ## tool call being dispatched; read by delegate wiring
+var lastUsage* = 0       ## in+out of the newest response, for the status line
+
+proc argPreview(input: JsonNode): string =
+  for k in ["command", "path", "pattern", "agent"]:
+    if input{k} != nil and input{k}.kind == JString:
+      result = input{k}.getStr
+      break
+  if result.len == 0: result = $input
+  result = result.replace("\n", " ")
+  if result.len > 80: result = result[0 ..< 80] & "…"
+
+proc summaryOf(res: ToolResult): string =
+  let lines = res.content.strip.splitLines
+  let tag = if res.isError: red("error") else: green("ok")
+  tag & dim(" · " & $lines.len & " lines")
 
 proc runTurn*(reg: ToolRegistry, sess: SessionLog, agent: AgentKind,
-              footer: ptr Footer, emit: proc(s: string),
-              cancelPtr: ptr bool): TurnResult =
-  ## Loops until the model stops asking for tools. Raises MissingKeyError
-  ## before any request if a resolved provider has no key.
-  ensureKeys()
+              emit: Emit): TurnResult =
+  ## Loops until the model stops asking for tools, a cancel, an error or the
+  ## 50-round-trip cap ("loop_cap").
   let spec = agentSpec(agent)
-  var loopCount = 0
+  var trips = 0
   while true:
-    inc loopCount
-    if loopCount > 24:
-      emit("\n" & red("[safety] max tool loops reached") & "\n")
-      result.stopReason = "max_loops"
+    if trips == maxRoundTrips:
+      emit(red("[stopped: " & $maxRoundTrips & " round-trips this turn]") & "\n")
+      result.stopReason = "loop_cap"
       break
+    inc trips
     let entries = loadEntries(sess.path)
     let (messages, cutoff) = buildMessages(entries, agent)
     let req = newRequest(spec.provider, spec.model,
@@ -250,189 +331,148 @@ proc runTurn*(reg: ToolRegistry, sess: SessionLog, agent: AgentKind,
                                       hist.buildManifest(entries, cutoff)),
                          messages, toolsJson(reg, spec.toolNames),
                          maxOutputTokens)
-    # Channel must live in shared memory so the worker thread can use it.
-    let ch = cast[ptr Channel[Delta]](allocShared0(sizeof(Channel[Delta])))
-    ch[].open(maxItems = 256)
-    footer[].activity = "streaming… (" & $agent & ")"
-    footer[].model = spec.model
-    footer[].agent = $agent
-    if footer[].rows > 0: tui.renderFooter(footer[])
-    let polling = footer[].rows > 0
-    if polling: tui.setRawPolling()
-    # The thread handle lives in this frame, where it is joined.
-    var thr: Thread[StreamJob]
-    createThread(thr, providers.runStream,
-                 StreamJob(req: req, ch: ch, cancelFlag: cancelPtr))
-    let outcome = runStreamLoop(ch, cancelPtr, emit, pollStdin = polling)
-    joinThread(thr)
-    if polling: tui.setRawMode()
-    ch[].close()
-    deallocShared(ch)
+    let outcome = streamOnce(req, agent, emit)
     result.stopReason = outcome.stopReason
-    if outcome.stopReason == "error" and outcome.blocks.len == 0:
-      break   # nothing to log; an empty assistant message would poison replay
-    var toolUses: seq[ContentBlock] = @[]
-    for b in outcome.blocks:
-      if b.kind == bkToolUse: toolUses.add b
-    sess.appendMessage("assistant", agent, outcome.blocks,
-                       some(outcome.usage), outcome.stopReason)
-    footer[].ctxUsed = outcome.usage.inTok + outcome.usage.outTok
-    footer[].ctxBudget = contextWindow()
-    if footer[].rows > 0: tui.renderFooter(footer[])
+    if outcome.stopReason == "error":
+      break   # a provider error never writes an assistant message
+    var blocks = outcome.blocks
+    if outcome.stopReason == "canceled":
+      # Keep what was said; a half-streamed tool call never ran.
+      blocks = blocks.filterIt(it.kind == bkText)
+    if blocks.len > 0:
+      sess.appendMessage("assistant", agent, blocks,
+                         some(outcome.usage), outcome.stopReason)
+    lastUsage = outcome.usage.inTok + outcome.usage.outTok
     result.text = ""
-    for b in outcome.blocks:
+    for b in blocks:
       if b.kind == bkText: result.text.add b.text
-    if cancelPtr[]:
-      emit("\n" & dim("[canceled]") & "\n")
-      cancelPtr[] = false
-      result.stopReason = "canceled"
+    if outcome.stopReason == "canceled":
+      emit(dim("[canceled]") & "\n")
       break
-    if toolUses.len == 0 or outcome.stopReason in ["canceled", "error"]:
-      break
+    # Tools run whenever the turn has them, whatever the stop_reason says.
+    let toolUses = blocks.filterIt(it.kind == bkToolUse)
+    if toolUses.len == 0: break
     for tu in toolUses:
-      emit("\n" & cyan("• running ") & yellow(tu.toolName) & "\n")
       sess.appendToolUse(tu.callId, tu.toolName, tu.input, agent)
-      footer[].activity = "tool: " & tu.toolName
-      if footer[].rows > 0: tui.renderFooter(footer[])
+      if gCancel:
+        sess.appendToolResult(tu.callId,
+          ToolResult(content: "[canceled by user before running]", isError: true), agent)
+        continue
+      let mark = if tu.toolName == "delegate": "∘" else: "⊙"
+      emit("  " & mark & " " & yellow(tu.toolName) & dim("(" & argPreview(tu.input) & ")") & "\n")
       currentCallId = tu.callId
       let res = reg.dispatch(tu.toolName, tu.input)
       sess.appendToolResult(tu.callId, res, agent)
-      let lines = res.content.splitLines
-      let show = if lines.len > 0: lines[0] else: ""
-      let tag = if res.isError: red("ERR") else: green("OK ")
-      emit("  " & tag & " " & dim("(" & $lines.len & " lines) ") & show & "\n")
-  footer[].activity = "idle"
-  if footer[].rows > 0: tui.renderFooter(footer[])
-  sess.writeMeta()
+      emit("  → " & summaryOf(res) & "\n")
+    if gCancel:
+      emit(dim("[canceled]") & "\n")
+      result.stopReason = "canceled"
+      break
 
-proc wireDelegate(reg: ToolRegistry, sess: SessionLog, footer: ptr Footer,
-                  emit: proc(s: string), cancel: ptr bool,
+proc wireDelegate(reg: ToolRegistry, sess: SessionLog, emit: Emit,
                   current: ptr AgentKind) =
   ## The delegate tool runs the sub-agent in-process on the same session.
   delmod.setDelegateFn(proc(target: AgentKind, brief: string): string =
     let parentCall = currentCallId
-    let prev = current[]
-    sess.appendDelegateStart(prev, target, brief, parentCall)
+    let caller = current[]
+    sess.appendDelegateStart(caller, target, parentCall, brief)
     sess.appendMessage("user", target, @[textBlock(brief)])
     current[] = target
-    let r = runTurn(reg, sess, target, footer, emit, cancel)
-    current[] = prev
-    sess.appendDelegateEnd(parentCall, r.text)
-    if r.stopReason == "error": "[delegate failed: provider error]" else: r.text)
+    let r = runTurn(reg, sess, target, emit)
+    current[] = caller
+    sess.appendDelegateEnd(caller, target, parentCall, r.text)
+    case r.stopReason
+    of "error": "[delegate failed: provider error]"
+    of "canceled": "[delegate canceled by user]" & (if r.text.len > 0: "\n" & r.text else: "")
+    else: r.text)
+
+proc writeOut(s: string) =
+  stdout.write(s)
+  stdout.flushFile
+
+proc echoTool(s: string) = writeOut(dim(s))
 
 # ---------------------------------------------------------------------------
 # Headless `--prompt`: one user turn, no terminal mode changes.
 
 proc runPrompt*(reg: ToolRegistry, sess: SessionLog, agent: AgentKind,
                 prompt: string): int =
-  ## Returns the exit code: 0 end_turn, 1 provider/transport error, 2 missing key.
+  ## Returns the exit code: 0 end_turn, 1 anything else. The caller has
+  ## already checked keys (exit 2) before creating the session file.
   stderr.writeLine "session: " & sess.path
-  # rows=0 is the headless sentinel; runTurn skips all footer renders.
-  var footer = Footer(rows: 0, cols: 80, cwd: sess.pwd, agent: $agent,
-                      model: agentSpec(agent).model, activity: "idle",
-                      ctxBudget: contextWindow())
-  var cancel = false
   var current = agent
-  proc emit(s: string) =
-    stdout.write(s)
-    stdout.flushFile
-  wireDelegate(reg, sess, addr footer, emit, addr cancel, addr current)
+  wireDelegate(reg, sess, writeOut, addr current)
+  gToolEcho = echoTool
   sess.appendMessage("user", agent, @[textBlock(prompt)])
-  try:
-    let r = runTurn(reg, sess, agent, addr footer, emit, addr cancel)
-    stdout.write("\n")
-    result = if r.stopReason == "end_turn": 0 else: 1
-  except MissingKeyError as e:
-    stderr.writeLine "error: " & e.msg
-    result = 2
-  finally:
-    sess.close()
+  gBusy = true
+  let r = runTurn(reg, sess, agent, writeOut)
+  sess.close()
+  if r.stopReason == "end_turn": 0 else: 1
 
 # ---------------------------------------------------------------------------
-# Interactive session.
+# Interactive session: a plain line-based REPL.
 
-proc printResumed(entries: seq[JsonNode], emit: proc(s: string)) =
-  emit(dim("[resumed session — " & $entries.len & " entries]") & "\n")
+proc fmtTokens(n: int): string =
+  if n >= 1_000_000:
+    let m = n.float / 1e6
+    if m == m.int.float: $m.int & "M" else: &"{m:.1f}M"
+  elif n >= 1_000: &"{n.float / 1e3:.1f}k"
+  else: $n
+
+proc statusLine(sess: SessionLog, agent: AgentKind): string =
+  let parts = [homeShorten(sess.pwd), $agent, agentSpec(agent).model,
+               fmtTokens(lastUsage) & "/" & fmtTokens(contextWindow())]
+  dim(parts.join(" · "))
+
+proc printResumed(entries: seq[JsonNode]) =
+  writeOut(dim("[resumed session — " & $entries.len & " entries]") & "\n")
   for e in entries:
     case e{"type"}.getStr
     of "message":
-      let role = e{"role"}.getStr
       var txt = ""
       for b in e{"content"}:
         if b{"type"}.getStr == "text": txt.add b{"text"}.getStr & " "
       if txt.strip.len > 0:
-        let prefix = if role == "user": bold("> ") else: cyan("[" & e{"agent"}.getStr & "] ")
-        emit(prefix & txt.strip & "\n")
+        let prefix = if e{"role"}.getStr == "user": bold("> ")
+                     else: cyan("[" & e{"agent"}.getStr & "] ")
+        writeOut(prefix & txt.strip & "\n")
+      let u = e{"usage"}
+      if u != nil: lastUsage = u{"in"}.getInt + u{"out"}.getInt
     of "tool_use":
-      emit(dim("  ◦ " & e{"name"}.getStr & "(…)") & "\n")
+      writeOut(dim("  ⊙ " & e{"name"}.getStr & "(" & argPreview(e{"input"}) & ")") & "\n")
     else: discard
 
 proc runInteractive*(reg: ToolRegistry, sess: SessionLog,
                      startAgent: AgentKind, resumed: bool) =
-  let rows = terminalHeight()
-  let cols = terminalWidth()
-  var footer = Footer(
-    buffer: "", rows: rows, cols: cols,
-    cwd: sess.pwd, agent: $startAgent,
-    model: agentSpec(startAgent).model,
-    activity: "idle",
-    ctxBudget: contextWindow())
-  tui.setRawMode()
-  var cancel = false
-  var currentAgent = startAgent
-
-  proc emit(s: string) =
-    tui.writeInlineNoNewline(footer, s)
-    tui.renderFooter(footer)
-
-  wireDelegate(reg, sess, addr footer, emit, addr cancel, addr currentAgent)
-
-  try:
-    tui.setup(rows)
-    tui.renderFooter(footer)
-    emit(dim("tinyagent · agent=" & $startAgent & " · ctrl-D to exit") & "\n")
-    if resumed:
-      printResumed(loadEntries(sess.path), emit)
-    while true:
-      let ev = tui.readEvent()
-      case ev.kind
-      of ekExit: break
-      of ekEsc:
-        cancel = true
-      of ekEnter:
-        let buf = footer.buffer
-        footer.buffer = ""
-        tui.renderFooter(footer)
-        if buf.strip.len == 0: continue
-        # Slash commands (minimal).
-        if buf.startsWith("/agent "):
-          let name = buf[("/agent ").len .. ^1].strip
-          try:
-            currentAgent = parseAgentKind(name)
-            footer.agent = $currentAgent
-            footer.model = agentSpec(currentAgent).model
-            emit(dim("[switched to " & $currentAgent & "]") & "\n")
-          except ValueError:
-            emit(red("unknown agent: " & name) & "\n")
-          continue
-        if buf == "/exit":
-          break
-        emit(bold("> ") & buf & "\n")
-        sess.appendMessage("user", currentAgent, @[textBlock(buf)])
-        cancel = false
-        try:
-          discard runTurn(reg, sess, currentAgent, addr footer, emit, addr cancel)
-        except MissingKeyError as e:
-          emit(red("error: " & e.msg) & "\n")
-      of ekChar:
-        footer.buffer.add ev.ch
-      of ekBackspace:
-        if footer.buffer.len > 0:
-          footer.buffer.setLen(footer.buffer.len - 1)
-      else: discard
-      tui.renderFooter(footer)
-  finally:
-    tui.restoreMode()
-    tui.teardown(rows)
-    sess.close()
-    echo "bye."
+  var agent = startAgent
+  wireDelegate(reg, sess, writeOut, addr agent)
+  gToolEcho = echoTool
+  if resumed: printResumed(loadEntries(sess.path))
+  var line = ""
+  while true:
+    writeOut(statusLine(sess, agent) & "\n" & bold("> "))
+    if not stdin.readLine(line):
+      writeOut("\n")
+      break
+    let input = line.strip
+    if input.len == 0: continue
+    if input == "/exit": break
+    if input.startsWith("/agent"):
+      let name = input["/agent".len .. ^1].strip
+      try:
+        agent = parseAgentKind(name)
+        writeOut(dim("[switched to " & $agent & "]") & "\n")
+      except ValueError:
+        writeOut(red("unknown agent: " & name) & "\n")
+      continue
+    try: ensureKeys()
+    except MissingKeyError as e:
+      writeOut(red("error: " & e.msg) & "\n")
+      continue
+    sess.appendMessage("user", agent, @[textBlock(input)])
+    gCancel = false
+    gBusy = true
+    discard runTurn(reg, sess, agent, writeOut)
+    gBusy = false
+    gCancel = false
+  sess.close()

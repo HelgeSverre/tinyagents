@@ -59,7 +59,7 @@ const crockford = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 var ulidRng: Rand = initRand(cast[int64](epochTime() * 1e6))
 
 proc newUlid*(): string =
-  ## 26-char Crockford base32 identifier. Timestamp ms || 80 random bits.
+  ## 26-char Crockford base32: 48-bit ms timestamp (int64 math) || 80 random bits.
   var ts = int64(epochTime() * 1000)
   var tsPart = newString(10)
   for i in countdown(9, 0):
@@ -75,7 +75,7 @@ proc newCallId*(): string =
   "toolu_" & newUlid()
 
 proc nowIso*(): string =
-  ## RFC3339 UTC with millisecond precision (Anthropic-friendly).
+  ## RFC 3339 UTC with milliseconds: `2026-11-30T09:04:24.123Z`.
   let t = now().utc
   t.format("yyyy-MM-dd'T'HH:mm:ss'.'fff'Z'")
 
@@ -157,21 +157,37 @@ proc blockFromJson*(n: JsonNode): ContentBlock =
     ContentBlock(kind: bkText, text: $n)
 
 # ---------------------------------------------------------------------------
-# Small path helper shared by tui + config code paths.
+# Paths. `$HOME`, falling back to the platform API; sessions are mode 0700
+# because they contain tool output.
+
+proc homeDir*(): string =
+  result = getEnv("HOME")
+  if result.len == 0: result = getHomeDir()
 
 proc homeShorten*(path: string): string =
-  let h = getEnv("HOME")
+  let h = homeDir()
   if h.len > 0 and path.startsWith(h):
     "~" & path[h.len .. ^1]
   else:
     path
 
-proc tinyagentDir*(): string =
-  result = getEnv("HOME") / ".tinyagent"
-  if not dirExists(result):
-    createDir(result)
-  let sessions = result / "sessions"
-  if not dirExists(sessions): createDir(sessions)
+proc ensurePrivateDir(dir: string) =
+  if not dirExists(dir):
+    createDir(dir)
+    setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec})
 
 proc sessionsDir*(): string =
-  result = tinyagentDir() / "sessions"
+  let root = homeDir() / ".tinyagent"
+  ensurePrivateDir(root)
+  result = root / "sessions"
+  ensurePrivateDir(result)
+
+# ---------------------------------------------------------------------------
+# Cancellation + tool output, shared between the SIGINT handler, the agent
+# loop and the `bash` tool. Plain globals: a signal handler can touch them.
+
+var
+  gCancel* {.volatile.}: bool    ## set by SIGINT while a turn is in flight
+  gBusy* {.volatile.}: bool      ## a request or tool is in flight
+  gChildPgid* {.volatile.}: int32 ## process group of the running `bash` command
+  gToolEcho*: proc(s: string) {.closure.}  ## streams tool output inline

@@ -22,7 +22,7 @@ proc activePath(): string = gCtx.tasksDir / ".active"
 
 proc currentTaskFile*(): string =
   ## Returns absolute path to the current tasks-*.json, or "" if none.
-  if not fileExists(activePath()): return ""
+  if gCtx.tasksDir.len == 0 or not fileExists(activePath()): return ""
   let name = readFile(activePath()).strip
   if name.len == 0: return ""
   result = gCtx.tasksDir / name
@@ -84,6 +84,7 @@ proc taskCreate*(input: JsonNode): ToolResult =
     return ToolResult(content: err, isError: true)
   if gCtx.tasksDir.len == 0:
     return ToolResult(content: "task ctx not initialized", isError: true)
+  createDir(gCtx.tasksDir)
   # Archive prior active task list.
   let prior = currentTaskFile()
   if prior.len > 0 and fileExists(prior):

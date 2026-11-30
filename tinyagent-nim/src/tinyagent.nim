@@ -1,8 +1,9 @@
 ## tinyagent entrypoint.
 
 import std/[os, strutils]
-import tinyagent/[core, app]
+import tinyagent/[core, app, term]
 import tinyagent/session/log
+import tinyagent/providers/wire
 import tinyagent/agents/spec as agents
 import tinyagent/tools/task as taskmod
 import tinyagent/tools/read_history as hist
@@ -63,18 +64,30 @@ proc main() =
     except ValueError as e:
       stderr.writeLine "error: " & e.msg & " (expected openai or anthropic)"
       quit(2)
+  initTerm()
   let reg = makeRegistry()
   if debugPromptArg.len > 0:
     quit(debugPrompt(reg, debugPromptArg))
-  var sessId = ""
+  if promptArg.len > 0:
+    # Headless: keys are checked before the session file exists.
+    try: ensureKeys()
+    except MissingKeyError as e:
+      stderr.writeLine "error: " & e.msg
+      quit(2)
+  var sessId = newUlid()
+  var cwd = getCurrentDir()
   if resumeArg.len > 0:
     sessId = if resumeArg == "last": lastSessionId() else: resumeArg
-    if sessId.len == 0:
-      stderr.writeLine "no prior sessions to resume"
+    if sessId.len == 0 or not fileExists(sessionPath(sessId)):
+      stderr.writeLine "no session to resume: " & resumeArg
       quit(2)
-  else:
-    sessId = newUlid()
-  let sess = openSession(sessId, getCurrentDir())
+    # The session's cwd comes from its `session_start` line.
+    let startCwd = sessionCwd(sessionPath(sessId))
+    if startCwd.len > 0 and dirExists(startCwd):
+      cwd = startCwd
+      setCurrentDir(cwd)
+  installSigint()
+  let sess = openSession(sessId, cwd)
   taskmod.setTaskCtx(taskmod.TaskCtx(tasksDir: sess.tasksDir, sessionId: sess.id))
   hist.setHistCtx(hist.HistCtx(sessionPath: sess.path))
   if resumeArg.len == 0:

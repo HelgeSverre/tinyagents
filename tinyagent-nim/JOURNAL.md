@@ -204,3 +204,49 @@ environment. Default is `openai` / `gpt-6-luna` everywhere.
 
 Source went from 2388 to 2243 lines. Release binary 580 KB, cold start still
 ~4.5 ms.
+
+## 2026-11-30 — Plain REPL, real streaming, process groups
+
+The spec tightened (plain line REPL, platform notes, request repair rules,
+no sidecar metadata). This round brings the track in line.
+
+- `tui.nim` is gone: no termios, no scroll region, no redrawn footer. The
+  REPL is `stdout.write(status & "\n> ")` + `stdin.readLine`, which also
+  makes it work with piped stdin. The new `term.nim` is 40 lines: color
+  helpers that are no-ops unless stdout is a TTY and `NO_COLOR` is empty,
+  and a `sigaction` SIGINT handler. While a turn runs it sets `gCancel`
+  and SIGTERMs the running command's process group; at the idle prompt it
+  `_exit`s (the log is flushed after every line, so nothing is lost).
+- Surprise: the track never streamed. Sync `HttpClient.request` downloads
+  the whole body before returning, so `bodyStream` was a `StringStream`
+  and the reply landed in one burst after ~5 s. The worker thread now uses
+  `AsyncHttpClient`, whose `bodyStream` is a `FutureStream`, and drives its
+  own dispatcher with `poll(50)` until each read settles. That gives first
+  token at ~0.75 s and makes cancel land mid-read, so the main thread can
+  always join the worker. Cost: ~300 KB of binary (880 KB release).
+- `bash` moved off `std/osproc`, which can't create a process group.
+  `posix_spawn` with `POSIX_SPAWN_SETPGROUP`, stdin opened on `/dev/null`,
+  stdout and stderr dup'd onto one pipe read with `poll`, SIGPIPE/SIGINT
+  reset to default in the child. Timeout and cancel send SIGTERM to `-pgid`,
+  SIGKILL after 2 s. `sleep 30` with `timeout_s: 2` returns in 2 s with no
+  stray `sleep`.
+- Request repair (`repair` in `app.nim`): every tool_use gets its result or
+  a synthetic "interrupted" one, orphan results go, duplicate call ids keep
+  the first, same-role neighbours merge with results first. Rule 1 tracks a
+  stack of open `delegate_start.from` values and skips everything inside a
+  span the requesting agent opened. Checked against a hand-made broken log
+  (duplicate id, orphan use and result, untagged entries in a span) on both
+  providers: no 400.
+- No more `.meta.json`. `--resume` needs only the `.jsonl`, takes `cwd` from
+  `session_start` and exits 2 when the session does not exist. Keys are
+  checked before the session file is created, so a missing key leaves no
+  file behind. `~/.tinyagent` and `sessions/` are created mode 0700; the
+  task directory appears only when a task list is created.
+- Smaller fixes: loop cap 24 → 50 with `stop_reason: "loop_cap"`; a provider
+  error never logs an assistant message, and a cancel logs only the text
+  already streamed; `delegate_start` always carries `parent_call_id` and
+  `delegate_end` gained `from`/`to`; openai error results get `Error: `;
+  the anthropic stream stops at `message_stop`; `--debug-prompt` uses 1024
+  output tokens; an unknown provider names its variable.
+
+Source went from 2243 to 2246 lines. Cold start 4.2 ms.

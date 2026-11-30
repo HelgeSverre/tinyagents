@@ -49,11 +49,13 @@ proc messagesToWire(systemPrompt: string, messages: JsonNode): JsonNode =
           "function": {"name": b{"name"}.getStr, "arguments": $b{"input"}}
         }
       of "tool_result":
+        # No error flag on Chat Completions: errors carry an "Error: " prefix.
         let c = b{"content"}
+        let body = if c.kind == JString: c.getStr else: $c
         results.add %*{
           "role": "tool",
           "tool_call_id": b{"tool_use_id"}.getStr,
-          "content": (if c.kind == JString: c.getStr else: $c)
+          "content": (if b{"is_error"}.getBool: "Error: " & body else: body)
         }
       else: discard
     case m{"role"}.getStr
@@ -104,20 +106,22 @@ proc runStream*(job: StreamJob) =
   ## Stop is only sent once the stream is over (`[DONE]` or EOF).
   let ch = job.ch
   try:
-    let c = newHttpClient(timeout = 600_000)
-    defer: c.close()
-    c.headers = headersOf(job.req)
-    c.headers["accept"] = "text/event-stream"
-    let resp = c.request(endpoint(job.req), HttpPost,
-                         body = $buildBody(job.req, true))
-    if resp.code.int != 200:
+    let headers = headersOf(job.req)
+    headers["accept"] = "text/event-stream"
+    let resp = postStream(endpoint(job.req), headers,
+                          $buildBody(job.req, true), job.cancelFlag)
+    defer: resp.close()
+    if resp.code == 0:
+      send(ch, Delta(kind: dkStop, reason: "canceled"))
+      return
+    if resp.code div 100 != 2:
       send(ch, Delta(kind: dkError, message: "http " & $resp.code & ": " &
-                     errorMessage(resp.body)))
+                     errorMessage(resp.errorBody)))
       send(ch, Delta(kind: dkStop, reason: "error"))
       return
     var callIds: seq[string] = @[]   # tool_calls[].index -> call id
     var stop = "end_turn"
-    for data in sseData(resp.bodyStream, job.cancelFlag):
+    for data in sseData(resp, job.cancelFlag):
       if data == "[DONE]": break
       var j: JsonNode
       try: j = parseJson(data)

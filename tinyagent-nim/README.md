@@ -10,9 +10,9 @@ notes and tradeoffs.
 
 | Step | Feature                                    | Status |
 | ---- | ------------------------------------------ | ------ |
-| 1    | Hello TUI (inline footer + scrollback)     | done   |
+| 1    | Hello REPL (plain line loop + status line) | done   |
 | 2    | Provider client (`openai`, non-streaming)  | done   |
-| 3    | SSE streaming, Esc-cancel                  | done   |
+| 3    | SSE streaming, Ctrl-C cancel               | done   |
 | 4    | JSONL session log + `--resume`             | done   |
 | 5    | Tools: `read` / `write` / `bash` / `grep`  | done   |
 | 6    | Agent loop (tool_use → execute → continue) | done   |
@@ -47,13 +47,19 @@ tinyagent --prompt "write /tmp/x with hi"  # headless: one turn, `session: <path
 tinyagent --resume last --prompt "…"       # headless follow-up turn in an existing session
 ```
 
-### Interactive keys
+### Interactive REPL
 
-- Enter — submit prompt
-- Esc — cancel current stream
-- Ctrl-D — exit
+A plain line loop: a status line (`cwd · agent · model · used/budget`), a
+`> ` prompt read with `readLine`, the reply and tool calls streamed inline.
+No raw mode, no cursor movement; color only when stdout is a TTY and
+`NO_COLOR` is unset or empty.
+
+- Enter — submit the line
+- Ctrl-C — while a request or tool runs: cancel it (the `bash` command's
+  process group gets SIGTERM, then SIGKILL after 2 s) and return to the
+  prompt; at the idle prompt: exit
+- Ctrl-D / `/exit` — exit
 - `/agent <kind>` — switch active agent
-- `/exit` — quit
 
 ## Environment
 
@@ -69,8 +75,9 @@ Two wire formats, resolved per agent (first match wins):
 `claude-opus-5-5` (planner, coder).
 
 - `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` — only the keys for providers some
-  agent resolves to are needed; a missing one fails at the first request
-  (exit 2 for `--prompt` / `--debug-prompt`).
+  agent resolves to are needed. A missing one exits 2 before anything is
+  written in `--prompt` / `--debug-prompt`; interactively it is reported on
+  submit, before the user message is logged. Empty counts as unset.
 - `OPENAI_BASE_URL` (default `https://api.openai.com/v1`),
   `ANTHROPIC_BASE_URL` (default `https://api.anthropic.com`). One trailing
   `/` is stripped. Point `OPENAI_BASE_URL` at Groq, OpenRouter, Ollama, … to
@@ -78,7 +85,7 @@ Two wire formats, resolved per agent (first match wins):
 - `OPENAI_REASONING_EFFORT` — default `none` (required for function tools on
   `gpt-6-luna`); set it to empty to omit the field.
 - `TINYAGENT_CONTEXT_WINDOW` — tokens, default `1000000`; sizes the safe
-  buffer (30 %) and the footer's budget.
+  buffer (30 %) and the status line's budget.
 
 `just` loads the repo-root `.env`.
 
@@ -89,12 +96,12 @@ src/
   tinyagent.nim                 # entrypoint
   tinyagent/
     core.nim                    # sum types, ULID, truncation, content blocks
-    tui.nim                     # raw termios + scroll region + footer
-    app.nim                     # agent loop + streaming + tool dispatch
+    term.nim                    # TTY/NO_COLOR-gated color + SIGINT handler
+    app.nim                     # request rebuild/repair, agent loop, REPL
     providers.nim               # picks the wire format for a request
-    providers/wire.nim          # ProviderKind, ProviderRequest, Delta, SSE reader
+    providers/wire.nim          # ProviderKind, ProviderRequest, Delta, async SSE reader
     providers/{openai,anthropic}.nim  # body builders + stream parsers
-    session/log.nim             # JSONL writer + meta + loader
+    session/log.nim             # JSONL writer + loader (no sidecar meta)
     tools/{read,write,bash,grep,task,read_history,delegate,registry}.nim
     agents/spec.nim             # AgentSpec + promptRender + staticRead
 prompts/{explorer,planner,coder}.md   # embedded via staticRead
@@ -102,25 +109,19 @@ prompts/{explorer,planner,coder}.md   # embedded via staticRead
 
 ## Perf
 
-- Cold start: **~4.5 ms** (`tinyagent --help`).
-- Binary size: **580 KB** (arm64 macOS, `-d:release -d:lto --opt:speed`).
+- Cold start: **~4.2 ms** (`tinyagent --help`, hyperfine, release build).
+- Binary size: **880 KB** (arm64 macOS, `-d:release -d:lto --opt:speed`; asyncdispatch costs ~300 KB).
 - Single binary, no runtime dependencies apart from `rg` for the `grep` tool.
 
 ## Notable deviations from SPEC
 
-- The interactive REPL still uses raw mode, a scroll region and a redrawn
-  4-line footer (step 1 predates the "plain line-based REPL" axiom). The
-  terminal is restored on exit and the alternate screen is never used, but it
-  is not the plain `readLine` loop the spec now asks for. `--prompt` makes no
-  terminal mode changes at all.
-- Headless output keeps the ANSI colours used by the TUI.
-- A sibling `<ulid>.meta.json` is still written (permitted cache; the JSONL
-  stays the source of truth).
-- No interactive keybind to re-expand collapsed tool output; `jq` the JSONL.
+- Tool output is streamed raw (dimmed on a TTY); there is no head+tail
+  collapse or re-expand keybind. `jq` the JSONL.
 - Only `/agent` and `/exit` slash commands (deliberately minimal).
 - Safe-buffer budget counted in characters (chars/4 ≈ tokens) rather than a
   real tokenizer. Avoids a dependency; close enough in practice.
-- `--resume <id>` combines with `--prompt` for a headless follow-up turn.
+- No Esc-to-cancel (it needs raw mode); Ctrl-C covers cancel.
+- Optional `~/.tinyagent/config.toml` is not read; environment only.
 
 See `JOURNAL.md` for the longer discussion, LOC breakdown, and the traps I hit
 (thread handles can't be returned by value; channels must live in shared
@@ -128,8 +129,12 @@ memory; `$` recursion on enum types).
 
 ## Known traps avoided
 
-- `std/osproc` `readLine` is 100× slower than C (issue #9975).
-- `errorStream` deadlocks under back-pressure.
-
-Bash tool uses `poStdErrToStdOut` + raw `readData` polling + SIGKILL on
-timeout — no `readLine`, no separate stderr pipe.
+- The sync `HttpClient.request` reads the whole body before returning, so
+  "streaming" through it shows the reply all at once. The SSE reader uses
+  `AsyncHttpClient` on the worker thread and drives the dispatcher in 50 ms
+  slices, which also lets Ctrl-C land mid-read.
+- `std/osproc` can't create a process group, its `readLine` is 100× slower
+  than C (issue #9975) and `errorStream` deadlocks under back-pressure. The
+  `bash` tool calls `posix_spawn` directly: `bash -c`, stdin `/dev/null`,
+  stdout+stderr on one pipe read with `poll`, `POSIX_SPAWN_SETPGROUP`, group
+  kill on timeout/cancel.
