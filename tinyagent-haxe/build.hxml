@@ -1,7 +1,14 @@
 -cp src
 -main Main
 -cpp bin
--D static_link
+# NOTE: no `-D static_link` — on hxcpp that emits libMain.a (a static
+# library), not an executable. The default build already links the hxcpp
+# runtime statically, so bin/Main is a single self-contained binary.
+
+# prompts/*.md embedded at compile time; read back with haxe.Resource.
+-resource prompts/explorer.md@explorer
+-resource prompts/planner.md@planner
+-resource prompts/coder.md@coder
 
 # Step 3: streaming needs threads + queues for the reader / render split.
 # haxe-concurrent provides OS threads, mutexes, and a lock-based queue.
@@ -11,21 +18,8 @@
 # `hx-concurrent`. The canonical haxelib page is lib.haxe.org/p/haxe-concurrent.)
 -lib haxe-concurrent
 
-# Step 2: HTTPS via haxe.Http requires SSL support on hxcpp.
-#
-# Primary path: hxcpp's bundled mbedTLS has historically been sufficient for
-# simple POSTs — try `haxe build.hxml && ./bin/Main --debug-prompt "ping"`
-# first. If the TLS handshake fails, the escape hatches below are ready.
-#
-# Fallback A — add hxssl (older Haxe 4 ecosystem, may or may not install on
-# 4.3 cleanly). Uncomment if needed:
-#   -lib hxssl
-#
-# Fallback B — shell out to `curl` via sys.io.Process. No extra libs needed.
-# Flip on with:
-#   -D use_curl
-#
-# Step 3 note: the *streaming* path always uses curl (-N --no-buffer) via
-# sys.io.Process regardless of `-D use_curl`. haxe.Http.onData on hxcpp
-# doesn't stream — it fires once with the full body, which defeats the
-# point. Curl is therefore a **runtime requirement** for streaming.
+# HTTP: every request (streaming and --debug-prompt) shells out to curl via
+# sys.io.Process. haxe.Http.onData on hxcpp does not stream — it fires once
+# with the full body — so curl is a **runtime requirement**. The request
+# (URL, headers incl. the API key, body) goes to curl as a config file on
+# stdin (`curl -K -`), keeping the key out of argv and off disk.

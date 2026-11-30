@@ -1,577 +1,542 @@
-// Step 2 + Step 3 provider client.
+// Provider layer: two wire formats (SPEC §Providers).
 //
-// Step 2: non-streaming POST to Anthropic Messages API. Returns raw response
-// body as a String; caller prints to stderr. (debugPrompt, unchanged.)
+//   openai    — Chat Completions SSE at {OPENAI_BASE_URL}/chat/completions
+//   anthropic — Messages SSE at {ANTHROPIC_BASE_URL}/v1/messages
 //
-// Step 3: streaming POST via SSE (`"stream": true`). We shell out to curl
-// (`curl -N --no-buffer`) via sys.io.Process and read the child's stdout
-// line-by-line. Each SSE event is parsed and dispatched to a set of
-// callbacks. Cancellation is cooperative: a shared stopFlag plus
-// `process.kill()` from the caller thread.
+// Conversation history is always held in the provider-neutral shape the
+// JSONL stores: Anthropic-style `{role, content:[blocks]}` messages with
+// `text` / `tool_use` / `tool_result` blocks. `Provider.requestBody`
+// translates that into the active wire format at request-build time, so a
+// session can hop providers between turns.
 //
-// Why curl for streaming?
-//   `haxe.Http.onBytes` on hxcpp does NOT stream — it fires once with the
-//   full body. `onData` ditto. There is no event-based network API in the
-//   hxcpp stdlib that delivers partial chunks. curl is ubiquitous on dev
-//   machines and `sys.io.Process` gives us per-line stdout reads + kill().
-//   This is the same pattern the F# impl used before .NET shipped first-
-//   class SSE types.
+// Transport is curl via sys.io.Process for both streaming and the one-shot
+// `--debug-prompt` call. `haxe.Http` on hxcpp does not stream (onData fires
+// once with the full body), and one transport is easier to reason about than
+// two. curl is fed its whole request — URL, headers, body — as a config file
+// on stdin (`-K -`), so the API key never appears in argv (`ps`) or on disk.
 //
-// This file is single-threaded from its own point of view: the caller is
-// expected to run streamPrompt on a dedicated reader thread.
+// Threading: `stream` blocks its calling thread. The caller hands in a
+// StopFlag (polled per SSE line) and gets the curl Process via onProcess so a
+// second thread can kill() it to unblock a pending readLine().
 
 import haxe.Json;
 import sys.io.Process;
-#if !use_curl
-import haxe.Http;
-#end
 
-// Callbacks are plain function refs — no Promises, no Futures. The reader
-// thread calls these synchronously as SSE events arrive.
-typedef StreamCallbacks = {
-    var onChunk : (text:String) -> Void;                 // every text_delta
-    var onStop  : (inTok:Int, outTok:Int) -> Void;       // message_stop final usage
-    var onError : (msg:String) -> Void;                  // transport / HTTP / parse
+enum Wire {
+    OpenAI;
+    Anthropic;
+}
+
+// One agent's resolved provider + model.
+typedef ModelSpec = {
+    var agent    : String;
+    var wire     : Wire;
+    var provider : String;   // "openai" | "anthropic" — as it appears in config
+    var model    : String;
 };
 
-// Step 6 — agent-loop streaming callbacks.
-//
-// streamAgent parses text_delta + tool_use content blocks in the same
-// stream. Each Anthropic `content_block_start` with type=tool_use emits
-// onToolStart(id, name). Subsequent `content_block_delta` with
-// delta.type=input_json_delta append `partial_json` to that block's
-// buffer; `content_block_stop` on that index fires onToolStop with the
-// accumulated JSON string (caller parses).
-//
-// onStop carries the provider-reported stop_reason so the agent loop
-// can decide whether to dispatch tools (stop_reason=tool_use) or return
-// control to the user (end_turn / max_tokens / stop_sequence).
+// Thrown by Providers.apiKey; callers map it to exit code 2.
+class MissingKey {
+    public var variable(default, null):String;
+    public function new(variable:String) this.variable = variable;
+    public function toString():String return variable + " not set";
+}
+
 typedef AgentCallbacks = {
-    var onChunk     : (text:String) -> Void;                                 // text_delta
-    var onToolStart : (callId:String, name:String, index:Int) -> Void;       // content_block_start: tool_use
-    var onToolStop  : (callId:String, name:String, index:Int, inputJson:String) -> Void; // content_block_stop on a tool_use block
-    var onStop      : (stopReason:String, inTok:Int, outTok:Int) -> Void;    // message_stop
-    var onError     : (msg:String) -> Void;                                  // transport / HTTP / parse
+    var onChunk     : (text:String) -> Void;
+    var onToolStart : (callId:String, name:String) -> Void;
+    var onToolStop  : (callId:String, name:String, inputJson:String) -> Void;
+    var onStop      : (stopReason:String, usage:Usage) -> Void;
+    var onError     : (msg:String) -> Void;
 };
 
-// StopFlag: any object with a ref-accessible bool. We keep the type
-// deliberately open so Main can back it with hx.concurrent.atomic.AtomicBool
-// OR a mutex-guarded bool — the Provider just reads via .get().
-// In practice Main uses hx.concurrent.atomic.AtomicBool which exposes .get().
-// If that class name proves wrong (see JOURNAL), substitute a Mutex + Bool.
+typedef Usage = { inTok:Int, outTok:Int, cacheRead:Int };
+
 typedef StopFlag = { function get():Bool; };
 
+// ---------------------------------------------------------------------------
+// Resolution + configuration (env vars only)
+// ---------------------------------------------------------------------------
+
+class Providers {
+    public static final AGENTS = ["explorer", "planner", "coder"];
+
+    // First match wins: TINYAGENT_<AGENT>_PROVIDER → TINYAGENT_PROVIDER → openai.
+    // Model: TINYAGENT_<AGENT>_MODEL → TINYAGENT_MODEL → provider default.
+    // An empty variable counts as unset.
+    public static function resolve(agent:String):ModelSpec {
+        var up = agent.toUpperCase();
+        var name = firstSet(["TINYAGENT_" + up + "_PROVIDER", "TINYAGENT_PROVIDER"]);
+        if (name == null) name = "openai";
+        var wire = switch (name) {
+            case "openai": OpenAI;
+            case "anthropic": Anthropic;
+            case other: throw 'unknown provider "$other" for $agent (expected openai or anthropic)';
+        };
+        var model = firstSet(["TINYAGENT_" + up + "_MODEL", "TINYAGENT_MODEL"]);
+        if (model == null) model = defaultModel(wire, agent);
+        return { agent: agent, wire: wire, provider: name, model: model };
+    }
+
+    // Startup check: every agent's provider must be known. Returns an error
+    // message or null. Keys are deliberately NOT checked here.
+    public static function validate():Null<String> {
+        for (a in AGENTS) {
+            try resolve(a) catch (e:String) return e;
+        }
+        return null;
+    }
+
+    public static function defaultModel(wire:Wire, agent:String):String {
+        return switch [wire, agent] {
+            case [OpenAI, _]: "gpt-6-luna";
+            case [Anthropic, "explorer"]: "claude-haiku-5-5";
+            case [Anthropic, _]: "claude-opus-5-5";
+        };
+    }
+
+    public static function keyVariable(wire:Wire):String {
+        return switch (wire) {
+            case OpenAI: "OPENAI_API_KEY";
+            case Anthropic: "ANTHROPIC_API_KEY";
+        };
+    }
+
+    // Read lazily, at the first request for that provider.
+    public static function apiKey(wire:Wire):String {
+        var v = keyVariable(wire);
+        var k = env(v);
+        if (k == null) throw new MissingKey(v);
+        return k;
+    }
+
+    public static function endpoint(wire:Wire):String {
+        return switch (wire) {
+            case OpenAI: baseUrl("OPENAI_BASE_URL", "https://api.openai.com/v1") + "/chat/completions";
+            case Anthropic: baseUrl("ANTHROPIC_BASE_URL", "https://api.anthropic.com") + "/v1/messages";
+        };
+    }
+
+    // OPENAI_REASONING_EFFORT: unset → "none"; set to "" → omit the field.
+    public static function reasoningEffort():Null<String> {
+        var v = Sys.getEnv("OPENAI_REASONING_EFFORT");
+        if (v == null) return "none";
+        return v == "" ? null : v;
+    }
+
+    public static function contextWindow():Int {
+        var v = env("TINYAGENT_CONTEXT_WINDOW");
+        var n = v == null ? null : Std.parseInt(v);
+        return (n == null || n <= 0) ? 1000000 : n;
+    }
+
+    // Strip exactly one trailing "/".
+    static function baseUrl(variable:String, fallback:String):String {
+        var b = env(variable);
+        if (b == null) b = fallback;
+        return StringTools.endsWith(b, "/") ? b.substr(0, b.length - 1) : b;
+    }
+
+    static function firstSet(names:Array<String>):Null<String> {
+        for (n in names) {
+            var v = env(n);
+            if (v != null) return v;
+        }
+        return null;
+    }
+
+    static function env(name:String):Null<String> {
+        var v = Sys.getEnv(name);
+        return (v == null || v == "") ? null : v;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request building + transport
+// ---------------------------------------------------------------------------
+
 class Provider {
-    public static inline var ENDPOINT    = "https://api.anthropic.com/v1/messages";
-    public static inline var API_VERSION = "2023-06-01";
-    public static inline var MODEL       = "claude-opus-4-5";
-    public static inline var MAX_TOKENS  = 1024;
+    public static inline var ANTHROPIC_VERSION = "2023-06-01";
+    public static inline var MAX_TOKENS = 32000;
 
-    // ---- Step 2: non-streaming debug prompt (UNCHANGED) --------------------
+    // `messages` are neutral (Anthropic-shaped); `tools` are
+    // `{name, description, input_schema}`.
+    public static function requestBody(
+        spec:ModelSpec, system:Null<String>, messages:Array<Dynamic>,
+        tools:Array<Dynamic>, stream:Bool
+    ):String {
+        var hasTools = tools != null && tools.length > 0;
+        var body:Dynamic = switch (spec.wire) {
+            case OpenAI:
+                var b:Dynamic = { model: spec.model, stream: stream };
+                if (stream) b.stream_options = { include_usage: true };
+                b.max_completion_tokens = MAX_TOKENS;
+                var effort = Providers.reasoningEffort();
+                if (effort != null) b.reasoning_effort = effort;
+                b.messages = OpenAiCodec.messages(system, messages);
+                if (hasTools) b.tools = OpenAiCodec.tools(tools);
+                b;
+            case Anthropic:
+                var b:Dynamic = { model: spec.model, max_tokens: MAX_TOKENS };
+                if (system != null && system.length > 0) b.system = system;
+                b.messages = messages;
+                if (hasTools) b.tools = tools;
+                b.stream = stream;
+                b;
+        };
+        return Json.stringify(body);
+    }
 
-    // POST prompt → raw JSON response body. Throws on transport / HTTP error;
-    // caller maps to exit 1. Missing API key is the caller's responsibility.
-    public static function debugPrompt(prompt:String, apiKey:String):String {
-        var body = Json.stringify({
-            model: MODEL, max_tokens: MAX_TOKENS,
-            messages: [ { role: "user", content: prompt } ]
-        });
-#if use_curl
-        var p = new Process("curl", [
-            "-sS", "--fail-with-body", "-X", "POST", ENDPOINT,
-            "-H", "content-type: application/json",
-            "-H", "anthropic-version: " + API_VERSION,
-            "-H", "x-api-key: " + apiKey,
-            "--data-binary", "@-"
-        ]);
-        p.stdin.writeString(body);
-        p.stdin.close();
+    // One non-streaming request; returns the raw response body. Throws a
+    // String on transport / HTTP error (message includes the response body).
+    public static function complete(
+        spec:ModelSpec, key:String, system:Null<String>,
+        messages:Array<Dynamic>, tools:Array<Dynamic>
+    ):String {
+        var p = spawnCurl(spec, key, requestBody(spec, system, messages, tools, false), false);
         var out = p.stdout.readAll().toString();
         var err = p.stderr.readAll().toString();
         var code = p.exitCode();
         p.close();
-        if (code != 0) throw "curl exit " + code + ": " + err + " | body: " + out;
+        if (code != 0) throw "curl exit " + code + (err.length > 0 ? ": " + StringTools.trim(err) : "") + " | body: " + out;
         return out;
-#else
-        var http = new Http(ENDPOINT);
-        http.addHeader("content-type",     "application/json");
-        http.addHeader("anthropic-version", API_VERSION);
-        http.addHeader("x-api-key",         apiKey);
-        http.setPostData(body);
-
-        var result:String = null;
-        var error:String  = null;
-        http.onData  = function(d:String) { result = d; };
-        http.onError = function(m:String) { error  = m; };
-        http.request(true);
-
-        if (error != null) {
-            var extra = (http.responseData != null) ? " | body: " + http.responseData : "";
-            throw "http error: " + error + extra;
-        }
-        return result;
-#end
     }
 
-    // ---- Step 3: streaming ------------------------------------------------
-
-    // Spawn curl, stream SSE, dispatch to callbacks. Blocks the calling
-    // thread until the stream ends, is cancelled (stopFlag.get() == true),
-    // or errors out. Cancellation cleanup: we kill the curl child and
-    // return; callbacks won't fire after cancel.
-    //
-    // activeProcess is set to the spawned Process so the *input* thread can
-    // `.kill()` it as a backstop in case the stopFlag poll is stuck on a
-    // readLine() that never returns. This is the belt-and-braces approach
-    // recommended in the task brief.
-    public static function streamPrompt(
-        prompt  : String,
-        apiKey  : String,
-        cb      : StreamCallbacks,
-        stopFlag: StopFlag,
-        onProcess: (p:Process) -> Void   // called once, right after spawn
+    // Streamed request. Blocks until the stream ends, errors, or is
+    // cancelled. Callbacks never fire after cancellation is observed.
+    public static function stream(
+        spec:ModelSpec, key:String, system:Null<String>,
+        messages:Array<Dynamic>, tools:Array<Dynamic>,
+        cb:AgentCallbacks, stopFlag:StopFlag, onProcess:(p:Process) -> Void
     ):Void {
-        var body = Json.stringify({
-            model      : MODEL,
-            max_tokens : MAX_TOKENS,
-            stream     : true,
-            messages   : [ { role: "user", content: prompt } ]
-        });
-
-        var p:Process = null;
+        var p:Process;
         try {
-            // `-N`  : --no-buffer, flush every byte as received.
-            // `-s`  : silent (no progress meter).
-            // `-S`  : still show errors.
-            // `--fail-with-body` : non-zero exit on HTTP error; body still
-            //                      comes through stdout so we can surface it.
-            p = new Process("curl", [
-                "-N", "-sS", "--fail-with-body", "-X", "POST", ENDPOINT,
-                "-H", "content-type: application/json",
-                "-H", "anthropic-version: " + API_VERSION,
-                "-H", "x-api-key: " + apiKey,
-                "-H", "accept: text/event-stream",
-                "--data-binary", "@-"
-            ]);
-            p.stdin.writeString(body);
-            p.stdin.close();
+            p = spawnCurl(spec, key, requestBody(spec, system, messages, tools, true), true);
             onProcess(p);
         } catch (e:Dynamic) {
             cb.onError("spawn curl: " + Std.string(e));
             return;
         }
 
-        // SSE parser state. Anthropic emits `event: X\ndata: {...}\n\n`
-        // pairs. We collect `data:` lines until a blank line terminates
-        // the event, then parse JSON and dispatch.
-        var dataBuf = new StringBuf();
-
-        try {
-            while (true) {
-                if (stopFlag.get()) break;
-
-                var line:String;
-                try {
-                    // Process.stdout is a haxe.io.Input; readLine() blocks
-                    // until '\n' or EOF. On EOF it throws haxe.io.Eof.
-                    //
-                    // Cancellation race: if stopFlag flips while we're blocked
-                    // inside readLine(), we don't see it until the next line
-                    // arrives — curl's own keepalive pings (Anthropic sends
-                    // `event: ping` roughly every 15s) unblock us. Backstop:
-                    // the caller also calls p.kill() which EOFs the pipe.
-                    line = p.stdout.readLine();
-                } catch (_:haxe.io.Eof) {
-                    break;
-                }
-
-                if (line == null) break;
-
-                // SSE framing: blank line = end of event.
-                if (line.length == 0) {
-                    var data = dataBuf.toString();
-                    dataBuf = new StringBuf();
-                    if (data.length == 0) continue;
-                    if (!handleEvent(data, cb)) break;  // message_stop / error
-                    continue;
-                }
-
-                // Comment line (keepalive ping from some SSE servers).
-                if (StringTools.startsWith(line, ":")) continue;
-
-                if (StringTools.startsWith(line, "data:")) {
-                    var rest = line.substr(5);
-                    if (rest.length > 0 && rest.charCodeAt(0) == 0x20) rest = rest.substr(1);
-                    if (dataBuf.length > 0) dataBuf.add("\n");
-                    dataBuf.add(rest);
-                    continue;
-                }
-
-                // `event:` lines and unknown fields: ignored — we key off
-                // the `type` field inside the JSON payload instead, which
-                // Anthropic always includes.
-            }
-        } catch (e:Dynamic) {
-            cb.onError("stream read: " + Std.string(e));
-        }
-
-        // Drain + teardown. If we broke out via stopFlag, kill the child
-        // so it doesn't linger. If it already exited, kill() is a no-op
-        // on most unices (ESRCH) — we swallow any error.
-        try {
-            if (stopFlag.get()) p.kill();
-        } catch (_:Dynamic) {}
-
-        var code:Int = -1;
-        try { code = p.exitCode(); } catch (_:Dynamic) {}
-        var err:String = "";
-        try { err = p.stderr.readAll().toString(); } catch (_:Dynamic) {}
-        try { p.close(); } catch (_:Dynamic) {}
-
-        // If curl failed non-cancelled, surface that. Code 0 on success,
-        // non-zero otherwise (curl's own codes or Anthropic HTTP errors
-        // via --fail-with-body).
-        if (code != 0 && !stopFlag.get()) {
-            cb.onError("curl exit " + code + (err.length > 0 ? ": " + err : ""));
-        }
-    }
-
-    // Returns false when we've seen the terminal event and should stop
-    // reading. Returns true to continue.
-    static function handleEvent(data:String, cb:StreamCallbacks):Bool {
-        var obj:Dynamic;
-        try {
-            obj = Json.parse(data);
-        } catch (e:Dynamic) {
-            cb.onError("SSE parse: " + Std.string(e) + " | data=" + data);
-            return false;
-        }
-        var type:String = obj.type;
-        if (type == null) return true;
-
-        switch (type) {
-            case "content_block_delta":
-                // The interesting event: delta.type == "text_delta"
-                // carries delta.text — one token (or partial token) to print.
-                var delta:Dynamic = obj.delta;
-                if (delta == null) return true;
-                var dtype:String = delta.type;
-                if (dtype == "text_delta") {
-                    var text:String = delta.text;
-                    if (text != null && text.length > 0) cb.onChunk(text);
-                }
-                return true;
-
-            case "message_delta":
-                // Final usage arrives here on Anthropic's stream. We stash
-                // it until `message_stop` fires. Anthropic's current
-                // behaviour is to put `output_tokens` on `message_delta`
-                // and `input_tokens` on `message_start`; the `delta`
-                // object itself carries `stop_reason` / `stop_sequence`
-                // which we don't need at step 3.
-                var usage:Dynamic = obj.usage;
-                if (usage != null && usage.output_tokens != null) {
-                    _lastOutTok = usage.output_tokens;
-                }
-                return true;
-
-            case "message_start":
-                var msg:Dynamic = obj.message;
-                if (msg != null) {
-                    var u:Dynamic = msg.usage;
-                    if (u != null) {
-                        _lastInTok  = (u.input_tokens  != null) ? u.input_tokens  : 0;
-                        _lastOutTok = (u.output_tokens != null) ? u.output_tokens : 0;
-                    }
-                }
-                return true;
-
-            case "message_stop":
-                cb.onStop(_lastInTok, _lastOutTok);
-                return false;
-
-            case "error":
-                var e:Dynamic = obj.error;
-                var msg:String = (e != null && e.message != null) ? e.message : data;
-                cb.onError("stream error: " + msg);
-                return false;
-
-            default:
-                // content_block_start, content_block_stop, ping, etc. —
-                // step 3 MVP only needs text_delta. Tool blocks land at step 6.
-                return true;
-        }
-    }
-
-    // Sticky usage counters between message_start / message_delta / message_stop.
-    // Only one stream at a time per process, so statics are fine for step 3.
-    // (If we ever run concurrent streams, these move onto a per-stream struct.)
-    static var _lastInTok:Int  = 0;
-    static var _lastOutTok:Int = 0;
-
-    // Sticky stop_reason carried from `message_delta.delta.stop_reason` to
-    // `message_stop` — Anthropic's SSE emits it on the delta frame, but the
-    // agent loop needs to see it together with final usage on the stop
-    // frame. Reset at the start of each streamAgent / streamPrompt call
-    // via a cold start is implicit (previous stream's value is overwritten
-    // during the new stream's message_delta frame).
-    static var _lastStopReason:String = null;
-
-    // ---- Step 6: streamAgent (full messages + tools + tool_use parsing) ---
-    //
-    // Same pipeline as streamPrompt, but:
-    //   - Accepts a pre-built `messages` array (Dynamic — the caller must
-    //     already have shaped each entry as { role, content } per
-    //     Anthropic's Messages API, including prior assistant tool_use
-    //     blocks + user tool_result blocks).
-    //   - Accepts `tools` — an array of tool-spec Dynamics with the
-    //     Anthropic shape `{ name, description, input_schema }`. See
-    //     AgentLoop.toolsForRequest().
-    //   - Parses `content_block_start` with `content_block.type == "tool_use"`
-    //     to capture `id`, `name`, and the content_block `index`.
-    //   - Parses `content_block_delta` with `delta.type == "input_json_delta"`
-    //     accumulating `partial_json` strings into a per-index buffer.
-    //   - Fires onToolStop on `content_block_stop` for a tool_use index with
-    //     the accumulated JSON-string input.
-    //   - Captures `message_delta.delta.stop_reason` for the final onStop.
-    //
-    // AgentLoop consumes these callbacks to queue tool executions once the
-    // stream terminates (stop_reason == "tool_use") or to return to the
-    // user (end_turn / max_tokens / stop_sequence).
-    public static function streamAgent(
-        messages : Array<Dynamic>,
-        tools    : Array<Dynamic>,
-        system   : Null<String>,
-        apiKey   : String,
-        cb       : AgentCallbacks,
-        stopFlag : StopFlag,
-        onProcess: (p:Process) -> Void
-    ):Void {
-        // Request body. Anthropic's Messages API accepts:
-        //   { model, max_tokens, stream, messages, tools?, system? }
-        // `system` is the top-level system prompt (string, not a role).
-        // `tools` is an array of {name, description, input_schema}. We
-        // leave `tool_choice` unset so the model decides when to call.
-        var bodyObj:Dynamic = {
-            model:      MODEL,
-            max_tokens: MAX_TOKENS,
-            stream:     true,
-            messages:   messages
+        var decoder:SseDecoder = switch (spec.wire) {
+            case OpenAI: new OpenAiDecoder(cb);
+            case Anthropic: new AnthropicDecoder(cb);
         };
-        if (tools != null && tools.length > 0) {
-            Reflect.setField(bodyObj, "tools", tools);
-        }
-        if (system != null && system.length > 0) {
-            Reflect.setField(bodyObj, "system", system);
-        }
-        var body = Json.stringify(bodyObj);
 
-        // Reset per-stream sticky state. Matters when streamAgent is
-        // called repeatedly in a turn loop — the previous turn's
-        // stop_reason would otherwise leak.
-        _lastInTok = 0;
-        _lastOutTok = 0;
-        _lastStopReason = null;
-
-        // Per-block state: name, call_id, partial_json buffer, keyed by
-        // the integer `index` Anthropic assigns to each content block in
-        // the streamed assistant message. Text blocks have an entry too
-        // (name=null), which keeps the dispatch-on-stop logic uniform.
-        var blocks = new Map<Int, AgentBlockState>();
-
-        var p:Process = null;
-        try {
-            p = new Process("curl", [
-                "-N", "-sS", "--fail-with-body", "-X", "POST", ENDPOINT,
-                "-H", "content-type: application/json",
-                "-H", "anthropic-version: " + API_VERSION,
-                "-H", "x-api-key: " + apiKey,
-                "-H", "accept: text/event-stream",
-                "--data-binary", "@-"
-            ]);
-            p.stdin.writeString(body);
-            p.stdin.close();
-            onProcess(p);
-        } catch (e:Dynamic) {
-            cb.onError("spawn curl: " + Std.string(e));
-            return;
-        }
-
+        // SSE framing: `data:` lines accumulate until a blank line ends the
+        // event. `event:` lines are ignored (both formats carry the type in
+        // the JSON). Anything else is collected: on an HTTP error curl
+        // (--fail-with-body) hands us a plain JSON error body instead.
         var dataBuf = new StringBuf();
-
+        var other = new StringBuf();
+        var finished = false;
         try {
-            while (true) {
-                if (stopFlag.get()) break;
-
-                var line:String;
-                try {
-                    line = p.stdout.readLine();
-                } catch (_:haxe.io.Eof) {
-                    break;
-                }
-
+            while (!finished && !stopFlag.get()) {
+                var line = try p.stdout.readLine() catch (_:haxe.io.Eof) null;
                 if (line == null) break;
-
+                if (StringTools.endsWith(line, "\r")) line = line.substr(0, line.length - 1);
                 if (line.length == 0) {
                     var data = dataBuf.toString();
                     dataBuf = new StringBuf();
-                    if (data.length == 0) continue;
-                    if (!handleAgentEvent(data, cb, blocks)) break;
-                    continue;
-                }
-
-                if (StringTools.startsWith(line, ":")) continue;
-
-                if (StringTools.startsWith(line, "data:")) {
+                    if (data.length > 0 && !decoder.feed(data)) finished = true;
+                } else if (StringTools.startsWith(line, "data:")) {
                     var rest = line.substr(5);
-                    if (rest.length > 0 && rest.charCodeAt(0) == 0x20) rest = rest.substr(1);
+                    if (StringTools.startsWith(rest, " ")) rest = rest.substr(1);
                     if (dataBuf.length > 0) dataBuf.add("\n");
                     dataBuf.add(rest);
-                    continue;
+                } else if (!StringTools.startsWith(line, ":") && !StringTools.startsWith(line, "event:")) {
+                    other.add(line);
+                    other.add("\n");
                 }
             }
+            // A final event without its trailing blank line.
+            if (!finished && !stopFlag.get() && dataBuf.length > 0) finished = !decoder.feed(dataBuf.toString());
         } catch (e:Dynamic) {
-            cb.onError("stream read: " + Std.string(e));
+            if (!stopFlag.get()) cb.onError("stream read: " + Std.string(e));
         }
 
-        try {
-            if (stopFlag.get()) p.kill();
-        } catch (_:Dynamic) {}
+        var cancelled = stopFlag.get();
+        if (cancelled) try p.kill() catch (_:Dynamic) {}
+        var code = try p.exitCode() catch (_:Dynamic) -1;
+        var err = try p.stderr.readAll().toString() catch (_:Dynamic) "";
+        try p.close() catch (_:Dynamic) {}
+        if (cancelled || decoder.failed) return;
 
-        var code:Int = -1;
-        try { code = p.exitCode(); } catch (_:Dynamic) {}
-        var err:String = "";
-        try { err = p.stderr.readAll().toString(); } catch (_:Dynamic) {}
-        try { p.close(); } catch (_:Dynamic) {}
-
-        if (code != 0 && !stopFlag.get()) {
-            cb.onError("curl exit " + code + (err.length > 0 ? ": " + err : ""));
+        if (code != 0) {
+            cb.onError(errorMessage(other.toString(), "curl exit " + code + (err.length > 0 ? ": " + StringTools.trim(err) : "")));
+        } else if (!finished) {
+            // Clean EOF without a terminal event: a non-SSE 200 body, or a
+            // server that skips [DONE] / message_stop.
+            var body = StringTools.trim(other.toString());
+            if (body.length > 0) cb.onError(errorMessage(body, body));
+            else decoder.finish();
         }
     }
 
-    // Agent-event handler. Mirrors handleEvent but also dispatches tool_use
-    // blocks. Returns false on terminal events (message_stop / error).
-    static function handleAgentEvent(
-        data:String, cb:AgentCallbacks, blocks:Map<Int, AgentBlockState>
-    ):Bool {
-        var obj:Dynamic;
+    // `{"error":{"message":…}}` → message; otherwise the fallback.
+    public static function errorMessage(body:String, fallback:String):String {
         try {
-            obj = Json.parse(data);
-        } catch (e:Dynamic) {
-            cb.onError("SSE parse: " + Std.string(e) + " | data=" + data);
-            return false;
+            var o:Dynamic = Json.parse(StringTools.trim(body));
+            if (o != null && o.error != null) {
+                var m:Dynamic = o.error.message;
+                return m != null ? Std.string(m) : Json.stringify(o.error);
+            }
+        } catch (_:Dynamic) {}
+        return fallback;
+    }
+
+    static function spawnCurl(spec:ModelSpec, key:String, body:String, streaming:Bool):Process {
+        var cfg = new StringBuf();
+        inline function opt(name:String, value:String) cfg.add(name + " = \"" + configEscape(value) + "\"\n");
+        opt("url", Providers.endpoint(spec.wire));
+        opt("request", "POST");
+        opt("header", "content-type: application/json");
+        switch (spec.wire) {
+            case OpenAI:
+                opt("header", "authorization: Bearer " + key);
+            case Anthropic:
+                opt("header", "x-api-key: " + key);
+                opt("header", "anthropic-version: " + ANTHROPIC_VERSION);
         }
-        var type:String = obj.type;
-        if (type == null) return true;
+        if (streaming) opt("header", "accept: text/event-stream");
+        opt("data-binary", body);
 
-        switch (type) {
-            case "message_start":
-                var msg:Dynamic = obj.message;
-                if (msg != null) {
-                    var u:Dynamic = msg.usage;
-                    if (u != null) {
-                        _lastInTok  = (u.input_tokens  != null) ? u.input_tokens  : 0;
-                        _lastOutTok = (u.output_tokens != null) ? u.output_tokens : 0;
-                    }
-                }
-                return true;
+        var args = ["-sS", "--fail-with-body", "-K", "-"];
+        if (streaming) args.unshift("-N");
+        var p = new Process("curl", args);
+        p.stdin.writeString(cfg.toString());
+        p.stdin.close();
+        return p;
+    }
 
-            case "content_block_start":
-                // Two interesting cases: `type: "text"` (no-op, accumulate
-                // via text_delta) and `type: "tool_use"` (capture id+name).
-                var idx:Int = (obj.index != null) ? obj.index : 0;
-                var cb0:Dynamic = obj.content_block;
-                if (cb0 == null) return true;
-                var ctype:String = cb0.type;
-                var st = new AgentBlockState();
-                st.type = ctype;
-                if (ctype == "tool_use") {
-                    st.callId = cb0.id;
-                    st.name   = cb0.name;
-                    blocks.set(idx, st);
-                    cb.onToolStart(st.callId, st.name, idx);
-                } else {
-                    blocks.set(idx, st);
-                }
-                return true;
-
-            case "content_block_delta":
-                var idx:Int = (obj.index != null) ? obj.index : 0;
-                var delta:Dynamic = obj.delta;
-                if (delta == null) return true;
-                var dtype:String = delta.type;
-                if (dtype == "text_delta") {
-                    var text:String = delta.text;
-                    if (text != null && text.length > 0) cb.onChunk(text);
-                } else if (dtype == "input_json_delta") {
-                    // partial_json is a *string* fragment — Anthropic
-                    // chunks the tool input's JSON encoding across
-                    // multiple deltas. Concatenation is byte-wise;
-                    // parsing happens on content_block_stop.
-                    var frag:String = delta.partial_json;
-                    if (frag == null) return true;
-                    var st = blocks.get(idx);
-                    if (st == null) {
-                        // Shouldn't happen — content_block_start fires
-                        // first per the API contract. Bail quietly.
-                        return true;
-                    }
-                    if (st.jsonBuf == null) st.jsonBuf = new StringBuf();
-                    st.jsonBuf.add(frag);
-                }
-                return true;
-
-            case "content_block_stop":
-                var idx:Int = (obj.index != null) ? obj.index : 0;
-                var st = blocks.get(idx);
-                if (st == null) return true;
-                if (st.type == "tool_use") {
-                    var jsonStr = (st.jsonBuf != null) ? st.jsonBuf.toString() : "";
-                    // Anthropic sometimes emits zero input_json_delta
-                    // frames for tools with empty input — pass "{}" so
-                    // the caller's Json.parse doesn't choke on "".
-                    if (jsonStr.length == 0) jsonStr = "{}";
-                    cb.onToolStop(st.callId, st.name, idx, jsonStr);
-                }
-                blocks.remove(idx);
-                return true;
-
-            case "message_delta":
-                var usage:Dynamic = obj.usage;
-                if (usage != null && usage.output_tokens != null) {
-                    _lastOutTok = usage.output_tokens;
-                }
-                var d:Dynamic = obj.delta;
-                if (d != null && d.stop_reason != null) {
-                    _lastStopReason = d.stop_reason;
-                }
-                return true;
-
-            case "message_stop":
-                var sr = (_lastStopReason != null) ? _lastStopReason : "end_turn";
-                cb.onStop(sr, _lastInTok, _lastOutTok);
-                return false;
-
-            case "error":
-                var e:Dynamic = obj.error;
-                var msg:String = (e != null && e.message != null) ? e.message : data;
-                cb.onError("stream error: " + msg);
-                return false;
-
-            default:
-                // ping, etc.
-                return true;
+    // curl config files unescape \\ \" \n \r \t inside double quotes.
+    static function configEscape(s:String):String {
+        var b = new StringBuf();
+        for (i in 0...s.length) {
+            var c = StringTools.fastCodeAt(s, i);
+            switch (c) {
+                case "\\".code: b.add("\\\\");
+                case '"'.code: b.add("\\\"");
+                case "\n".code: b.add("\\n");
+                case "\r".code: b.add("\\r");
+                case "\t".code: b.add("\\t");
+                default: b.addChar(c);
+            }
         }
+        return b.toString();
     }
 }
 
-// Per-content-block scratch state for streamAgent. Kept out of the
-// Provider class's static field list so two streams on separate threads
-// can't corrupt each other (each call to streamAgent owns its own Map).
-private class AgentBlockState {
-    public var type:String;        // "text" | "tool_use"
-    public var callId:String;      // only set for tool_use
-    public var name:String;        // only set for tool_use
-    public var jsonBuf:StringBuf;  // accumulated input_json_delta partial_json
-    public function new() {}
+// ---------------------------------------------------------------------------
+// openai codec: neutral history → Chat Completions messages
+// ---------------------------------------------------------------------------
+
+private class OpenAiCodec {
+    public static function messages(system:Null<String>, history:Array<Dynamic>):Array<Dynamic> {
+        var out:Array<Dynamic> = [];
+        if (system != null && system.length > 0) out.push({ role: "system", content: system });
+        for (m in history) {
+            var blocks:Array<Dynamic> = m.content;
+            var text = new StringBuf();
+            if (m.role == "assistant") {
+                var calls:Array<Dynamic> = [];
+                for (b in blocks) switch (b.type) {
+                    case "text": text.add(b.text);
+                    case "tool_use":
+                        calls.push({
+                            id: b.id, type: "function",
+                            "function": { name: b.name, arguments: Json.stringify(b.input != null ? b.input : {}) }
+                        });
+                    default:
+                }
+                var s = text.toString();
+                var msg:Dynamic = { role: "assistant", content: s.length > 0 ? s : null };
+                if (calls.length > 0) msg.tool_calls = calls;
+                out.push(msg);
+            } else {
+                // One `tool` message per result, then any text as a user message.
+                for (b in blocks) switch (b.type) {
+                    case "tool_result":
+                        var c:String = b.content;
+                        out.push({ role: "tool", tool_call_id: b.tool_use_id, content: b.is_error == true ? "[error] " + c : c });
+                    case "text": text.add(b.text);
+                    default:
+                }
+                if (text.length > 0) out.push({ role: "user", content: text.toString() });
+            }
+        }
+        return out;
+    }
+
+    public static function tools(tools:Array<Dynamic>):Array<Dynamic> {
+        return [for (t in tools) {
+            type: "function",
+            "function": { name: t.name, description: t.description, parameters: t.input_schema }
+        }];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SSE decoders — one per wire format, both emitting the same callbacks
+// ---------------------------------------------------------------------------
+
+private interface SseDecoder {
+    var failed(default, null):Bool;
+    // Handle one event's data. Returns false on the terminal event.
+    function feed(data:String):Bool;
+    // Stream ended without a terminal event: flush what we have.
+    function finish():Void;
+}
+
+private class OpenAiDecoder implements SseDecoder {
+    public var failed(default, null) = false;
+    var cb:AgentCallbacks;
+    var stopReason = "end_turn";
+    var usage:Usage = { inTok: 0, outTok: 0, cacheRead: 0 };
+    // Tool calls keyed by `index`; arguments arrive as string fragments.
+    var calls = new Map<Int, { id:String, name:String, args:StringBuf }>();
+    var order:Array<Int> = [];
+
+    public function new(cb:AgentCallbacks) this.cb = cb;
+
+    public function feed(data:String):Bool {
+        if (data == "[DONE]") {
+            finish();
+            return false;
+        }
+        var o:Dynamic = try Json.parse(data) catch (e:Dynamic) {
+            fail("SSE parse: " + Std.string(e));
+            return false;
+        };
+        if (o.error != null) {
+            fail(Provider.errorMessage(data, data));
+            return false;
+        }
+        if (o.usage != null) {
+            var u:Dynamic = o.usage;
+            usage.inTok = int(u.prompt_tokens);
+            usage.outTok = int(u.completion_tokens);
+            if (u.prompt_tokens_details != null) usage.cacheRead = int(u.prompt_tokens_details.cached_tokens);
+        }
+        var choices:Array<Dynamic> = o.choices;
+        if (choices == null || choices.length == 0) return true;
+        var ch:Dynamic = choices[0];
+        var delta:Dynamic = ch.delta;
+        if (delta != null) {
+            var text:String = delta.content;
+            if (text != null && text.length > 0) cb.onChunk(text);
+            var tcs:Array<Dynamic> = delta.tool_calls;
+            if (tcs != null) for (tc in tcs) {
+                var idx:Int = tc.index != null ? tc.index : 0;
+                var call = calls.get(idx);
+                if (call == null) {
+                    var fn:Dynamic = Reflect.field(tc, "function");
+                    call = { id: tc.id, name: fn != null ? fn.name : null, args: new StringBuf() };
+                    calls.set(idx, call);
+                    order.push(idx);
+                    cb.onToolStart(call.id, call.name);
+                }
+                var fn:Dynamic = Reflect.field(tc, "function");
+                if (fn != null && fn.arguments != null) call.args.add(fn.arguments);
+            }
+        }
+        var fr:String = ch.finish_reason;
+        if (fr != null) stopReason = switch (fr) {
+            case "tool_calls": "tool_use";
+            case "length": "max_tokens";
+            default: "end_turn";
+        };
+        return true;
+    }
+
+    public function finish():Void {
+        for (idx in order) {
+            var c = calls.get(idx);
+            var args = c.args.toString();
+            cb.onToolStop(c.id, c.name, args.length > 0 ? args : "{}");
+        }
+        calls.clear();
+        order = [];
+        cb.onStop(stopReason, usage);
+    }
+
+    function fail(msg:String) {
+        failed = true;
+        cb.onError(msg);
+    }
+
+    static inline function int(v:Dynamic):Int return v == null ? 0 : Std.int(v);
+}
+
+private class AnthropicDecoder implements SseDecoder {
+    public var failed(default, null) = false;
+    var cb:AgentCallbacks;
+    var stopReason = "end_turn";
+    var usage:Usage = { inTok: 0, outTok: 0, cacheRead: 0 };
+    // Open tool_use blocks keyed by content-block index.
+    var tools = new Map<Int, { id:String, name:String, json:StringBuf }>();
+
+    public function new(cb:AgentCallbacks) this.cb = cb;
+
+    public function feed(data:String):Bool {
+        var o:Dynamic = try Json.parse(data) catch (e:Dynamic) {
+            fail("SSE parse: " + Std.string(e));
+            return false;
+        };
+        var idx:Int = o.index != null ? o.index : 0;
+        switch ((o.type : String)) {
+            case "message_start":
+                if (o.message != null) readUsage(o.message.usage);
+            case "content_block_start":
+                var blk:Dynamic = o.content_block;
+                if (blk != null && blk.type == "tool_use") {
+                    tools.set(idx, { id: blk.id, name: blk.name, json: new StringBuf() });
+                    cb.onToolStart(blk.id, blk.name);
+                }
+            case "content_block_delta":
+                var d:Dynamic = o.delta;
+                if (d == null) return true;
+                switch ((d.type : String)) {
+                    case "text_delta":
+                        var t:String = d.text;
+                        if (t != null && t.length > 0) cb.onChunk(t);
+                    case "input_json_delta":
+                        var t = tools.get(idx);
+                        if (t != null && d.partial_json != null) t.json.add(d.partial_json);
+                    default:
+                }
+            case "content_block_stop":
+                var t = tools.get(idx);
+                if (t != null) {
+                    var json = t.json.toString();
+                    cb.onToolStop(t.id, t.name, json.length > 0 ? json : "{}");
+                    tools.remove(idx);
+                }
+            case "message_delta":
+                readUsage(o.usage);
+                if (o.delta != null && o.delta.stop_reason != null) stopReason = o.delta.stop_reason;
+            case "message_stop":
+                cb.onStop(stopReason, usage);
+                return false;
+            case "error":
+                fail(Provider.errorMessage(data, data));
+                return false;
+            default:
+        }
+        return true;
+    }
+
+    public function finish():Void cb.onStop(stopReason, usage);
+
+    function readUsage(u:Dynamic) {
+        if (u == null) return;
+        if (u.input_tokens != null) usage.inTok = u.input_tokens;
+        if (u.output_tokens != null) usage.outTok = u.output_tokens;
+        if (u.cache_read_input_tokens != null) usage.cacheRead = u.cache_read_input_tokens;
+    }
+
+    function fail(msg:String) {
+        failed = true;
+        cb.onError(msg);
+    }
 }

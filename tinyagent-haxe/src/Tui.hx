@@ -43,7 +43,7 @@ class Tui {
     // Hardcoded status fields for step 1. Step 2+ will wire real values.
     public var cwd:String;
     public var agent:String  = "coder";
-    public var model:String  = "claude-opus-4-5";
+    public var model:String  = "gpt-6-luna";
     public var tokensUsed:Int   = 0;
     public var tokensBudget:Int = 1000000;
     public var activity:String = "idle";

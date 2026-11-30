@@ -41,6 +41,10 @@ import Session.Entries;
 import Tool.ToolResult;
 import Tool.ToolTest;
 import AgentLoop.AgentRunResult;
+import AgentLoop.AgentSink;
+import Provider.ModelSpec;
+import Provider.Providers;
+import Provider.MissingKey;
 
 // Shared mutable Bool behind a Mutex. Matches the Provider.MutableStopFlag
 // duck-typed shape (`function get():Bool`). We roll our own rather than
@@ -79,6 +83,8 @@ class Main {
     // with the input loop + every reader thread via the `session` static
     // below. null on the pre-log error paths (missing HOME, mkdir fail).
     static var session:SessionLog = null;
+    // The interactive agent's resolved provider + model.
+    static var spec:ModelSpec = null;
 
     static function main():Void {
         Sys.exit(mainImpl());
@@ -87,23 +93,30 @@ class Main {
     static function mainImpl():Int {
         var args = Sys.args();
 
-        // Step 2 headless mode.
+        // Step 5 headless mode: `--tool-test <name> <json-args>`. A pure
+        // tool harness — no provider config involved.
+        var tt = findToolTest(args);
+        if (tt != null) return ToolTest.run(tt.name, tt.jsonArgs);
+
+        // An unknown provider is a startup error; missing keys are not
+        // (they fail at the first request).
+        var bad = Providers.validate();
+        if (bad != null) {
+            Sys.stderr().writeString("tinyagent-haxe: " + bad + "\n");
+            return 2;
+        }
+        var agent = parseFlag(args, "--agent");
+        if (agent == null || agent == "") agent = "coder";
+        if (Providers.AGENTS.indexOf(agent) < 0) {
+            Sys.stderr().writeString("tinyagent-haxe: --agent must be explorer, planner or coder\n");
+            return 2;
+        }
+
         var dbg = parseFlag(args, "--debug-prompt");
         if (dbg != null) return runDebugPrompt(dbg);
 
-        // Step 3 headless mode.
         var stream = parseFlag(args, "--stream-prompt");
-        if (stream != null) return runStreamPrompt(stream);
-
-        // Step 6 headless mode: full agent loop with tool dispatch.
-        var agentPrompt = parseFlag(args, "--agent-prompt");
-        if (agentPrompt != null) return runAgentPrompt(agentPrompt);
-
-        // Step 5 headless mode: `--tool-test <name> <json-args>`.
-        // Unlike the other flags, this one takes TWO positional args; we
-        // parse it by hand rather than round-tripping through parseFlag.
-        var tt = findToolTest(args);
-        if (tt != null) return ToolTest.run(tt.name, tt.jsonArgs);
+        if (stream != null) return runStreamPrompt(stream, Providers.resolve(agent));
 
         // Step 4 resume flag. Value is either a ULID or the literal "last".
         var resume = parseFlag(args, "--resume");
@@ -119,10 +132,17 @@ class Main {
             resumeEntries = SessionLog.readAllEntries(resumeId);
         }
 
+        // Step 6 headless turn: full agent loop, optionally appended to a
+        // resumed session.
+        var prompt = parseFlag(args, "--prompt");
+        if (prompt != null) return runPrompt(prompt, Providers.resolve(agent), resumeId);
+
+        spec = Providers.resolve(agent);
+
         // Open the session log BEFORE the TUI takes over stdout, so any
         // error writing to ~/.tinyagent/sessions is printed plainly.
         try {
-            session = new SessionLog("coder", Provider.MODEL, resumeId);
+            session = new SessionLog(agent, spec.model, resumeId);
         } catch (e:Dynamic) {
             Sys.stderr().writeString("tinyagent-haxe: session log: " + Std.string(e) + "\n");
             return 1;
@@ -134,7 +154,7 @@ class Main {
         if (resumeId == null) {
             try {
                 var cwd = try Sys.getCwd() catch (_:Dynamic) ".";
-                session.append(Entries.sessionStart(session.id, cwd, "coder", Provider.MODEL));
+                session.append(Entries.sessionStart(session.id, cwd, agent, spec.model));
             } catch (e:Dynamic) {
                 Sys.stderr().writeString("tinyagent-haxe: session log write: " + Std.string(e) + "\n");
             }
@@ -142,6 +162,9 @@ class Main {
 
         // Default: interactive TUI (step 1 + streaming on Enter).
         var tui = new Tui();
+        tui.agent = agent;
+        tui.model = spec.model;
+        tui.tokensBudget = Providers.contextWindow();
         try {
             tui.enterRawMode();
             tui.welcome();
@@ -259,219 +282,152 @@ class Main {
         return null;
     }
 
-    // ---- Step 2: debug-prompt (unchanged) ---------------------------------
-
+    // ---- Step 2: --debug-prompt ------------------------------------------
+    //
+    // One non-streaming request (with tools) to the coder's resolved
+    // provider/model; raw response JSON to stderr. Exit 0 / 1 (transport or
+    // HTTP error) / 2 (missing key).
     static function runDebugPrompt(prompt:String):Int {
-        var key = Sys.getEnv("ANTHROPIC_API_KEY");
-        if (key == null || key == "") {
-            Sys.stderr().writeString("tinyagent-haxe: ANTHROPIC_API_KEY not set\n");
-            return 2;
-        }
-        // Open a session for this one-shot call. `--debug-prompt` is a
-        // headless mode, but SPEC still wants the JSONL artefact — it's
-        // how you grep across experiments later.
-        var log:SessionLog = null;
-        try { log = new SessionLog("coder", Provider.MODEL); } catch (_:Dynamic) {}
-        if (log != null) {
-            var cwd = try Sys.getCwd() catch (_:Dynamic) ".";
-            try {
-                log.append(Entries.sessionStart(log.id, cwd, "coder", Provider.MODEL));
-                log.append(Entries.userMessage(log.id + "-u1", "coder", prompt));
-            } catch (_:Dynamic) {}
-        }
+        var spec = Providers.resolve("coder");
+        var key = try Providers.apiKey(spec.wire) catch (e:MissingKey) return missingKey(e);
+        var log = openLog(spec, null, prompt);
         try {
-            var resp = Provider.debugPrompt(prompt, key);
-            Sys.stderr().writeString(resp);
-            Sys.stderr().writeString("\n");
-            if (log != null) {
-                // We don't parse the debug response body here — just record
-                // a stub assistant message. Step 5+ will structure this.
-                try { log.append(Entries.assistantMessage(log.id + "-a1", "coder", resp, false, 0, 0, 0, "end_turn")); } catch (_:Dynamic) {}
-                try { log.close(); } catch (_:Dynamic) {}
-            }
+            var tools = AgentLoop.toolsFor("coder");
+            var messages:Array<Dynamic> = [{ role: "user", content: [{ type: "text", text: prompt }] }];
+            var resp = Provider.complete(spec, key, AgentLoop.Prompts.render("coder", spec.model, tools), messages, tools);
+            Sys.stderr().writeString(resp + "\n");
+            closeLog(log, resp, "end_turn");
             return 0;
         } catch (e:Dynamic) {
             Sys.stderr().writeString("tinyagent-haxe: provider error: " + Std.string(e) + "\n");
-            if (log != null) {
-                try { log.append(Entries.assistantMessage(log.id + "-a1", "coder", "", false, 0, 0, 0, "error")); } catch (_:Dynamic) {}
-                try { log.close(); } catch (_:Dynamic) {}
-            }
+            closeLog(log, "", "error");
             return 1;
         }
     }
 
-    // ---- Step 3: stream-prompt (headless streaming) ----------------------
+    // ---- Step 3: --stream-prompt -----------------------------------------
     //
-    // Behaviour per task brief:
-    //   - stdout: `[user] <prompt>\n`
-    //   - stdout: each text_delta, flushed immediately
-    //   - on message_stop: stdout `\n`; stderr `[usage] input=<n> output=<m>\n`;
-    //     exit 0.
-    //   - errors: stderr + exit 1.
-    //   - missing key: stderr + exit 2.
-    //
-    // Single-threaded on this path: the "streaming reader thread" pattern
-    // only earns its keep once we also have a TUI input thread polling
-    // for Esc. The headless flag runs on the main thread.
-    static function runStreamPrompt(prompt:String):Int {
-        var key = Sys.getEnv("ANTHROPIC_API_KEY");
-        if (key == null || key == "") {
-            Sys.stderr().writeString("tinyagent-haxe: ANTHROPIC_API_KEY not set\n");
-            return 2;
-        }
-
-        // Session log for this one-shot stream. Same shape as the TUI
-        // path — session_start, user message, assistant message on stop.
-        var log:SessionLog = null;
-        try { log = new SessionLog("coder", Provider.MODEL); } catch (_:Dynamic) {}
-        if (log != null) {
-            var cwd = try Sys.getCwd() catch (_:Dynamic) ".";
-            try {
-                log.append(Entries.sessionStart(log.id, cwd, "coder", Provider.MODEL));
-                log.append(Entries.userMessage(log.id + "-u1", "coder", prompt));
-            } catch (_:Dynamic) {}
-        }
+    // stdout: `[user] <prompt>`, then text deltas as they arrive. stderr:
+    // `[usage] input=<n> output=<m>`. No tools, no system prompt.
+    static function runStreamPrompt(prompt:String, spec:ModelSpec):Int {
+        var key = try Providers.apiKey(spec.wire) catch (e:MissingKey) return missingKey(e);
+        var log = openLog(spec, null, prompt);
 
         Sys.stdout().writeString("[user] " + prompt + "\n");
         Sys.stdout().flush();
 
-        var stopFlag = new MutableStopFlag();
-        var handle   = new ProcessHandle();
-        var failed   = false;
-        var inTok    = 0;
-        var outTok   = 0;
-        // Accumulate the streamed assistant reply so we can log it as a
-        // single message entry on completion.
-        var assistantBuf = new StringBuf();
-
-        Provider.streamPrompt(prompt, key, {
-            onChunk: function(text:String) {
-                assistantBuf.add(text);
-                Sys.stdout().writeString(text);
+        var failed = false;
+        var usage:Provider.Usage = { inTok: 0, outTok: 0, cacheRead: 0 };
+        var stopReason = "end_turn";
+        var text = new StringBuf();
+        var messages:Array<Dynamic> = [{ role: "user", content: [{ type: "text", text: prompt }] }];
+        Provider.stream(spec, key, null, messages, [], {
+            onChunk: function(t) {
+                text.add(t);
+                Sys.stdout().writeString(t);
                 Sys.stdout().flush();
             },
-            onStop: function(iT:Int, oT:Int) {
-                inTok = iT; outTok = oT;
-            },
-            onError: function(msg:String) {
+            onToolStart: function(_, _) {},
+            onToolStop: function(_, _, _) {},
+            onStop: function(sr, u) { stopReason = sr; usage = u; },
+            onError: function(msg) {
                 failed = true;
                 Sys.stderr().writeString("tinyagent-haxe: " + msg + "\n");
             }
-        }, stopFlag, function(p:Process) { handle.set(p); });
-
-        handle.clear();
+        }, new MutableStopFlag(), function(_) {});
 
         if (failed) {
-            if (log != null) {
-                try { log.append(Entries.assistantMessage(log.id + "-a1", "coder", assistantBuf.toString(), false, 0, 0, 0, "error")); } catch (_:Dynamic) {}
-                try { log.close(); } catch (_:Dynamic) {}
-            }
+            closeLog(log, text.toString(), "error");
             return 1;
         }
-
         Sys.stdout().writeString("\n");
         Sys.stdout().flush();
-        Sys.stderr().writeString("[usage] input=" + inTok + " output=" + outTok + "\n");
-
+        Sys.stderr().writeString("[usage] input=" + usage.inTok + " output=" + usage.outTok + "\n");
         if (log != null) {
             try {
-                log.append(Entries.assistantMessage(
-                    log.id + "-a1", "coder", assistantBuf.toString(),
-                    true, inTok, outTok, 0, "end_turn"));
-                log.recordUsage(inTok, outTok, 0);
+                log.append(Entries.assistantMessage(log.id + "-a1", spec.agent, text.toString(),
+                    true, usage.inTok, usage.outTok, usage.cacheRead, stopReason));
+                log.recordUsage(usage.inTok, usage.outTok, usage.cacheRead);
             } catch (_:Dynamic) {}
-            try { log.close(); } catch (_:Dynamic) {}
+            try log.close() catch (_:Dynamic) {}
         }
         return 0;
     }
 
-    // ---- Step 6: agent-prompt (headless full loop) -----------------------
+    // ---- Step 6: --prompt (headless turn) --------------------------------
     //
-    // Per task brief:
-    //   - stdout: assistant text (each text_delta, flushed immediately);
-    //     trailing newline on clean stop.
-    //   - stderr: `[tool] <name>` per tool call + final `[usage] input=N
-    //     output=M turns=K tool_calls=T`.
-    //   - exit 0 on end_turn; 1 on error; 2 on missing ANTHROPIC_API_KEY.
-    //
-    // Single-threaded on this path — no input thread, no Esc. We still
-    // build the MutableStopFlag / ProcessHandle pair so AgentLoop.run's
-    // signature matches the TUI path.
-    static function runAgentPrompt(prompt:String):Int {
-        var key = Sys.getEnv("ANTHROPIC_API_KEY");
-        if (key == null || key == "") {
-            Sys.stderr().writeString("tinyagent-haxe: ANTHROPIC_API_KEY not set\n");
-            return 2;
-        }
+    // One user turn through the full agent loop. stdout: assistant text;
+    // stderr: tool markers, `[usage] …`, and `session: <path>`. Exit 0 on
+    // end_turn, 1 otherwise (provider/transport error, cancel, caps), 2 on
+    // missing key. With --resume the turn is appended to that session —
+    // whichever provider produced it.
+    static function runPrompt(prompt:String, spec:ModelSpec, resumeId:Null<String>):Int {
+        var log = openLog(spec, resumeId, prompt);
+        if (log != null) Sys.stderr().writeString("session: " + log.path + "\n");
 
-        // Session log: same shape as stream-prompt but we record the
-        // initial user message here (AgentLoop doesn't — it assumes the
-        // caller already did so the record survives a mid-stream crash).
-        var log:SessionLog = null;
-        try { log = new SessionLog("coder", Provider.MODEL); } catch (_:Dynamic) {}
-        if (log != null) {
-            var cwd = try Sys.getCwd() catch (_:Dynamic) ".";
-            try {
-                log.append(Entries.sessionStart(log.id, cwd, "coder", Provider.MODEL));
-                log.append(Entries.userMessage(log.id + "-u1", "coder", prompt));
-            } catch (_:Dynamic) {}
-        }
-
-        var stopFlag = new MutableStopFlag();
-        var handle   = new ProcessHandle();
-
-        var result = AgentLoop.run(prompt, key, log, "coder",
-            {
-                onText: function(text:String) {
+        var result:AgentRunResult;
+        try {
+            result = AgentLoop.run(spec, prompt, log, {
+                onText: function(text) {
                     Sys.stdout().writeString(text);
                     Sys.stdout().flush();
                 },
-                onToolNotice: function(name:String, input:String) {
-                    // Summarise long inputs: cap at 160 chars so a 50-
-                    // line bash command doesn't spray stderr. The full
-                    // input is in the JSONL.
-                    var summary = input;
-                    if (summary.length > 160) summary = summary.substr(0, 157) + "...";
-                    Sys.stderr().writeString("[tool] " + name + " " + summary + "\n");
+                onToolNotice: function(name, input) {
+                    Sys.stdout().writeString("\n  ⊙ " + name + "(" + clip(input, 160) + ")\n");
+                    Sys.stdout().flush();
                 },
-                onToolResult: function(name:String, tr:ToolResult) {
-                    // Tool results aren't echoed to stdout by default —
-                    // the assistant's follow-up text is what the user
-                    // should see. We write a short marker to stderr so
-                    // `2>` logs show success / failure.
-                    var tag = tr.isError ? "error" : "ok";
-                    Sys.stderr().writeString("[tool] " + name + " -> " + tag + " (" + tr.content.length + " bytes)\n");
+                onToolResult: function(name, tr) {
+                    Sys.stdout().writeString("  → " + (tr.isError ? "error: " + clip(tr.content, 160) : tr.content.length + " bytes") + "\n");
+                    Sys.stdout().flush();
                 },
-                onTurnStart: function(turnIndex:Int) {},
-                onTurnEnd:   function(turnIndex:Int, stopReason:String) {},
-                onError:     function(msg:String) {
-                    Sys.stderr().writeString("tinyagent-haxe: " + msg + "\n");
-                }
-            },
-            stopFlag, handle
-        );
-
-        handle.clear();
+                onTurnStart: function(_) {},
+                onTurnEnd: function(_, _) {},
+                onError: function(msg) Sys.stderr().writeString("tinyagent-haxe: " + msg + "\n")
+            }, new MutableStopFlag(), new ProcessHandle());
+        } catch (e:MissingKey) {
+            if (log != null) try log.close() catch (_:Dynamic) {}
+            return missingKey(e);
+        }
 
         Sys.stdout().writeString("\n");
         Sys.stdout().flush();
-        Sys.stderr().writeString(
-            "[usage] input=" + result.tokensIn +
-            " output=" + result.tokensOut +
-            " turns=" + result.turns +
-            " tool_calls=" + result.toolCalls + "\n"
-        );
+        Sys.stderr().writeString("[usage] input=" + result.tokensIn + " output=" + result.tokensOut
+            + " turns=" + result.turns + " tool_calls=" + result.toolCalls
+            + " stop=" + result.stopReason + "\n");
+        if (log != null) try log.close() catch (_:Dynamic) {}
+        return result.stopReason == "end_turn" ? 0 : 1;
+    }
 
-        if (log != null) {
-            try { log.close(); } catch (_:Dynamic) {}
-        }
+    // Opens (or resumes) a session and records the user message. Logging is
+    // best-effort for the headless modes: null when the log can't be opened.
+    static function openLog(spec:ModelSpec, resumeId:Null<String>, prompt:String):Null<SessionLog> {
+        var log = try new SessionLog(spec.agent, spec.model, resumeId) catch (_:Dynamic) null;
+        if (log == null) return null;
+        try {
+            if (resumeId == null) {
+                var cwd = try Sys.getCwd() catch (_:Dynamic) ".";
+                log.append(Entries.sessionStart(log.id, cwd, spec.agent, spec.model));
+            }
+            log.setLastAgentModel(spec.agent, spec.model);
+            log.append(Entries.userMessage(log.id + "-u" + Std.int(Sys.time()), spec.agent, prompt));
+        } catch (_:Dynamic) {}
+        return log;
+    }
 
-        // Exit code policy: end_turn / max_turns → 0 (max_turns is a
-        // soft cap, not a crash); error → 1; cancelled → 0 (user intent).
-        switch (result.stopReason) {
-            case "error": return 1;
-            default: return 0;
-        }
+    static function closeLog(log:Null<SessionLog>, text:String, stopReason:String):Void {
+        if (log == null) return;
+        try log.append(Entries.assistantMessage(log.id + "-a1", log.meta.lastAgent, text, false, 0, 0, 0, stopReason)) catch (_:Dynamic) {}
+        try log.close() catch (_:Dynamic) {}
+    }
+
+    static function missingKey(e:MissingKey):Int {
+        Sys.stderr().writeString("tinyagent-haxe: " + e.variable + " not set\n");
+        return 2;
+    }
+
+    static function clip(s:String, n:Int):String {
+        s = StringTools.replace(s, "\n", " ");
+        return s.length > n ? s.substr(0, n - 3) + "..." : s;
     }
 
     // ---- Interactive loop -------------------------------------------------
@@ -514,7 +470,7 @@ class Main {
                     // partial / missing).
                     if (session != null) {
                         try {
-                            session.append(Entries.userMessage(session.id + "-u" + (++userSeq), "coder", text));
+                            session.append(Entries.userMessage(session.id + "-u" + (++userSeq) + "-" + Std.int(Sys.time()), spec.agent, text));
                         } catch (_:Dynamic) {}
                     }
 
@@ -573,14 +529,6 @@ class Main {
     // own counter; the TUI path no longer needs asstSeq to agree, so
     // we only use it for the error-path fallback below.
     static function startStream(tui:Tui, prompt:String):Void {
-        var key = Sys.getEnv("ANTHROPIC_API_KEY");
-        if (key == null || key == "") {
-            tui.emitLine("[error] ANTHROPIC_API_KEY not set");
-            tui.setActivity("idle");
-            tui.drawFooter();
-            return;
-        }
-
         var stopFlag = new MutableStopFlag();
         var handle   = new ProcessHandle();
         activeStream = stopFlag;
@@ -589,7 +537,7 @@ class Main {
         Thread.create(function() {
             var result:AgentRunResult = null;
             try {
-                result = AgentLoop.run(prompt, key, session, "coder",
+                result = AgentLoop.run(spec, prompt, session,
                     {
                         onText: function(text:String) {
                             tui.appendChunk(text);
@@ -632,6 +580,8 @@ class Main {
                         + " turns=" + result.turns
                         + " tool_calls=" + result.toolCalls);
                 }
+            } catch (e:MissingKey) {
+                tui.emitLine("[error] " + e.variable + " not set");
             } catch (e:Dynamic) {
                 try { tui.endStream(); } catch (_:Dynamic) {}
                 try { tui.emitLine("[error] reader thread: " + Std.string(e)); } catch (_:Dynamic) {}
@@ -643,7 +593,7 @@ class Main {
                     try {
                         var id = session.id + "-a" + (++asstSeq) + "e";
                         session.append(Entries.assistantMessage(
-                            id, "coder", "", false, 0, 0, 0, "error"));
+                            id, spec.agent, "", false, 0, 0, 0, "error"));
                     } catch (_:Dynamic) {}
                 }
             }

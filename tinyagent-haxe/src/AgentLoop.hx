@@ -1,429 +1,306 @@
 // Step 6 — Agent loop.
 //
-// SPEC §Agent step: stream → on tool_use blocks → execute tools → build
-// next turn with tool_result user message → re-POST → repeat until
-// stop_reason=end_turn. Bounded at 10 turn-pairs.
+// SPEC §Agent step: build request → stream → on tool_use execute tools,
+// append tool_result entries → re-request → repeat until the provider stops
+// for any reason other than tool_use.
 //
-// This file is the glue between:
-//   - Provider.streamAgent (SSE parser that emits text + tool_use events)
-//   - Registry (tool dispatch)
-//   - SessionLog (JSONL append of assistant/tool_use/tool_result entries)
-//   - the TUI / stdout sink (text rendering, per-tool inline notices)
+// The conversation sent to the provider is rebuilt from the session JSONL
+// (History.fromEntries), which stores provider-neutral Anthropic-shaped
+// blocks. Provider.requestBody converts to the active wire format, so the
+// same loop drives both `openai` and `anthropic`, and `--resume` can switch
+// provider between turns.
 //
-// Concurrency: runs on the same reader-thread pattern as step 3's
-// streamPrompt. The caller hands us a pre-constructed StopFlag + the
-// ProcessHandle we should populate; we call streamAgent N times
-// sequentially (NOT concurrently), so only one curl child is live at
-// any moment. Esc cancellation: stopFlag is shared across turns, so
-// cancelling mid-turn aborts the loop cleanly.
-//
-// Why a separate file from Main.hx: keeps the loop + message-building
-// logic unit-testable (no TUI state), and makes the --agent-prompt
-// headless path and the TUI path share code.
-//
-// APIs this file depends on that a real `haxe build.hxml` would need
-// to validate:
-//   - `haxe.Json.stringify` / `.parse` round-trip through
-//     `sys.io.Process` stdin via curl. Used extensively — same
-//     assumption Provider.hx step 2/3 already rest on.
-//   - Structural typing of the `messages` array handed to
-//     Provider.streamAgent. We build each message as a Dynamic
-//     anon object. Field-order → JSON-key-order on hxcpp: same
-//     assumption Session.hx step 4 relies on.
-//   - `Reflect.setField` on a Dynamic anon object to tack on
-//     optional fields (`usage`, `stop_reason`). Verified idiom in
-//     Session.hx Entries builder.
+// Glue between Provider.stream (SSE → callbacks), Registry (tool dispatch),
+// SessionLog (JSONL) and a sink (stdout in headless mode, Tui otherwise).
 
 import haxe.Json;
 import sys.io.Process;
+import Provider.ModelSpec;
+import Provider.Providers;
+import Provider.Usage;
 import Session.SessionLog;
 import Session.Entries;
-import Session.Time;
+import Session.Clock;
+import Session.Git;
 import Tool.ToolResult;
 import Tool.Registry;
 
-// Callbacks the loop invokes as events unfold. `onText` fires for every
-// text_delta, `onToolNotice` for `[tool] <name>` inline markers (stderr
-// in headless mode; scrollback in the TUI), `onTurnStart` / `onTurnEnd`
-// for per-turn bookkeeping (token counters, activity line). `onDone`
-// fires once the loop terminates (normally, max-turn, cancelled, or
-// errored) with cumulative usage.
 typedef AgentSink = {
-    var onText       : (text:String) -> Void;              // text_delta chunk
-    var onToolNotice : (name:String, input:String) -> Void; // "[tool] <name> <input-summary>"
-    var onToolResult : (name:String, result:ToolResult) -> Void; // after execution
-    var onTurnStart  : (turnIndex:Int) -> Void;            // turn starts (0-based)
+    var onText       : (text:String) -> Void;
+    var onToolNotice : (name:String, input:String) -> Void;
+    var onToolResult : (name:String, result:ToolResult) -> Void;
+    var onTurnStart  : (turnIndex:Int) -> Void;
     var onTurnEnd    : (turnIndex:Int, stopReason:String) -> Void;
-    var onError      : (msg:String) -> Void;               // provider / parse / tool-dispatch
+    var onError      : (msg:String) -> Void;
 };
 
-// Result shape the loop returns to the caller. stopReason is the final
-// provider-reported reason (end_turn on clean finish, cancelled on
-// user Esc, error on transport fail, max_turns on the safety cap).
 typedef AgentRunResult = {
-    var stopReason : String;  // end_turn | cancelled | error | max_turns
-    var turns      : Int;     // number of turn-pairs run
-    var toolCalls  : Int;     // total tool calls executed
-    var tokensIn   : Int;     // cumulative input tokens
-    var tokensOut  : Int;     // cumulative output tokens
-    var assistantText : String; // concatenated final assistant text (what to show)
+    var stopReason : String;  // end_turn | max_tokens | cancelled | error | max_turns
+    var turns      : Int;
+    var toolCalls  : Int;
+    var tokensIn   : Int;
+    var tokensOut  : Int;
+    var assistantText : String;
 };
+
+typedef ToolCall = { id:String, name:String, input:Dynamic };
 
 class AgentLoop {
-    // SPEC §Agent step "Max 10 turn-pairs." A turn-pair is one
-    // assistant-message + (optional) tool batch + follow-up user message.
-    // We increment the counter after each assistant-message-with-tool_use
-    // dispatch; stop_reason=end_turn exits the loop without consuming a
-    // turn.
-    public static inline var MAX_TURNS = 10;
+    // Safety cap on provider round-trips within one user turn.
+    public static inline var MAX_TURNS = 50;
 
-    // System prompt — placeholder for step 6. SPEC has a template
-    // system under prompts/*.md that step 8 renders with substitutions;
-    // step 6 uses a minimal inline string so the verification target
-    // ("create a file hello.txt with contents 'hi'") lands.
-    //
-    // Kept intentionally terse: the real coder.md lives at
-    // ../prompts/coder.md and gets embedded in step 7+.
-    public static inline var SYSTEM_PROMPT =
-        "You are the coder agent for tinyagent. You have access to tools " +
-        "for reading, writing, searching, and running shell commands. " +
-        "When the user asks you to do something, call the appropriate " +
-        "tool(s), verify the result, and report concisely. Prefer small " +
-        "diffs. No comments unless asked.";
-
-    // Entry point. Runs the full loop to terminal state. Blocks the
-    // calling thread until done.
-    //
-    // Params:
-    //   userPrompt  — the initial user turn's text.
-    //   apiKey      — ANTHROPIC_API_KEY.
-    //   session     — optional JSONL log. null to skip JSONL writes.
-    //   sessionIdForEntries — prefix for entry ids (e.g. "<ulid>-t1-");
-    //                          caller generates a unique turn suffix.
-    //   sink        — event callbacks (see AgentSink).
-    //   stopFlag    — shared with the input thread for Esc cancellation.
-    //   handle      — shared curl process handle (kill() on Esc).
+    // Runs one user turn to a terminal state. The caller has already
+    // appended the user message to `session`; with no session the prompt
+    // alone is sent. Throws Provider.MissingKey before any request if the
+    // agent's provider key is unset.
     public static function run(
+        spec       : ModelSpec,
         userPrompt : String,
-        apiKey     : String,
         session    : SessionLog,
-        agent      : String,
         sink       : AgentSink,
         stopFlag   : { function get():Bool; },
         handle     : { function set(p:Process):Void; function clear():Void; }
     ):AgentRunResult {
-        // Build the initial messages list. SPEC §Safe buffer (step 8)
-        // describes the shape [system_prompt, task_snapshot, safe_buffer,
-        // history_manifest]. Step 6 is simpler — just a single user
-        // message to start; system prompt goes in the top-level `system`
-        // field per Anthropic's API, not as a role.
-        var messages:Array<Dynamic> = [];
-        messages.push({
-            role: "user",
-            content: [ { type: "text", text: userPrompt } ]
-        });
+        var key = Providers.apiKey(spec.wire);
+        var agent = spec.agent;
+        var tools = toolsFor(agent);
+        var system = Prompts.render(agent, spec.model, tools);
 
-        var tools = toolsForRequest();
+        var messages = session != null
+            ? History.fromEntries(SessionLog.readAllEntries(session.id), agent)
+            : [];
+        if (messages.length == 0) messages.push({ role: "user", content: [{ type: "text", text: userPrompt }] });
 
         var result:AgentRunResult = {
-            stopReason: "end_turn",
-            turns: 0,
-            toolCalls: 0,
-            tokensIn: 0,
-            tokensOut: 0,
-            assistantText: ""
+            stopReason: "end_turn", turns: 0, toolCalls: 0,
+            tokensIn: 0, tokensOut: 0, assistantText: ""
         };
-
-        var userSeq = 1;   // already wrote user turn 1 above (caller does it too via Main.hx)
-        var asstSeq = 0;
-        var toolSeq = 0;
-
-        // Accumulates all assistant *text* produced across turns —
-        // what we show back to the caller as the "final answer". Tool
-        // calls are side-effects; the user cares about the text in
-        // between + after them.
         var allText = new StringBuf();
+        inline function nextId(kind:String) return session.id + "-" + kind + EntrySeq.next();
 
         var turn = 0;
-        while (turn < MAX_TURNS) {
+        while (true) {
+            if (turn >= MAX_TURNS) {
+                result.stopReason = "max_turns";
+                break;
+            }
             if (stopFlag.get()) {
                 result.stopReason = "cancelled";
                 break;
             }
             sink.onTurnStart(turn);
 
-            // Per-turn accumulators. We rebuild the assistant content
-            // array from the stream events so we can push it back as
-            // the provider-mandated "assistant" message in the next
-            // turn's request (tool_use blocks must be echoed verbatim).
             var turnText = new StringBuf();
-            var turnToolUses:Array<Dynamic> = [];  // {type:"tool_use",id,name,input}
-            var turnErrored:Bool = false;
-            var turnStopReason:String = null;
-            var turnInTok  = 0;
-            var turnOutTok = 0;
+            var calls:Array<ToolCall> = [];
+            var errored = false;
+            var stopReason:String = null;
+            var usage:Usage = { inTok: 0, outTok: 0, cacheRead: 0 };
 
-            // Per-turn tool-call capture: onToolStop fires once per
-            // completed tool_use block. We push a record here and
-            // dispatch after the stream terminates (stop_reason=tool_use)
-            // rather than inline, so we don't race the SSE reader.
-            Provider.streamAgent(
-                messages,
-                tools,
-                SYSTEM_PROMPT,
-                apiKey,
-                {
-                    onChunk: function(text:String) {
-                        turnText.add(text);
-                        allText.add(text);
-                        sink.onText(text);
-                    },
-                    onToolStart: function(callId:String, name:String, index:Int) {
-                        // Nothing to do here — we wait for the full
-                        // input on onToolStop. We COULD render an
-                        // early "[tool] <name> (preparing)" marker,
-                        // but partial JSON isn't useful to show.
-                    },
-                    onToolStop: function(callId:String, name:String, index:Int, inputJson:String) {
-                        // Parse the accumulated input JSON. Store
-                        // both the raw string (for JSONL / next
-                        // request) and a parsed Dynamic (for
-                        // Tool.run). Defensive: a malformed input
-                        // is recorded but tool dispatch will fail.
-                        var parsed:Dynamic = null;
-                        try { parsed = Json.parse(inputJson); }
-                        catch (_:Dynamic) { parsed = {}; }
-                        turnToolUses.push({
-                            type: "tool_use",
-                            id:   callId,
-                            name: name,
-                            input: parsed
-                        });
-                        sink.onToolNotice(name, inputJson);
-                    },
-                    onStop: function(stopReason:String, inTok:Int, outTok:Int) {
-                        turnStopReason = stopReason;
-                        turnInTok  = inTok;
-                        turnOutTok = outTok;
-                    },
-                    onError: function(msg:String) {
-                        turnErrored = true;
-                        sink.onError(msg);
-                    }
+            Provider.stream(spec, key, system, messages, tools, {
+                onChunk: function(text) {
+                    turnText.add(text);
+                    allText.add(text);
+                    sink.onText(text);
                 },
-                stopFlag,
-                function(p:Process) { handle.set(p); }
-            );
+                onToolStart: function(_, _) {},
+                onToolStop: function(callId, name, inputJson) {
+                    var parsed:Dynamic = try Json.parse(inputJson) catch (_:Dynamic) {};
+                    calls.push({ id: callId, name: name, input: parsed });
+                    sink.onToolNotice(name, inputJson);
+                },
+                onStop: function(sr, u) {
+                    stopReason = sr;
+                    usage = u;
+                },
+                onError: function(msg) {
+                    errored = true;
+                    sink.onError(msg);
+                }
+            }, stopFlag, function(p) handle.set(p));
             handle.clear();
 
-            result.tokensIn  += turnInTok;
-            result.tokensOut += turnOutTok;
+            result.tokensIn += usage.inTok;
+            result.tokensOut += usage.outTok;
 
-            // Stream aborted (Esc) or errored out → bail.
-            if (stopFlag.get()) {
-                result.stopReason = "cancelled";
-                // Still persist the partial assistant text we captured
-                // before the break.
-                if (session != null) {
-                    try {
-                        session.append(Entries.assistantMessage(
-                            session.id + "-a" + (++asstSeq), agent,
-                            turnText.toString(), false, 0, 0, 0, "cancelled"
-                        ));
-                    } catch (_:Dynamic) {}
+            var cancelled = stopFlag.get();
+            if (cancelled || errored || stopReason == null) {
+                // Persist partial text only; dangling tool calls are dropped
+                // so the log never holds a tool_use without its result.
+                var reason = cancelled ? "cancelled" : "error";
+                if (session != null && turnText.length > 0) {
+                    try session.append(Entries.assistantMessage(nextId("a"), agent, turnText.toString(), false, 0, 0, 0, reason))
+                    catch (_:Dynamic) {}
                 }
-                break;
-            }
-            if (turnErrored) {
-                result.stopReason = "error";
-                if (session != null) {
-                    try {
-                        session.append(Entries.assistantMessage(
-                            session.id + "-a" + (++asstSeq), agent,
-                            turnText.toString(), false, 0, 0, 0, "error"
-                        ));
-                    } catch (_:Dynamic) {}
-                }
+                result.stopReason = reason;
                 break;
             }
 
-            // Build the assistant message entry for JSONL + the
-            // messages array (the provider wants the full content
-            // list echoed back next turn).
-            var assistantContent:Array<Dynamic> = [];
-            if (turnText.length > 0) {
-                assistantContent.push({ type: "text", text: turnText.toString() });
-            }
-            for (tu in turnToolUses) {
-                assistantContent.push({
-                    type: "tool_use",
-                    id:    tu.id,
-                    name:  tu.name,
-                    input: tu.input
-                });
-            }
+            var content:Array<Dynamic> = [];
+            if (turnText.length > 0) content.push({ type: "text", text: turnText.toString() });
+            for (c in calls) content.push({ type: "tool_use", id: c.id, name: c.name, input: c.input });
 
-            // JSONL: one "assistant" message entry with the content
-            // array (text blocks + tool_use blocks). We use a
-            // specialised writer because Entries.assistantMessage from
-            // step 4 assumes a text-only content list.
             if (session != null) {
                 try {
-                    session.append(assistantMessageWithBlocks(
-                        session.id + "-a" + (++asstSeq), agent,
-                        assistantContent,
-                        turnInTok, turnOutTok, turnStopReason
-                    ));
-                    session.recordUsage(turnInTok, turnOutTok, 0);
+                    session.append({
+                        type: "message", id: nextId("a"), ts: Clock.nowIso(),
+                        role: "assistant", agent: agent, content: content,
+                        usage: { "in": usage.inTok, out: usage.outTok, cache_read: usage.cacheRead },
+                        stop_reason: stopReason
+                    });
+                    session.recordUsage(usage.inTok, usage.outTok, usage.cacheRead);
                 } catch (_:Dynamic) {}
             }
+            if (content.length > 0) messages.push({ role: "assistant", content: content });
 
-            // Append to provider-conversation for the next request.
-            messages.push({ role: "assistant", content: assistantContent });
-
-            // Terminal stop? Break before any tool dispatch. SPEC
-            // §Agent step: on stop_reason=end_turn, return control.
-            if (turnStopReason != "tool_use" || turnToolUses.length == 0) {
-                sink.onTurnEnd(turn, turnStopReason);
-                result.stopReason = (turnStopReason != null) ? turnStopReason : "end_turn";
+            if (stopReason != "tool_use" || calls.length == 0) {
+                sink.onTurnEnd(turn, stopReason);
+                result.stopReason = stopReason;
                 break;
             }
 
-            // Dispatch all tool calls from this turn. Each tool's
-            // output becomes one tool_result content block in a
-            // single follow-up user message (Anthropic requires all
-            // tool_use blocks from the prior assistant turn to have
-            // matching tool_result blocks before the next assistant
-            // turn).
-            var toolResults:Array<Dynamic> = [];
-            for (tu in turnToolUses) {
-                if (stopFlag.get()) break;
-
-                var tool = Registry.get(tu.name);
-                var tr:ToolResult;
-                if (tool == null) {
-                    tr = {
-                        content: "unknown tool: " + tu.name,
-                        isError: true,
-                        truncated: false,
-                        originalBytes: 0
-                    };
-                } else {
-                    try {
-                        tr = tool.run(tu.input);
-                    } catch (e:Dynamic) {
-                        tr = {
-                            content: "tool threw: " + Std.string(e),
-                            isError: true,
-                            truncated: false,
-                            originalBytes: 0
-                        };
-                    }
-                }
+            // Every tool_use gets a tool_result, even if cancelled mid-batch,
+            // so the history stays valid for both wire formats.
+            var results:Array<Dynamic> = [];
+            for (c in calls) {
+                var tr = stopFlag.get() ? fail("cancelled before execution") : execute(c);
                 result.toolCalls++;
-                sink.onToolResult(tu.name, tr);
-
-                // JSONL: two entries per call — one tool_use, one
-                // tool_result. SPEC's JSONL shape has them as separate
-                // lines, not nested inside the assistant message.
+                sink.onToolResult(c.name, tr);
                 if (session != null) {
-                    var toolUseId = session.id + "-tu" + (++toolSeq);
                     try {
                         session.append({
-                            type:   "tool_use",
-                            id:     toolUseId,
-                            ts:     Time.nowIso(),
-                            call_id: tu.id,
-                            name:   tu.name,
-                            input:  tu.input
+                            type: "tool_use", id: nextId("tu"), ts: Clock.nowIso(),
+                            call_id: c.id, name: c.name, input: c.input
                         });
-                    } catch (_:Dynamic) {}
-                    try {
                         session.append({
-                            type:   "tool_result",
-                            id:     session.id + "-tr" + toolSeq,
-                            ts:     Time.nowIso(),
-                            call_id:        tu.id,
-                            is_error:       tr.isError,
-                            content:        tr.content,
-                            truncated:      tr.truncated,
-                            original_bytes: tr.originalBytes
+                            type: "tool_result", id: nextId("tr"), ts: Clock.nowIso(),
+                            call_id: c.id, is_error: tr.isError, content: tr.content,
+                            truncated: tr.truncated, original_bytes: tr.originalBytes
                         });
                     } catch (_:Dynamic) {}
                 }
-
-                // Tool-result content block for the next request.
-                toolResults.push({
-                    type:         "tool_result",
-                    tool_use_id:  tu.id,
-                    content:      tr.content,
-                    is_error:     tr.isError
-                });
+                results.push({ type: "tool_result", tool_use_id: c.id, content: tr.content, is_error: tr.isError });
             }
+            messages.push({ role: "user", content: results });
 
-            // Even if cancelled mid-dispatch, push any results we
-            // collected so the provider-conversation stays coherent
-            // if the user decides to resume (step 4 machinery).
-            if (toolResults.length > 0) {
-                messages.push({ role: "user", content: toolResults });
-                userSeq++;
-            }
-
-            sink.onTurnEnd(turn, turnStopReason);
+            sink.onTurnEnd(turn, stopReason);
             turn++;
             result.turns = turn;
-
-            if (stopFlag.get()) {
-                result.stopReason = "cancelled";
-                break;
-            }
-        }
-
-        // MAX_TURNS hit without a clean end_turn → flag it. Caller
-        // decides whether to error or warn; we just report.
-        if (turn >= MAX_TURNS && result.stopReason == "end_turn") {
-            result.stopReason = "max_turns";
         }
 
         result.assistantText = allText.toString();
         return result;
     }
 
-    // Build the `tools` array the provider wants. Anthropic's shape:
-    //   [ { name, description, input_schema }, ... ]
-    // Our Tool spec stores inputSchema as a Dynamic tree — we map
-    // camelCase → snake_case on the wire.
-    public static function toolsForRequest():Array<Dynamic> {
+    static function execute(c:ToolCall):ToolResult {
+        var tool = Registry.get(c.name);
+        if (tool == null) return fail("unknown tool: " + c.name);
+        return try tool.run(c.input) catch (e:Dynamic) fail("tool threw: " + Std.string(e));
+    }
+
+    static function fail(msg:String):ToolResult
+        return { content: msg, isError: true, truncated: false, originalBytes: 0 };
+
+    // SPEC §Agents toolsets, restricted to the tools this track implements
+    // (read_history / task_* / delegate arrive in steps 7–8).
+    public static function toolNames(agent:String):Array<String> {
+        return switch (agent) {
+            case "explorer": ["bash", "grep", "read"];
+            case "planner": ["grep", "read"];
+            default: ["bash", "grep", "read", "write"];
+        };
+    }
+
+    // Neutral (Anthropic) tool shape; Provider converts for openai.
+    public static function toolsFor(agent:String):Array<Dynamic> {
         var out:Array<Dynamic> = [];
-        for (name in Registry.names()) {
+        for (name in toolNames(agent)) {
             var t = Registry.get(name);
-            if (t == null) continue;
-            out.push({
-                name:         t.name,
-                description:  t.description,
-                input_schema: t.inputSchema
-            });
+            if (t != null) out.push({ name: t.name, description: t.description, input_schema: t.inputSchema });
         }
         return out;
     }
+}
 
-    // Special assistant-message entry builder: supports content arrays
-    // that mix text + tool_use blocks. Entries.assistantMessage (step 4)
-    // only handles text-only content; we can't extend it without
-    // changing the step-4 shape, so we inline the shape here.
-    static function assistantMessageWithBlocks(
-        id:String, agent:String, content:Array<Dynamic>,
-        inTok:Int, outTok:Int, stopReason:String
-    ):Dynamic {
-        return {
-            type:    "message",
-            id:      id,
-            ts:      Time.nowIso(),
-            role:    "assistant",
-            agent:   agent,
-            content: content,
-            usage:   { "in": inTok, out: outTok, cache_read: 0 },
-            stop_reason: (stopReason != null) ? stopReason : "end_turn"
-        };
+// Entry ids within a session only need to be unique; a counter seeded from
+// the clock keeps ids from colliding across resumed runs.
+private class EntrySeq {
+    static var n:Int = -1;
+    public static function next():String {
+        if (n < 0) n = Std.int((Sys.time() * 1000) % 100000000);
+        return Std.string(++n);
+    }
+}
+
+// JSONL entries → neutral `{role, content:[blocks]}` messages for one agent.
+class History {
+    public static function fromEntries(entries:Array<Dynamic>, agent:String):Array<Dynamic> {
+        // Results are stored as separate entries; index them by call id.
+        var results = new Map<String, Dynamic>();
+        for (e in entries) if (e.type == "tool_result" && e.call_id != null) results.set(e.call_id, e);
+
+        var out:Array<Dynamic> = [];
+        function push(role:String, blocks:Array<Dynamic>) {
+            if (blocks.length == 0) return;
+            var last = out.length > 0 ? out[out.length - 1] : null;
+            if (last != null && last.role == role) {
+                var merged:Array<Dynamic> = last.content;
+                last.content = merged.concat(blocks);
+            } else {
+                out.push({ role: role, content: blocks });
+            }
+        }
+
+        for (e in entries) {
+            if (e.type != "message") continue;
+            if (e.agent != null && e.agent != agent) continue;
+            var content:Array<Dynamic> = Std.isOfType(e.content, Array) ? e.content : [];
+            if (e.role == "user") {
+                push("user", [for (b in content) if (b.type == "text" && b.text != null && b.text != "") b]);
+            } else if (e.role == "assistant") {
+                var blocks:Array<Dynamic> = [];
+                var answered:Array<Dynamic> = [];
+                for (b in content) {
+                    if (b.type == "text" && b.text != null && b.text != "") blocks.push(b);
+                    else if (b.type == "tool_use" && results.exists(b.id)) {
+                        blocks.push(b);
+                        var r = results.get(b.id);
+                        answered.push({ type: "tool_result", tool_use_id: b.id, content: Std.string(r.content), is_error: r.is_error == true });
+                    }
+                }
+                push("assistant", blocks);
+                push("user", answered);
+            }
+        }
+        // Providers require the conversation to start with a user turn.
+        while (out.length > 0 && out[0].role != "user") out.shift();
+        return out;
+    }
+}
+
+// prompts/*.md, embedded at compile time via `-resource` in build.hxml.
+class Prompts {
+    public static function render(agent:String, model:String, tools:Array<Dynamic>):String {
+        var tpl = haxe.Resource.getString(agent);
+        if (tpl == null) tpl = haxe.Resource.getString("coder");
+        var pwd = try Sys.getCwd() catch (_:Dynamic) ".";
+        if (pwd.length > 1 && StringTools.endsWith(pwd, "/")) pwd = pwd.substr(0, pwd.length - 1);
+        var branch = Git.currentBranch(pwd);
+        var toolList = [for (t in tools) "- `" + t.name + "` — " + firstLine(t.description)].join("\n");
+        var vars = [
+            "pwd" => pwd,
+            "git_branch" => (branch == null || branch == "") ? "no git" : branch,
+            "date" => DateTools.format(Date.now(), "%Y-%m-%d"),
+            "model" => model,
+            "tools" => toolList,
+            "task" => "none",
+            "observations" => ""
+        ];
+        for (k => v in vars) tpl = StringTools.replace(tpl, "{{" + k + "}}", v);
+        return tpl;
+    }
+
+    static function firstLine(s:String):String {
+        var i = s.indexOf("\n");
+        return i < 0 ? s : s.substr(0, i);
     }
 }

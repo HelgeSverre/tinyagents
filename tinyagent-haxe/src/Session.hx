@@ -67,7 +67,7 @@ class Meta {
     public var cacheRead:Int;
 
     public function new(id:String, pwd:String, agent:String, model:String) {
-        var now = Time.nowIso();
+        var now = Clock.nowIso();
         this.id         = id;
         this.createdAt  = now;
         this.updatedAt  = now;
@@ -153,8 +153,8 @@ class SessionLog {
     public function new(agent:String, model:String, ?resumeId:String) {
         this.lock = new Mutex();
 
-        var sessionsDir = Paths.sessionsDir();
-        Paths.mkdirP(sessionsDir);
+        var sessionsDir = SessionPaths.sessionsDir();
+        SessionPaths.mkdirP(sessionsDir);
 
         var pwd = try Sys.getCwd() catch (_:Dynamic) ".";
 
@@ -172,7 +172,7 @@ class SessionLog {
             }
             if (existing != null) {
                 this.meta = existing;
-                this.meta.updatedAt = Time.nowIso();
+                this.meta.updatedAt = Clock.nowIso();
             } else {
                 this.meta = new Meta(id, pwd, agent, model);
             }
@@ -204,7 +204,7 @@ class SessionLog {
             out.writeString("\n");
             out.flush();
             meta.entryCount++;
-            meta.updatedAt = Time.nowIso();
+            meta.updatedAt = Clock.nowIso();
             entriesSinceMetaRewrite++;
             if (entriesSinceMetaRewrite >= Session.META_REWRITE_EVERY) {
                 writeMetaLocked();
@@ -248,7 +248,7 @@ class SessionLog {
     }
 
     function writeMetaLocked():Void {
-        meta.updatedAt = Time.nowIso();
+        meta.updatedAt = Clock.nowIso();
         File.saveContent(metaPath, meta.toJson());
     }
 
@@ -273,7 +273,7 @@ class SessionLog {
     // the sidecar meta to exist. Called from `--resume <id>|last` before
     // the TUI boots, so the replay into scrollback is deterministic.
     public static function readAllEntries(id:String):Array<Dynamic> {
-        var path = Paths.sessionsDir() + "/" + id + ".jsonl";
+        var path = SessionPaths.sessionsDir() + "/" + id + ".jsonl";
         var out:Array<Dynamic> = [];
         if (!FileSystem.exists(path)) return out;
         var text = File.getContent(path);
@@ -300,7 +300,7 @@ class SessionLog {
     // Resolve `last` / `<id>` → actual session id. Returns null if no
     // matching file exists.
     public static function resolveSessionId(selector:String):Null<String> {
-        var dir = Paths.sessionsDir();
+        var dir = SessionPaths.sessionsDir();
         if (!FileSystem.exists(dir)) return null;
         if (selector == "last") {
             var best:String = null;
@@ -342,7 +342,7 @@ class Entries {
         return {
             type:  "session_start",
             id:    id,
-            ts:    Time.nowIso(),
+            ts:    Clock.nowIso(),
             cwd:   cwd,
             agent: agent,
             model: model
@@ -353,7 +353,7 @@ class Entries {
         return {
             type:    "message",
             id:      id,
-            ts:      Time.nowIso(),
+            ts:      Clock.nowIso(),
             role:    "user",
             agent:   agent,
             content: [ { type: "text", text: text } ]
@@ -374,7 +374,7 @@ class Entries {
             return {
                 type:    "message",
                 id:      id,
-                ts:      Time.nowIso(),
+                ts:      Clock.nowIso(),
                 role:    "assistant",
                 agent:   agent,
                 content: [ { type: "text", text: text } ],
@@ -385,7 +385,7 @@ class Entries {
             return {
                 type:    "message",
                 id:      id,
-                ts:      Time.nowIso(),
+                ts:      Clock.nowIso(),
                 role:    "assistant",
                 agent:   agent,
                 content: [ { type: "text", text: text } ],
@@ -395,7 +395,7 @@ class Entries {
             return {
                 type:    "message",
                 id:      id,
-                ts:      Time.nowIso(),
+                ts:      Clock.nowIso(),
                 role:    "assistant",
                 agent:   agent,
                 content: [ { type: "text", text: text } ],
@@ -405,7 +405,7 @@ class Entries {
         return {
             type:    "message",
             id:      id,
-            ts:      Time.nowIso(),
+            ts:      Clock.nowIso(),
             role:    "assistant",
             agent:   agent,
             content: [ { type: "text", text: text } ]
@@ -435,7 +435,7 @@ class Ulid {
         for (_ in 0...10) {
             var idx = Std.int(remaining % 32);
             ts.add(ALPHABET.charAt(idx));
-            remaining = Math.floor(remaining / 32);
+            remaining = Math.ffloor(remaining / 32); // ffloor: Math.floor returns a 32-bit Int
         }
         // Reverse — we want high-order char first so sorts match time order.
         var tsStr = ts.toString();
@@ -469,7 +469,7 @@ class Ulid {
 // would be more correct; we emit `Z` and accept the small local-vs-UTC
 // slippage. jq is happy either way.
 
-class Time {
+class Clock {
     public static function nowIso():String {
         var d = Date.now();
         var ms:Float = d.getTime();
@@ -505,7 +505,7 @@ class Time {
 // `~/.tinyagent/sessions/` on all POSIX targets. Windows is not a target
 // for tinyagent-haxe (SPEC is POSIX-tty first), so we resolve HOME only.
 
-class Paths {
+class SessionPaths {
     public static function home():String {
         var h = Sys.getEnv("HOME");
         if (h == null || h == "") {
@@ -527,7 +527,7 @@ class Paths {
         if (path == null || path.length == 0) return;
         if (FileSystem.exists(path)) {
             if (FileSystem.isDirectory(path)) return;
-            throw "Paths.mkdirP: " + path + " exists and is not a directory";
+            throw "SessionPaths.mkdirP: " + path + " exists and is not a directory";
         }
         // Recurse to parent first.
         var slash = path.lastIndexOf("/");

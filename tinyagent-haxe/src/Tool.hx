@@ -409,7 +409,7 @@ class WriteTool {
             return Results.error("write: " + Std.string(e));
         }
 
-        // mkdir -p for the parent. Paths.mkdirP in Session.hx already
+        // mkdir -p for the parent. SessionPaths.mkdirP in Session.hx already
         // implements a safe recursive create; we inline the same shape
         // here to avoid a cross-file dep from tools → session.
         var slash = path.lastIndexOf("/");
@@ -444,7 +444,7 @@ class WriteTool {
         };
     }
 
-    // Private mkdir -p (duplicate of Session.Paths.mkdirP to avoid
+    // Private mkdir -p (duplicate of Session.SessionPaths.mkdirP to avoid
     // cross-file imports pulling the whole session module into tests).
     static function mkdirP(path:String):Void {
         if (path == null || path.length == 0) return;

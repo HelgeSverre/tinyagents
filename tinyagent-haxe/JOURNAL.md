@@ -8,15 +8,15 @@ _To be filled as steps complete._
 
 ## Wall clock
 
-Haxe toolchain not yet installed — builds will start once haxe is available.
+Clean debug build ~23 s wall (82 s CPU) on an M2; Haxe → C++ itself takes under a second, the rest is hxcpp's C++ compile.
 
 ## LOC
 
-_To be filled as steps complete._
+`wc -l src/*.hx` after step 6 (2026-11-30): 3265.
 
 ## Startup
 
-_To be filled as steps complete._
+`--tool-test read` end to end: ~4 ms. Binary 2.4 MB, links only system frameworks.
 
 ## Per-step notes
 
@@ -441,3 +441,44 @@ haxe build.hxml && \
 ### Step 7: Second agent + delegate
 
 ### Step 8: read_history + safe buffer + planner
+
+## 2026-11-30 — First real build, two wire formats, step 6 finished
+
+**Build before.** `just build` failed. Haxe → C++ generation was fine (which is why `bin/include/*.h` existed and the README's "never compiled" claim looked wrong), but the C++ side never got past the precompiled header: the top-level class `Time` became `bin/include/Time.h`, and on the case-insensitive APFS volume the SDK's `#include <time.h>` resolved to it. Renamed `Time` → `Clock`, and `Paths` → `SessionPaths` pre-emptively (`<paths.h>`). Second break: `-D static_link` makes hxcpp emit `libMain.a`, not an executable — removed. The third bug only showed at runtime: `Math.floor` returns a 32-bit `Int`, so the ULID timestamp wrapped (`0008…` instead of `01M8…`); `Math.ffloor` fixes it. After those three, the step 1–5 code compiled unchanged, which says something for the by-inspection writing.
+
+**Spec change: Providers.** `openai` (Chat Completions) is the new default wire format, `anthropic` stays. Resolution per agent: `TINYAGENT_<AGENT>_PROVIDER` → `TINYAGENT_PROVIDER` → `openai`, model likewise down to a provider default table. Shape in Haxe:
+
+- `enum Wire { OpenAI; Anthropic; }` plus `typedef ModelSpec = {agent, wire, provider, model}`. `Providers.defaultModel` is a `switch [wire, agent]` array pattern, which reads like the SPEC table.
+- `MissingKey` is a tiny class thrown from `Providers.apiKey` and caught by type (`catch (e:MissingKey)`) where exit code 2 is decided. Typed catch is the cheapest sum type Haxe offers for "this error means something different".
+- One SSE framing loop; `interface SseDecoder` with `OpenAiDecoder` (tool calls keyed by `index`, argument fragments concatenated, emitted at `[DONE]`) and `AnthropicDecoder` (content-block indices). Both emit the same callbacks, so `AgentLoop` has no wire-format branches at all.
+- History stays Anthropic-shaped; `OpenAiCodec.messages` converts on request build (assistant `tool_use` blocks → `tool_calls` with stringified `arguments`, each `tool_result` → its own `role:"tool"` message).
+
+**Step 6 was mostly written already.** `AgentLoop.hx` (from April) had the stream → tools → re-request loop and a headless `--agent-prompt`, but it held its own `messages` array that started fresh every user turn, so neither the TUI nor `--resume` carried context. Now the loop rebuilds history from the session JSONL (`History.fromEntries`: pairs each `tool_use` block with its `tool_result` entry by `call_id`, drops unanswered ones, merges same-role neighbours), which is also what makes cross-provider resume work. `--agent-prompt` became the SPEC's `--prompt` with `session: <path>` on stderr; `--agent` and `--resume` combine with it. Prompts are now the real `prompts/*.md`, embedded via `-resource` and read with `haxe.Resource` — the "budget time for the prompt-embedding macro" trap from step 3 turned out to need no macro.
+
+**Transport.** Everything is curl now; the `haxe.Http` `--debug-prompt` path is gone (never validated, and one transport is simpler). The old code put `x-api-key: …` in curl's argv, visible to `ps`. Requests now go to curl as a config file on stdin (`curl -K -`, body as a quoted `data-binary` value with `\\ \" \n \r \t` escaped), so the key is in neither argv nor any file.
+
+**Surprise.** hxcpp's `Json.stringify` does not keep anon-struct field order (the request body came out `messages, max_completion_tokens, reasoning_effort, …`). Steps 2 and 4 had assumed it did. Nothing depends on it.
+
+**Smoke (real APIs, headless).**
+
+| Check | Result |
+| --- | --- |
+| `--debug-prompt "hello"` (defaults) | exit 0, raw `chat.completion` JSON, `"model": "gpt-6-luna"` |
+| `--stream-prompt "count to five"` openai | `1, 2, 3, 4, 5`, `[usage] input=9 output=16` |
+| same, `anthropic` / `claude-haiku-5-5` | `1, 2, 3, 4, 5`, `[usage] input=11 output=15` |
+| `--tool-test read … limit 3` | exit 0, `truncated: true` |
+| `--prompt` hello.txt, openai | write → read → "Created `hello.txt` containing exactly `hi`…", 2 round-trips, exit 0 |
+| same, anthropic/haiku | write + read in one turn, then a `bash od -c` check, exit 0 |
+| `--resume <openai session> --prompt …` on anthropic | "write, then read." exit 0 |
+| `--resume <anthropic session> --prompt …` on openai | answered correctly from history, exit 0 |
+| `OPENAI_BASE_URL=…/v1/` | exit 0 |
+| `env -u OPENAI_API_KEY … --debug-prompt hi` | `OPENAI_API_KEY not set`, exit 2 |
+| `TINYAGENT_PROVIDER=bogus` | startup error, exit 2 |
+| `TINYAGENT_MODEL=no-such-model --prompt hi` | API `error.message` shown, exit 1 (both formats) |
+
+Request bodies were also checked offline (dummy key, `nc -l` listener): `reasoning_effort: "none"` by default, absent with `OPENAI_REASONING_EFFORT=`, `max_completion_tokens` and `stream_options.include_usage` present.
+
+**LOC delta** (`wc -l src/*.hx`): 3473 → 3265 (−208). Provider.hx 577 → 542 with two formats instead of one (the two near-identical Anthropic stream loops became one shared loop plus decoders); AgentLoop.hx 429 → 306; Main.hx 657 → 607.
+
+**Left alone.** The TUI is still the step-1 raw-mode footer design, which the current SPEC no longer asks for. Steps 7–8 not started.
+
