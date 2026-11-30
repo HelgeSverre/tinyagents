@@ -116,6 +116,9 @@ if pgrep -f "$marker" >/dev/null; then bad N5 "orphaned '$marker' survived the t
 d=$(case_dir N6)
 (cd "$d" && printf 'Reply with the single word pong.\n' | timeout 120 "$bin" >out 2>err); code=$?
 if [[ $code == 0 ]] && grep -qi pong "$d/out" && ! grep -q $'\x1b' "$d/out"; then ok "N6 piped REPL turn + clean EOF exit"; else bad N6 "exit=$code $(tail -c 200 "$d/out")"; fi
+# T3 — first line is the status line (no banner)
+if head -1 "$d/out" | grep -qE '^.+ · coder · gpt-6-luna · 0/1M$'; then ok "T3 first line is the status line"; else bad T3 "first line: $(head -1 "$d/out")"; fi
+
 # T8 — bash non-zero exit is not an error
 d=$(case_dir T8)
 run "$d" --prompt 'Call the bash tool exactly once with command "echo x; exit 3". Then reply done.'
@@ -123,9 +126,6 @@ s=$(session_of "$d/err")
 if [[ -n $s ]] && jq -e -s 'any(.[]; .type=="tool_result" and .is_error==false and (.content|test("exit=3")))' "$s" >/dev/null \
    && grep -qxE '    → exit=3 · [0-9]+ lines?' "$d/out"; then
   ok "T8 bash exit=3 is not is_error; summary line"; else bad T8 "session=[$s] $(grep '→' "$d/out" | head -2 | tr '\n' '|')"; fi
-
-# T3 — first line is the status line (no banner)
-if head -1 "$d/out" | grep -qE '^.+ · coder · gpt-6-luna · 0/1M$'; then ok "T3 first line is the status line"; else bad T3 "first line: $(head -1 "$d/out")"; fi
 
 # T4 — commands: /help, unknown command (incl. the removed /agent), /quit; none reach the model
 d=$(case_dir T4)
