@@ -48,7 +48,9 @@ struct SafeBuffer {
     /// The current turn (from the agent's newest user message) is always
     /// kept, even over budget: sending no prompt at all would be worse.
     init(lines: [LogLine], agent: AgentKind, budget: Int) {
-        let mine = lines.filter { $0.agent == agent.rawValue }
+        // Only what goes into this agent's request: its own tagged entries,
+        // minus standalone `tool_use` lines (the request builder skips them).
+        let mine = lines.filter { $0.agent == agent.rawValue && $0.type != "tool_use" }
         var used = 0
         var start = lines.count
         for line in mine.reversed() {
@@ -73,21 +75,19 @@ struct SafeBuffer {
         return slice[firstUser...].compactMap(\.object)
     }
 
+    /// SPEC §Safe buffer: one line, exact wording.
     var manifest: String {
-        let range = total == 0 ? "none" : "0..\(total - 1)"
-        let status = dropped == 0
-            ? "All of your earlier entries are in this conversation."
-            : "\(dropped) of your older entries (before index \(start)) are outside the safe buffer and not shown."
-        return """
-            # History manifest
-            Session log entries \(range) exist. \(status) Call `read_history` (offset/limit/types/role/query, or expand_index) to fetch any of them.
-            """
+        let n = total - 1
+        if dropped == 0 || start == 0 { return "History: entries 0..\(n) are all in context." }
+        return "History: entries 0..\(start - 1) are not in context; call read_history to fetch them. Entries \(start)..\(n) follow."
     }
 }
 
 // MARK: - read_history
 
-private func preview(_ obj: [String: Any]) -> String {
+/// `<ts> <type> <agent/role/name>: <body>`, untruncated: what `query`
+/// matches against; the returned line cuts the body to 200 chars.
+private func render(_ obj: [String: Any]) -> (head: String, body: String) {
     func s(_ key: String) -> String { obj[key] as? String ?? "" }
     func compactJSON(_ v: Any?) -> String {
         guard let v, JSONSerialization.isValidJSONObject(v),
@@ -95,28 +95,37 @@ private func preview(_ obj: [String: Any]) -> String {
         else { return "{}" }
         return String(decoding: d, as: UTF8.self)
     }
+    let type = s("type")
+    let meta: String
     let body: String
-    switch s("type") {
+    switch type {
     case "session_start":
-        body = "agent=\(s("agent")) model=\(s("model")) cwd=\(s("cwd"))"
+        meta = s("agent")
+        body = "model=\(s("model")) cwd=\(s("cwd"))"
     case "message":
+        meta = "\(s("agent"))/\(s("role"))"
         let blocks = obj["content"] as? [[String: Any]] ?? []
         let calls = blocks.compactMap { $0["type"] as? String == "tool_use" ? $0["name"] as? String : nil }
         var text = messageText(from: obj)
         if !calls.isEmpty { text += (text.isEmpty ? "" : " ") + "[calls: \(calls.joined(separator: ", "))]" }
-        body = "\(s("role")) (\(s("agent"))): \(text)"
+        body = text
     case "tool_use":
-        body = "\(s("agent")) \(s("name")) \(compactJSON(obj["input"]))"
+        meta = "\(s("agent"))/\(s("name"))"
+        body = compactJSON(obj["input"])
     case "tool_result":
-        body = "\(s("agent")) \(obj["is_error"] as? Bool == true ? "error" : "ok"): \(s("content"))"
+        meta = s("agent")
+        body = (obj["is_error"] as? Bool == true ? "[error] " : "") + s("content")
     case "delegate_start":
-        body = "\(s("from")) → \(s("to")): \(s("brief"))"
+        meta = "\(s("from"))→\(s("to"))"
+        body = s("brief")
     case "delegate_end":
-        body = "\(s("to")) → \(s("from")): \(s("summary"))"
+        meta = "\(s("to"))→\(s("from"))"
+        body = s("summary")
     default:
+        meta = ""
         body = ""
     }
-    return truncateDisplay(body, 200)
+    return ("\(s("ts")) \(type) \(meta)", body)
 }
 
 func runReadHistory(path: String, input: ToolInput) -> ToolResult {
@@ -133,15 +142,16 @@ func runReadHistory(path: String, input: ToolInput) -> ToolResult {
     let role = input.optionalString("role")
     let query = input.optionalString("query")?.lowercased()
 
-    let picked = lines.dropFirst(offset).lazy.filter { line in
-        guard let obj = line.object else { return false }
-        if let types, !types.contains(line.type ?? "") { return false }
-        if let role, obj["role"] as? String != role { return false }
-        if let query, !line.raw.lowercased().contains(query) { return false }
-        return true
+    let picked = lines.dropFirst(offset).lazy.compactMap { line -> (Int, String, String)? in
+        guard let obj = line.object else { return nil }
+        if let types, !types.contains(line.type ?? "") { return nil }
+        if let role, obj["role"] as? String != role { return nil }
+        let (head, body) = render(obj)
+        if let query, !"\(head): \(body)".lowercased().contains(query) { return nil }
+        return (line.index, head, body)
     }.prefix(limit)
 
-    var out: [String] = picked.map { "[\($0.index)] \($0.type ?? "?") \(preview($0.object!))" }
+    var out: [String] = picked.map { "[\($0.0)] \($0.1): \(truncateDisplay($0.2, 200))" }
     let count = out.count
     if out.isEmpty { out.append("(no matching entries)") }
     out.append("(\(lines.count) entries in session, indices 0..\(max(0, lines.count - 1)))")

@@ -126,6 +126,8 @@ enum ProviderError: Error, CustomStringConvertible {
     case http(status: Int, body: Data)
     case api(String)
     case transport(String)
+    /// SPEC §Providers → Timeouts: no bytes for the idle timeout.
+    case idleTimeout(provider: ProviderKind, seconds: Double)
 
     var description: String {
         switch self {
@@ -139,6 +141,9 @@ enum ProviderError: Error, CustomStringConvertible {
             return "provider error: \(msg)"
         case .transport(let msg):
             return "transport error: \(msg)"
+        case let .idleTimeout(provider, seconds):
+            let n = seconds == seconds.rounded() ? String(Int(seconds)) : String(seconds)
+            return "no data from \(provider.rawValue) for \(n)s"
         }
     }
 
@@ -327,6 +332,37 @@ extension TokenUsage {
 
 // MARK: - Provider protocol
 
+// MARK: - HTTP session (SPEC §Providers → Timeouts)
+//
+// URLSession has no separate connect timeout: `timeoutIntervalForRequest`
+// is the longest gap between bytes (connect included), so it carries the
+// idle timeout. `timeoutIntervalForResource` is the overall cap; the spec
+// has none, so it is a week.
+
+/// `TINYAGENT_IDLE_TIMEOUT` seconds, default 120.
+let idleTimeoutSeconds: Double = {
+    if let raw = env("TINYAGENT_IDLE_TIMEOUT"), let v = Double(raw), v > 0 { return v }
+    return 120
+}()
+
+let httpSession: URLSession = {
+    let config = URLSessionConfiguration.default
+    config.timeoutIntervalForRequest = idleTimeoutSeconds
+    config.timeoutIntervalForResource = 7 * 24 * 3600
+    return URLSession(configuration: config)
+}()
+
+extension Provider {
+    /// Map transport failures to `ProviderError` (idle timeout → its spec line).
+    func providerError(_ error: Error) -> Error {
+        if let urlError = error as? URLError {
+            if urlError.code == .timedOut { return ProviderError.idleTimeout(provider: kind, seconds: idleTimeoutSeconds) }
+            return ProviderError.transport(urlError.localizedDescription)
+        }
+        return error
+    }
+}
+
 protocol Provider: Sendable {
     var kind: ProviderKind { get }
     func urlRequest(for request: ChatRequest, stream: Bool) throws -> URLRequest
@@ -365,9 +401,9 @@ extension Provider {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await URLSession.shared.data(for: req)
+            (data, response) = try await httpSession.data(for: req)
         } catch {
-            throw ProviderError.transport(error.localizedDescription)
+            throw providerError(error)
         }
         guard let http = response as? HTTPURLResponse else {
             throw ProviderError.transport("non-HTTP response")
@@ -385,7 +421,7 @@ extension Provider {
             let task = Task {
                 do {
                     let req = try urlRequest(for: request, stream: true)
-                    let (bytes, response) = try await URLSession.shared.bytes(for: req)
+                    let (bytes, response) = try await httpSession.bytes(for: req)
                     guard let http = response as? HTTPURLResponse else {
                         throw ProviderError.transport("non-HTTP response")
                     }
@@ -400,7 +436,7 @@ extension Provider {
                     try await decodeStream(sseDataLinesFrom(bytes), into: continuation)
                     continuation.finish()
                 } catch {
-                    continuation.finish(throwing: error)
+                    continuation.finish(throwing: providerError(error))
                 }
             }
             continuation.onTermination = { _ in task.cancel() }
@@ -411,6 +447,7 @@ extension Provider {
 private func jsonPOST(_ url: URL, body: String, stream: Bool) -> URLRequest {
     var req = URLRequest(url: url)
     req.httpMethod = "POST"
+    req.timeoutInterval = idleTimeoutSeconds
     req.setValue("application/json", forHTTPHeaderField: "content-type")
     if stream { req.setValue("text/event-stream", forHTTPHeaderField: "accept") }
     req.httpBody = Data(body.utf8)

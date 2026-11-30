@@ -62,8 +62,7 @@ Loaded from the repo-root `.env` by `just` (`set dotenv-load`). Full contract: `
 ## Notable deviations from SPEC
 
 - `~/.tinyagent/config.toml` is not read; the safe-buffer ratio comes from `TINYAGENT_SAFE_BUFFER_RATIO` instead.
-- The safe buffer always keeps the current turn (from the agent's newest user message on), even when that alone exceeds the budget; dropping it would send an empty conversation.
-- Task archives go to `sessions/<ulid>/tasks/archive/` (one reading of the spec's "`tasks/archive/`").
+- URLSession has no separate connect timeout: `timeoutIntervalForRequest` (the gap allowed between bytes, connecting included) carries the idle timeout (`120 s`, or `TINYAGENT_IDLE_TIMEOUT`), so connecting is bounded by that rather than by `30 s`. `timeoutIntervalForResource` is a week (the spec has no overall cap).
 
 ## Known traps
 

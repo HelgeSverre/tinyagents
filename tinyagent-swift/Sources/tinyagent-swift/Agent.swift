@@ -188,7 +188,7 @@ final class AgentRunner: Sendable {
                 return outcome
             }
         }
-        emit("error: \(agent.rawValue) hit the loop cap (\(Self.roundCap) model round-trips)\n")
+        emit("error: stopped after \(Self.roundCap) model round-trips\n")
         outcome.end = .loopCap
         return outcome
     }
@@ -285,7 +285,7 @@ final class AgentRunner: Sendable {
         let target = call.input["agent"] as? String ?? ""
         let brief = (call.input["brief"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         func reject(_ message: String) -> ToolResult {
-            emit("  ⊙ delegate(\(ToolKind.delegate.argSummary(call.input)))\n")
+            emit("  ∘ delegate(\(ToolKind.delegate.argSummary(call.input)))\n")
             let result = ToolResult.error(message)
             emit("    → \(result.transcriptSummary)\n")
             return result
@@ -300,24 +300,32 @@ final class AgentRunner: Sendable {
         guard !brief.isEmpty else { return reject("delegate: 'brief' is empty") }
 
         await log.append(.delegateStart(from: caller.rawValue, to: kind.rawValue, parentCallId: call.id, brief: brief))
-        emit("  ∘ delegate(\(kind.rawValue), \"\(truncateDisplay(brief, 60))\")\n")
+        emit("  ∘ delegate(\(kind.rawValue), \"\(briefDisplay(brief))\")\n")
         await log.append(.message(role: .user, agent: kind.rawValue, blocks: [.text(brief)], usage: nil, stopReason: nil))
 
         let outcome = await runLoop(kind)
         let result: ToolResult
+        let endLine: String
         switch outcome.end {
         case .endTurn:
             result = .ok(outcome.text.isEmpty ? "(\(kind.rawValue) returned no text)" : outcome.text)
+            endLine = "\(result.content.count) chars"
         case .cancelled:
             result = .cancelled
+            endLine = "cancelled"
+        case .error(let message):
+            result = .error("\(kind.rawValue) failed: \(message)")
+            endLine = "error: " + truncateDisplay(message, 80)
         default:
+            let message = "\(kind.rawValue) stopped without finishing (\(outcome.end.label))"
             let tail = outcome.text.isEmpty ? "" : "\n" + outcome.text
-            result = .error("\(kind.rawValue) stopped without finishing (\(outcome.end.label))\(tail)")
+            result = .error(message + tail)
+            endLine = "error: " + message
         }
         // Always close the range, or the caller's rebuild would skip the rest.
         await log.append(.delegateEnd(from: caller.rawValue, to: kind.rawValue, parentCallId: call.id,
                                       summary: result.content))
-        emit("  ∘ delegate → \(result.content.count) chars\n")
+        emit("  ∘ delegate → \(endLine)\n")
         return result
     }
 }

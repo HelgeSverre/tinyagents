@@ -1,6 +1,6 @@
 // The session's task list: `sessions/<ulid>/tasks-<uuid>.json`, at most one
 // active. `task_create` moves the previous file to
-// `sessions/<ulid>/tasks/archive/`, so "active" is simply the one
+// `sessions/<ulid>/archive/`, so "active" is simply the one
 // `tasks-*.json` directly under the session directory.
 
 import Foundation
@@ -11,7 +11,7 @@ enum TaskStatus: String, Decodable, CaseIterable, Sendable {
     var mark: String {
         switch self {
         case .pending: "[ ]"
-        case .inProgress: "[>]"
+        case .inProgress: "[~]"
         case .done: "[x]"
         case .skipped: "[-]"
         }
@@ -53,7 +53,7 @@ struct TaskList: Decodable, Sendable {
     }
 
     var markdown: String {
-        ([title] + items.map { "- \($0.status.mark) \($0.id): \($0.text)" }).joined(separator: "\n")
+        ([title] + items.map { "- \($0.status.mark) \($0.id) \($0.text)" }).joined(separator: "\n")
     }
 }
 
@@ -61,7 +61,7 @@ struct TaskStore {
     let sessionId: String
 
     var directory: String { SessionPaths.sessionsDir() + "/" + sessionId }
-    var archiveDirectory: String { directory + "/tasks/archive" }
+    var archiveDirectory: String { directory + "/archive" }
 
     private var activePath: String? {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? []
@@ -138,7 +138,7 @@ struct TaskStore {
                 return .ok(active()?.markdown ?? "no active task list", summary: "ok")
             case .taskGetActive:
                 guard let path = activePath, let data = FileManager.default.contents(atPath: path) else {
-                    return .ok("no active task list", summary: "ok")
+                    return .ok("null", summary: "ok")
                 }
                 return .ok(String(decoding: data, as: UTF8.self), summary: "ok")
             default:

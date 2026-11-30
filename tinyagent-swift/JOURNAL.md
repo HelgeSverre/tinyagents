@@ -489,3 +489,14 @@ SIGINT was driven through a fifo while the REPL streamed "numbers 1 to 400". The
 2. The safe buffer's "stop at the first entry that doesn't fit" can drop the current user message when one turn exceeds the budget. I always keep the current turn.
 3. The transcript table has no tool-call line for a `delegate` that never starts (self-delegation, unknown agent). I print `  ⊙ delegate(<agent>, "<brief>")` plus `    → error: …`; `∘` lines only appear around a delegation that actually runs.
 4. Whether a non-zero `bash` exit is `is_error` isn't stated. It is here (as before), but the transcript still shows the `bash` summary (`exit=1 · 2 lines`), per the result table.
+
+### 2026-11-30: Conformance pass: timeouts, tool semantics, manifest, transcript
+
+**Idle timeout.** Requests go through one `httpSession` whose `timeoutIntervalForRequest` is the idle timeout (`120 s`, `TINYAGENT_IDLE_TIMEOUT` overrides) and whose `timeoutIntervalForResource` is a week; `URLRequest.timeoutInterval` is set to the same value so the 60 s request default can't win. A `URLError.timedOut` becomes `ProviderError.idleTimeout`, printed as `error: no data from openai for 3s`. Checked against a local server that sends `200`, SSE headers and one chunk, then stalls: exit 1 after 3.4 s, partial text on screen, no assistant message in the log. URLSession has no separate connect timeout, so connecting is bounded by the idle value too (README deviation).
+
+**Tool semantics.** Task archives moved to `sessions/<ulid>/archive/`. `task_list` lines are `- [~] t3 text` (no colon; `[~]` for in_progress), `task_get_active` returns `null` with no list. `read_history` lines are `[<i>] <ts> <type> <agent/role or agent/name>: <preview>`, and `query` matches the rendered line instead of the raw JSON. A non-zero `bash` exit is `is_error: false` now; only a timeout is an error.
+
+**Manifest and budget.** The manifest is the spec's single line (`History: entries 0..N are all in context.` / `… 0..K are not in context; call read_history to fetch them. Entries K+1..N follow.`). The budget skips standalone `tool_use` lines, which the request builder never sends.
+
+**Transcript.** A refused delegate prints `  ∘ delegate(<agent>, "<brief>")`, then `    → error: …`. A delegation that ends in cancel or error prints `  ∘ delegate → cancelled` / `  ∘ delegate → error: <message>` instead of a char count, and the loop cap prints `error: stopped after 50 model round-trips`. Truncation keeps 79 characters + `…` (80 total). The brief keeps its first 60 + `…`.
+

@@ -45,11 +45,15 @@ struct ToolResult: Sendable {
     }
 }
 
-/// Collapse newlines to spaces and cut to `max` characters with `…`.
+/// Collapse newlines to spaces; longer than `max` characters → the first
+/// `max - 1` plus `…`, so the result is never longer than `max`.
 func truncateDisplay(_ s: String, _ max: Int) -> String {
     let flat = s.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " ")
-    return flat.count > max ? String(flat.prefix(max)) + "…" : flat
+    return flat.count > max ? String(flat.prefix(max - 1)) + "…" : flat
 }
+
+/// The delegate brief in the transcript: its first 60 characters (+ `…`).
+func briefDisplay(_ brief: String) -> String { truncateDisplay(brief, 61) }
 
 // MARK: - Schemas
 
@@ -205,7 +209,7 @@ enum ToolKind: String, CaseIterable, Sendable {
         case .taskUpdate:
             return "\(s("id")) \(input["status"] as? String ?? "text")"
         case .taskList, .taskGetActive: return ""
-        case .delegate: return "\(s("agent")), \"\(truncateDisplay(s("brief"), 60))\""
+        case .delegate: return "\(s("agent")), \"\(briefDisplay(s("brief")))\""
         }
     }
 }
@@ -440,7 +444,8 @@ func runBashTool(command: String, timeoutSec: Int = 120,
         summary = "exit=\(code) · \(lines) lines"
         body += "exit=\(code)"
     }
-    return ToolResult(content: body, isError: ending != .running || code != 0,
+    // A non-zero exit is not an error (SPEC §Tool semantics); only a timeout is.
+    return ToolResult(content: body, isError: ending == .timedOut,
                       truncated: truncated, originalBytes: output.count, summary: summary)
 }
 
