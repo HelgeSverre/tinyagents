@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this repo is
 
-`tinyagent` is an **experiment**: the same minimal AI coding agent, reimplemented in many languages, to compare how each language expresses the same problem. There is exactly **one** design contract (`SPECIFICATION.md`) and **N** independent implementations under `tinyagent-<lang>/`. Current tracks: OCaml, F#, Nim, Dart (complete); Sema, Kotlin, Haxe, Swift (partial); PHP (started).
+`tinyagent` is an **experiment**: the same minimal AI coding agent, reimplemented in many languages, to compare how each language expresses the same problem. There is exactly **one** design contract (`SPECIFICATION.md`) and **N** independent implementations under `tinyagent-<lang>/`. Current tracks: OCaml, F#, Nim, Dart, Kotlin, Haxe, Sema, Swift (all complete, steps 1–8); PHP (started). `scripts/smoke.sh <binary> full` is the shared conformance check — every track must pass it.
 
 Read `SPECIFICATION.md` before making any architectural change. It's the authoritative source for JSONL entry shapes, tool signatures, agent definitions, the safe-buffer/`read_history` mechanism, the prompt template shape, and the implementation sequence (steps 1–8). Do not modify `SPECIFICATION.md` casually — drift across N implementations is the expensive thing this repo is designed to avoid.
 
