@@ -6,12 +6,15 @@ See `../SPECIFICATION.md` for the shared architecture.
 
 ## Toolchain
 
-- Swift 6.2+, SwiftPM
-- TUI: step 1 is dep-free (`termios` + ANSI escapes + raw `FileHandle.standardInput`). [TauTUI](https://github.com/steipete/TauTUI) is the tentative pick for later steps (3/6) once the footer mechanics are proven.
+- Swift 6.2+, SwiftPM, zero third-party dependencies.
+- Terminal: a plain line REPL: `readLine()`, `print`, and a `DispatchSource` for SIGINT. No termios, no raw mode, no cursor movement.
 - HTTP/SSE: `URLSession` + `.bytes(for:)` with a ~40 LOC hand-rolled SSE line reader. No provider SDKs.
-- Providers: `Sources/tinyagent-swift/Providers.swift` — one `Provider` protocol (`urlRequest` + `decodeStream`; `stream`/`complete` shared in a protocol extension), two conforming structs (`OpenAIProvider`, `AnthropicProvider`), one `ProviderDelta` stream type.
-- JSON: hand-rolled JSONL lines (stable key order) + `JSONSerialization` for reading; `Codable` for tool schemas
-- Subprocess: Foundation `Process` (zero third-party deps)
+- Providers: `Providers.swift` has one `Provider` protocol (`urlRequest` + `decodeStream`, with `stream`/`complete` shared in a protocol extension), two conforming structs (`OpenAIProvider`, `AnthropicProvider`) and one `ProviderDelta` stream type.
+- Prompts: `prompts/*.md` are compiled in. The `EmbedPrompts` build-tool plugin (`Plugins/EmbedPrompts`) runs the `embed-prompts` generator (`Sources/embed-prompts`), which writes `EmbeddedPrompts.swift` (escaped string constants) into the build directory. No resource bundle and no `Bundle.module`, so the release binary is self-contained.
+- JSON: hand-rolled JSONL lines (stable key order) + `JSONSerialization` for reading; `Codable` for tool schemas.
+- Subprocess: `posix_spawn` for `bash` (own process group, stdin `/dev/null`); Foundation `Process` for `rg`/`git`.
+
+Sources (`Sources/tinyagent-swift/`): `main.swift` (CLI, one-shot runners, REPL), `Providers.swift`, `Session.swift` (ULID, timestamps, JSONL), `Tools.swift`, `Config.swift` (env, key check, prompt rendering), `AgentHarness.swift` (`--agent-prompt`).
 
 ## Build
 
@@ -23,25 +26,33 @@ just dev            # build + run
 
 ## Status
 
-Step 5 (tools: `read`, `write`, `bash`, `grep` + `--tool-test` harness) done. Step 6 (agent loop wiring) pending.
+Steps 1–5 done: plain line REPL, both wire formats (`openai` default, `anthropic`) with per-agent provider/model resolution, SSE streaming with SIGINT cancel, JSONL session log with cross-provider `--resume`, and the `read` / `write` / `bash` / `grep` tools. Steps 6–8 (agent loop + `--prompt`, `delegate` + explorer, `read_history` + safe buffer + planner + `task_*`) are pending.
 
-Provider layer follows the current SPEC (2026-11-30): both wire formats (`openai` default, `anthropic`), per-agent provider/model resolution, provider-neutral JSONL with cross-provider `--resume`. The step-7 `delegate` / explorer wiring is not done.
+## Usage
+
+`tinyagent-swift` with no flags starts the REPL as the coder. Each turn prints a status line (`<cwd> · coder · <model> · <used>/<budget>`), then a `> ` prompt read with `readLine()`, and streams the reply to stdout after `[coder] `. The REPL sends the rendered coder system prompt but no tools (tool execution is step 6). Keys are checked on the first submit, and the session file is created then too, so an idle start-and-quit writes nothing. Ctrl-C during a reply cancels the stream (`[cancelled]`) and returns to the prompt. Ctrl-C at the idle prompt, Ctrl-D/EOF or `/exit` exits 0. Color (SGR only) is used only when stdout is a TTY and `NO_COLOR` is unset or empty. Stdin may be a pipe: `printf 'say hi\n' | tinyagent-swift` runs one turn and exits at EOF.
 
 ## Flags
 
-- `--debug-prompt "<text>"` — non-streaming one-shot to the **coder's** resolved provider/model, with the tool schemas, prints the raw response JSON to stderr, exits 0. Exits 2 if the resolved provider's key is unset (the message names the variable), 1 on HTTP/transport failure (shows `error.message`). Wins over `--smoke` when both are passed. Does **not** create a session file (dumping the raw response is the whole point; a session file would be noise).
-- `--stream-prompt "<text>"` — streaming one-shot to the coder's resolved provider: prints `session: <path>` to stderr, the `[user] <prompt>` header, then each text delta to stdout as it arrives. At end of stream, prints `[usage] input=<n> output=<m> cache_read=<k>` to stderr and exits 0. With `--resume <id|last>` it appends to that session and sends the whole prior conversation, converted to the active provider's wire format (works across providers). `[ttfb] <ms>ms` is also logged to stderr at first chunk. Same exit codes as `--debug-prompt` (2 for missing key, 1 for HTTP/transport/parse error). Writes a full session file (`session_start` + user + assistant message) to `~/.tinyagent/sessions/` so the one-shot is visible to `jq` and `--resume`.
-- `--tool-test <name> '<json-args>'` — step-5 verification harness. Invokes one tool directly (not via the agent loop) and prints the `ToolResult` as a single JSON line on stdout: `{"content":"…","is_error":false,"truncated":false,"original_bytes":N}`. Tools: `read`, `write`, `bash`, `grep`. Exit 0 on successful invocation (even if `is_error:true` inside the result — that's a tool outcome, not a runner failure). Exit 2 on parse or usage errors. Example: `tinyagent-swift --tool-test bash '{"command":"ls"}'`.
-- `--resume <id>` / `--resume last` — reopen an existing session by ULID (or the most recently-modified one). Prior messages replay into the scrollback as `> …` (user) and `[<agent>] …` (assistant) lines, followed by a `--- resumed session <id> ---` separator, before the live TUI takes over. With `--smoke` or a non-TTY stdin, the replay is printed plainly and the process exits (no keys needed, session file untouched). New entries append to the same JSONL file; each TUI submit sends the full conversation rebuilt from the JSONL. No new `session_start` entry is written. If a sibling `<id>.meta.json` exists, `tokens` / `created_at` are restored; agent/model are the freshly resolved ones.
-- `--agent-prompt "<text>"` — pre-step-6 harness: one user turn through the tool loop (coder, 4 tools), text to stdout, tool markers to stderr.
-- `--smoke` — runs the render code path with stdin read as a plain buffer (no termios, no raw mode). Used for non-interactive smoke tests in CI / pipes. Example: `printf 'hi\x04' | tinyagent-swift --smoke`.
-- `--no-tui` — prints the welcome line and exits. Useful for cold-start timing.
+Unknown flags exit 2 with usage. Exit codes everywhere: 0 success, 1 runtime failure, 2 usage/config error (unknown flag or provider, bad `TINYAGENT_CONTEXT_WINDOW`, missing key, no session to resume).
+
+- `--resume <id|last>`: reopen a session by ULID, or the most recently modified one (a bare `--resume` means `last`). The process moves to the `cwd` from the `session_start` line, replays prior messages as `> …` / `[<agent>] …` lines plus a `--- resumed session <id> ---` separator, then runs the REPL. Replay needs no keys and writes nothing: `--resume last </dev/null` replays and exits 0. The status line's usage is derived from the newest logged `usage`. New entries append to the same file. Each submit rebuilds the request from the JSONL (repairs per SPEC: agent filter, delegate ranges dropped, standalone `tool_use` skipped, duplicate call ids, orphaned results, synthetic `[tool call interrupted: no result recorded]`), so a session resumes on either provider.
+- `--debug-prompt "<text>"`: one non-streaming request to the coder's resolved provider/model, with the rendered coder system prompt, the user text and the tool schemas, at `max_tokens` 1024. Prints the raw response JSON to stderr. Writes no session file. Exit 0 / 1 (HTTP or transport error, shows `error.message`) / 2 (missing key).
+- `--stream-prompt "<text>" [--resume <id|last>]`: one streamed turn without tools, with the coder system prompt. Prints `session: <path>`, `[ttfb] <ms>ms` and `[usage] input=… output=… cache_read=…` to stderr, and the `[user] <prompt>` header plus text deltas to stdout. Keys are checked before the session file is created or appended to. A provider error exits 1 and logs no assistant message. A non-`end_turn` stop exits 1.
+- `--agent-prompt "<text>"`: pre-step-6 harness. One coder turn through a minimal tool loop (the four tools, at most 10 round-trips), text to stdout, tool markers to stderr. Writes entries in SPEC order: assistant `message` → standalone `tool_use` → `tool_result`, all tagged `agent`. The step-6 loop and `--prompt` will replace it.
+- `--tool-test <name> '<json-args>'`: runs one tool directly and prints the `ToolResult` as one JSON line: `{"content":"…","is_error":false,"truncated":false,"original_bytes":N}`. Exit 0 whenever the tool ran (even with `is_error:true`), 2 on bad JSON, unknown tool or missing args. Ctrl-C kills the command's process group. Example: `tinyagent-swift --tool-test bash '{"command":"ls"}'`.
+- `--help`: usage, exit 0.
+
+`--smoke` and `--no-tui` were removed. They existed to exercise the raw-mode renderer without a TTY. The REPL now works on piped stdin, so `printf 'hi\n' | tinyagent-swift` and `--help` (cold start) cover them.
 
 ## Env
 
 Loaded from the repo-root `.env` by `just` (`set dotenv-load`). Full contract: `../SPECIFICATION.md` → Providers.
 
-- `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` — read only for a provider some request actually uses, at that request.
+- `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` — checked at the first request (before anything is written) for every provider any agent resolves to. Missing → exit 2 naming the variable.
+- `TINYAGENT_CONTEXT_WINDOW` — tokens, default `1000000`; the status line's budget. Non-integer → exit 2.
+- `NO_COLOR` — any non-empty value disables color.
+- Empty values count as unset everywhere except `OPENAI_REASONING_EFFORT`.
 - `TINYAGENT_PROVIDER` / `TINYAGENT_<AGENT>_PROVIDER` — `openai` (default) | `anthropic`. Unknown value → startup error, exit 2.
 - `TINYAGENT_MODEL` / `TINYAGENT_<AGENT>_MODEL` — defaults: openai `gpt-6-luna` for all agents; anthropic `claude-haiku-5-5` (explorer), `claude-opus-5-5` (planner, coder).
 - `OPENAI_BASE_URL` (default `https://api.openai.com/v1`), `ANTHROPIC_BASE_URL` (default `https://api.anthropic.com`) — one trailing `/` stripped.
@@ -49,15 +60,17 @@ Loaded from the repo-root `.env` by `just` (`set dotenv-load`). Full contract: `
 
 ## Notable deviations from SPEC
 
-- `TINYAGENT_CONTEXT_WINDOW` and `~/.tinyagent/config.toml` are not read yet (no safe buffer until step 8; status budget is fixed at 1M).
-- Prompts are still read from disk at runtime by the `--agent-prompt` harness (not embedded) — step 6 work.
-- `--prompt` (spec headless entrypoint) not implemented; `--stream-prompt` / `--agent-prompt` are the pre-step-6 stand-ins.
-- `--debug-prompt` sends only the user text + tool schemas (no system prompt) and `max_completion_tokens`/`max_tokens` of 1024; normal requests use 32000.
-- A sibling `.meta.json` is still written as a cache (SPEC permits it; never read for agent/model).
+- `~/.tinyagent/config.toml` is not read.
+- `--prompt` and `--agent` are not implemented (step 6/7). `--stream-prompt` / `--agent-prompt` are the stand-ins.
+- `{{tools}}` lists only the four implemented tools. `read_history`, `task_*` and `delegate` arrive with steps 7–8. `{{task}}` always renders `none`.
+- The REPL and `--stream-prompt` do not execute tools. When a resumed history holds tool blocks they send `tools` (Anthropic requires it), and any tool call the model makes in reply is not logged.
+- `TINYAGENT_CONTEXT_WINDOW` only sizes the status line's budget. There is no safe buffer until step 8.
 
 ## Known traps
 
 - `gpt-6-luna` 400s on Chat Completions with function tools unless `reasoning_effort` is `"none"` — verified (`OPENAI_REASONING_EFFORT=` reproduces it).
+- SwiftPM resources (`Bundle.module`) ship as a separate `.bundle` next to the binary, so they don't give a single artifact. Prompts go through a build-tool plugin instead.
 - Linux static binaries (via the Static Linux SDK) are ~2–3× larger than the equivalent Rust/Go output.
 - macOS binaries stay dynamic against `libsystem.dylib` — `-c release` does not produce a fully static mach-O.
-- TauTUI is young — spike the cursor-reposition recipe on Warp/Ghostty/iTerm before step 2.
+- A process that ignores SIGINT passes that to its children across `exec`. The REPL ignores SIGINT (the dispatch source handles it), so `bash` spawns with `POSIX_SPAWN_SETSIGDEF` to restore default dispositions.
+- With stdin not a TTY and no path argument, `rg` searches stdin. The `grep` tool always passes a path (default `.`).

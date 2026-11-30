@@ -201,17 +201,25 @@ struct ChatRequest: Sendable {
     var maxTokens: Int = 32_000
 }
 
-/// Rebuild the conversation for `agent` from parsed JSONL entries.
+/// Rebuild the conversation for `agent` from parsed JSONL entries, applying
+/// the SPEC's request repairs (the log itself is never rewritten):
 ///
-/// - Only `message` entries tagged with `agent` are kept (sub-agent turns must
-///   not interleave a caller's tool_use / tool_result pair).
-/// - `tool_result` entries attach to the open tool_use ids of the last kept
-///   assistant message; a tool_use left without a result (cancelled turn,
-///   crash) gets a synthetic error result so neither wire format rejects it.
-/// - Empty text blocks are dropped; consecutive same-role messages merge.
+/// - only `message` / `tool_result` entries tagged with `agent` are kept, and
+///   everything between a `delegate_start` and its `delegate_end` issued by
+///   `agent` is dropped (sub-agent turns must not split a caller's pair);
+/// - standalone `tool_use` entries are skipped: calls come from the assistant
+///   message's `content`, so they are never sent twice;
+/// - a duplicate tool_use `call_id` keeps the first occurrence;
+/// - a `tool_result` attaches only to an open call of the last assistant
+///   message; one with no open call is dropped;
+/// - a call left without a result gets a synthetic error result;
+/// - empty text blocks are dropped; consecutive same-role messages merge, so
+///   one assistant turn's results land in one user message, before its text.
 func conversation(from entries: [[String: Any]], agent: String) -> [Message] {
     var out: [Message] = []
     var pending: [String] = []
+    var seenCalls: Set<String> = []
+    var skippingDelegate: String?
 
     func push(_ role: Role, _ blocks: [ContentBlock]) {
         guard !blocks.isEmpty else { return }
@@ -223,18 +231,33 @@ func conversation(from entries: [[String: Any]], agent: String) -> [Message] {
     }
     func closePending() {
         push(.user, pending.map {
-            .toolResult(toolUseId: $0, content: "(no result recorded)", isError: true)
+            .toolResult(toolUseId: $0, content: "[tool call interrupted: no result recorded]", isError: true)
         })
         pending.removeAll()
     }
+    func taggedForAgent(_ obj: [String: Any]) -> Bool {
+        (obj["agent"] as? String).map { $0 == agent } ?? true
+    }
 
     for obj in entries {
-        switch obj["type"] as? String {
+        let type = obj["type"] as? String
+        if let parent = skippingDelegate {
+            if type == "delegate_end", obj["parent_call_id"] as? String == parent { skippingDelegate = nil }
+            continue
+        }
+        switch type {
+        case "delegate_start":
+            if obj["from"] as? String == agent { skippingDelegate = obj["parent_call_id"] as? String ?? "" }
         case "message":
-            if let a = obj["agent"] as? String, a != agent { continue }
-            guard let role = (obj["role"] as? String).flatMap(Role.init(rawValue:)),
+            guard taggedForAgent(obj),
+                  let role = (obj["role"] as? String).flatMap(Role.init(rawValue:)),
                   role != .system else { continue }
-            let blocks = (obj["content"] as? [[String: Any]] ?? []).compactMap(contentBlock(from:))
+            let blocks = (obj["content"] as? [[String: Any]] ?? [])
+                .compactMap(contentBlock(from:))
+                .filter { block in
+                    guard case let .toolUse(id, _, _) = block else { return true }
+                    return seenCalls.insert(id).inserted
+                }
             guard !blocks.isEmpty else { continue }
             closePending()
             push(role, blocks)
@@ -242,7 +265,8 @@ func conversation(from entries: [[String: Any]], agent: String) -> [Message] {
                 pending = blocks.compactMap { if case let .toolUse(id, _, _) = $0 { id } else { nil } }
             }
         case "tool_result":
-            guard let callId = obj["call_id"] as? String,
+            guard taggedForAgent(obj),
+                  let callId = obj["call_id"] as? String,
                   let i = pending.firstIndex(of: callId) else { continue }
             pending.remove(at: i)
             push(.user, [.toolResult(
@@ -315,8 +339,8 @@ protocol Provider: Sendable {
     ) async throws
 }
 
-/// Read the key only for the provider actually being called (first request,
-/// not startup — `--help` and `--resume` replay need no keys).
+/// Reads the key, so callers construct providers only at the first request
+/// (see `providersOrExit`) — `--help` and `--resume` replay need no keys.
 func makeProvider(
     _ kind: ProviderKind,
     env: [String: String] = ProcessInfo.processInfo.environment
@@ -600,8 +624,10 @@ struct OpenAIProvider: Provider {
                     text += text.isEmpty ? t : "\n\n" + t
                 case let .toolUse(id, name, inputJson):
                     calls.append("{\"id\":\(jsonQuote(id)),\"type\":\"function\",\"function\":{\"name\":\(jsonQuote(name)),\"arguments\":\(jsonQuote(inputJson.isEmpty ? "{}" : inputJson))}}")
-                case let .toolResult(id, content, _):
-                    results.append("{\"role\":\"tool\",\"tool_call_id\":\(jsonQuote(id)),\"content\":\(jsonQuote(content))}")
+                case let .toolResult(id, content, isError):
+                    // No error flag on the wire: mark it in the text.
+                    let wire = isError ? "Error: " + content : content
+                    results.append("{\"role\":\"tool\",\"tool_call_id\":\(jsonQuote(id)),\"content\":\(jsonQuote(wire))}")
                 }
             }
             out += results

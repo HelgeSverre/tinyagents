@@ -9,7 +9,19 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "tinyagent-swift",
-            path: "Sources/tinyagent-swift"
-        )
+            path: "Sources/tinyagent-swift",
+            plugins: [.plugin(name: "EmbedPrompts")]
+        ),
+        // Build-time generator: prompts/*.md → one Swift file of string
+        // constants, so the shipped binary needs no resource bundle.
+        .executableTarget(
+            name: "embed-prompts",
+            path: "Sources/embed-prompts"
+        ),
+        .plugin(
+            name: "EmbedPrompts",
+            capability: .buildTool(),
+            dependencies: ["embed-prompts"]
+        ),
     ]
 )

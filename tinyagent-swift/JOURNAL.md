@@ -412,3 +412,45 @@ Cross-provider: the anthropic session resumed on openai and the openai one on an
 2. Whether `--debug-prompt` should include the coder system prompt: the spec says "with tools" only, so it sends user text + tool schemas.
 3. The spec doesn't say whether an empty `TINYAGENT_*` / `*_BASE_URL` counts as set. Empty is treated as unset there; only `OPENAI_REASONING_EFFORT` treats empty as meaningful ("omit"), as the spec says.
 4. Chat Completions has no `is_error` on tool messages, so the flag is dropped when converting to openai (the error text is still in `content`).
+
+### 2026-11-30: Spec tightening: plain REPL, embedded prompts, process groups, no meta.json
+
+**Plain REPL.** The raw-mode `Terminal` actor (termios, DECSTBM-style footer redraw, SIGWINCH pipe, byte-at-a-time stdin task, `AsyncStream<Event>`) is gone. The loop now prints a status line, prints `> `, calls `readLine()`, and streams the reply with `fputs`. The reply runs in a `Task.detached` so the main actor is free while it streams. SIGINT is set to `SIG_IGN` and handled by a `DispatchSource.makeSignalSource` on its own queue. If a reply is in flight, the handler cancels that task. Cancelling the consumer of the provider's `AsyncThrowingStream` fires its `onTermination`, which cancels the inner task and with it the `URLSession` bytes request. With nothing in flight it exits 0, like Ctrl-D. `--smoke` and `--no-tui` only existed because raw mode needs a TTY. Piped stdin now just works, so both flags are gone. Color is SGR-only and only when stdout is a TTY and `NO_COLOR` is empty.
+
+**Prompts embedded at build time.** A SwiftPM resource with `Bundle.module` ships as a `.bundle` directory beside the binary, which breaks the single-artifact rule. A build-tool plugin instead runs a 40-line `embed-prompts` executable target that turns `prompts/*.md` into `enum EmbeddedPrompts { static let coder = "…" }`. Every control character, quote and backslash is escaped, so no prompt text can end the literal. The plugin declares the `.md` files as inputs, so editing a prompt rebuilds only the generated file. `AgentKind.systemPrompt(model:)` renders `{{pwd}}`, `{{git_branch}}`, `{{date}}`, `{{model}}`, `{{tools}}` (from `ToolCatalog`), `{{task}}` (`none`) and `{{observations}}` (empty). `--debug-prompt`, `--stream-prompt` and the REPL all send it. Prompt tokens on `--debug-prompt hello` went 401 → 774.
+
+**`bash` via `posix_spawn`.** The old code called `setpgid(child, child)` from the parent after `Process.run()`. That races the child's `exec` and silently did nothing on `EACCES`, so the "group kill" often only hit bash. Now `posix_spawn` gets `POSIX_SPAWN_SETPGROUP` (pgroup 0), `addopen(0, "/dev/null")`, stdout and stderr dup'd onto one pipe, `POSIX_SPAWN_CLOEXEC_DEFAULT` (the session log and sockets no longer leak into commands) and `SETSIGDEF` (an ignored SIGINT would otherwise survive `exec`). A single `poll` loop drains the merged pipe, reaps with `WNOHANG`, and runs the timeout: `kill(-pid, SIGTERM)`, then `SIGKILL` to the group after 2 s if anything in the group is still alive. Once the shell has exited, the loop stops reading even if a background job still holds the pipe. Timeouts report `killed after <n>s timeout`. Ctrl-C (REPL or `--tool-test`) goes through the same path and reports `cancelled: process group killed`.
+
+**Data model.** `.meta.json` and `SessionMeta` are deleted. `session_start` now carries `git_branch`, `--resume` moves to the `cwd` recorded there, and the status line's usage is derived from the newest logged `usage`. `tool_result` entries carry `agent`, and `--agent-prompt` writes a standalone `tool_use` entry before each result. A provider error no longer logs an empty assistant message with `stop_reason:"error"` (the old `--stream-prompt` and REPL did, which poisons every later request). Keys for every provider any agent resolves to are checked before a session file is created or appended to. In the REPL that happens on the first submit, and the session file is created lazily then. `~/.tinyagent` and `sessions/` are 0700, session files 0600. "No session to resume" now exits 2. The request rebuild applies the full SPEC repair list: delegate ranges, agent filter on results, first-wins duplicate call ids, synthetic `[tool call interrupted: no result recorded]`. OpenAI tool results with `is_error` go out as `Error: <content>`. `rg` always gets a path, because with stdin not a TTY and no path it searches stdin.
+
+**Smoke (real APIs, release binary copied alone into an empty dir, scratch `HOME`).**
+
+```
+$ tinyagent-swift --debug-prompt "what agent are you? one sentence"
+I'm the coder agent, here to implement the approved plan and verify the work.   # prompt_tokens 780
+$ tinyagent-swift --stream-prompt "count to five"                 # openai: 1, 2, 3, 4, 5  exit 0
+$ TINYAGENT_PROVIDER=anthropic TINYAGENT_MODEL=claude-haiku-5-5 … # 1, 2, 3, 4, 5  exit 0
+$ --resume <anthropic id> --stream-prompt "now just the number after that"   # openai: 6
+$ --resume <openai id> (on anthropic)                                        # 6
+$ env -u OPENAI_API_KEY tinyagent-swift --stream-prompt hi
+error: OPENAI_API_KEY not set                                     # exit 2, session count unchanged
+$ tinyagent-swift --tool-test bash '{"command":"sleep 30","timeout_s":2}'
+{"content":"killed after 2s timeout","is_error":true,…}           # 2.1 s, no sleep left
+$ … '{"command":"bash -c '\''sleep 31 & sleep 32'\''","timeout_s":2}'   # neither survives
+$ … '{"command":"trap \"\" TERM; sleep 33","timeout_s":1}'              # SIGKILL after 2 s, 3.0 s total
+$ printf 'say hi\n' | tinyagent-swift
+<cwd> · coder · gpt-6-luna · 0/1M
+> [coder] Hi!
+<cwd> · coder · gpt-6-luna · 386/1M
+>                                                                 # exit 0, no ESC bytes
+```
+
+SIGINT was driven through a fifo while the REPL streamed "numbers 1 to 400". The stream stopped at 23 and printed `[cancelled]`, the partial reply was logged with `stop_reason:"cancelled"`, the next turn ("still here") worked, and a second SIGINT at the idle prompt exited 0. Under `script` (a pty), only SGR sequences appear. With `NO_COLOR=1` there are none.
+
+**LOC.** 2,986 → 2,034 (−952). The TUI renderer and `SessionMeta` account for most of it. Added `Session.swift` 246, `Tools.swift` 407, `Config.swift` 69, `AgentHarness.swift` 94, plugin + generator 62. `main.swift` is now 420.
+
+**Spec notes.**
+
+1. The spec puts `git_branch` in `session_start` (Session metadata section) but leaves it out of the example line. I write it when known and omit it otherwise.
+2. "Entries are written in order: … one standalone `tool_use` entry per call → the matching `tool_result`" could mean all `tool_use` entries first or interleaved per call. I interleave them (`tool_use`, `tool_result`, `tool_use`, …).
+3. Whether a *cancelled* reply may log its partial text isn't stated (only provider errors are excluded). I keep it when it is non-empty, with `stop_reason:"cancelled"` and no `usage`.
