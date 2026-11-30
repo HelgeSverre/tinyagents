@@ -2,531 +2,341 @@
 ;;
 ;; One file, read top to bottom:
 ;;
-;;   ANSI + status line + line-buffered REPL (step 1, degraded: sema has no
-;;     raw-stdin, so input is `io/read-line` and Esc-cancel is impossible).
+;;   Output + cancel: color only on a TTY, a SIGINT flag polled by every
+;;     in-flight loop (sema defers signals to `sys/check-signals`).
 ;;   Session log (step 4): append-only `~/.tinyagent/sessions/<ulid>.jsonl`,
-;;     plain maps dispatched on `:type`, `--resume <id>|last` replays it.
+;;     the only state. `--resume <id>|last` reads it back, cwd included.
 ;;   Tools (step 5): read / write / bash / grep, each returning
-;;     `{:content :is_error :truncated :original_bytes}`.
-;;   Providers + agent loop (steps 2, 3, 6 and the provider half of 7):
-;;     per-agent provider/model resolution from the environment, request
-;;     builders for the OpenAI Chat Completions and Anthropic Messages wire
-;;     formats, one SSE walker per format, and a loop that rebuilds the
-;;     request from the session log on every turn.
+;;     `{:content :is_error :truncated :original_bytes}`. `bash` runs under
+;;     `proc/spawn` (own process group) and streams while it runs.
+;;   Providers + agent loop (steps 2, 3, 6): per-agent provider/model
+;;     resolution, one request builder and one SSE fold per wire format, and a
+;;     loop that rebuilds (and repairs) the request from the log every turn.
 ;;
-;; Why raw `http/post` and not sema's native `llm/chat`: the native client
-;; picks `max_tokens` vs `max_completion_tokens` and `reasoning_effort` by
-;; sniffing the base URL (non-official URLs get `max_tokens`), and runs its
-;; own tool loop over its own message shape. The spec wants exact control of
-;; the wire body and a provider-neutral JSONL log, so we encode the bodies
-;; ourselves. See JOURNAL §2026-11-30.
+;; Network streaming: sema's `http/post` buffers the whole body and the stdlib
+;; has no streaming HTTP client, so agent turns POST through `curl -N` under
+;; `proc/spawn` and fold SSE frames as `proc/read-stdout` delivers them. The
+;; key and body travel on curl's stdin (`-K -`), never on its command line.
+;; `--debug-prompt` (non-streaming by contract) still uses `http/post`.
 ;;
-;; `http/post` buffers the whole response body (true in sema 1.13 and 2.0),
-;; so SSE is parsed after the request returns: the parser and the per-delta
-;; render path are real, network-level streaming is not.
+;; Why not sema's `llm/chat` / `llm/stream`: they pick `max_tokens` vs
+;; `max_completion_tokens` by sniffing the base URL, run their own tool loop,
+;; and `llm/stream` hides usage, stop reason and tool calls. See JOURNAL.
 ;;
 ;; Sema findings worth keeping close to the code:
-;;   - `file/mkdir` is recursive; `file/append` creates the file.
-;;   - `json/encode` sorts keys alphabetically and keeps keyword dashes, so
-;;     every wire/JSONL key is an underscore keyword (`:is_error`).
-;;   - `json/decode` returns keyword-keyed maps and lists for arrays; it
-;;     raises on bad input, so every decode of foreign text sits in `try`.
+;;   - `json/encode` sorts keys and keeps keyword dashes: every wire/JSONL key
+;;     is an underscore keyword (`:is_error`).
+;;   - `json/decode` returns keyword-keyed maps and raises on bad input.
 ;;   - `\xHH;` keeps its semicolon in output; use `\u00HH` for ESC.
 
 ;; ----------------------------------------------------------------------------
-;; ANSI helpers. sema's \xHH; escape keeps the semicolon as output, so we use
-;; \u001b (4-digit unicode escape) for ESC instead.
+;; Output. Color only when stdout is a TTY and NO_COLOR is unset or empty.
+;; Sema can only test stdin for a TTY (`sys/interactive?`); stdout is probed
+;; by handing the terminal to `sh -c '[ -t 1 ]'` with `proc/run`, which itself
+;; refuses to run without a TTY on stdin. No TTY on stdin → no color.
 ;; ----------------------------------------------------------------------------
+
 (def ESC "\u001b")
-(def RESET  (str ESC "[0m"))
-(def BOLD   (str ESC "[1m"))
-(def DIM    (str ESC "[2m"))
-(def CYAN   (str ESC "[36m"))
-(def GREEN  (str ESC "[32m"))
-(def GRAY   (str ESC "[90m"))
+(def COLOR? false)
+
+(defn stdout-tty? ()
+  (try (= (proc/run (list "sh" "-c" "[ -t 1 ]")) 0)
+       (catch e false)))
+
+(defn init-color! ()
+  (let ((nc (env "NO_COLOR")))
+    (set! COLOR? (if (and (or (= nc nil) (= nc "")) (sys/interactive?))
+                     (stdout-tty?)
+                     false))))
 
 (defn wrap (code s)
-  (str ESC "[" code "m" s RESET))
+  (if COLOR? (str ESC "[" code "m" s ESC "[0m") s))
 
-(defn dim (s)    (wrap "2"  s))
-(defn bold (s)   (wrap "1"  s))
-(defn cyan (s)   (wrap "36" s))
-(defn green (s)  (wrap "32" s))
-(defn gray (s)   (wrap "90" s))
+(defn dim (s)   (wrap "2"  s))
+(defn bold (s)  (wrap "1"  s))
+(defn cyan (s)  (wrap "36" s))
+(defn green (s) (wrap "32" s))
 
-;; ----------------------------------------------------------------------------
-;; Terminal size — shell out to tput. Falls back to 80x24 on any failure.
-;; ----------------------------------------------------------------------------
-(defn parse-size ()
-  (let ((r (shell "tput cols 2>/dev/null; tput lines 2>/dev/null")))
-    (if (= (get r :exit-code) 0)
-        (let ((parts (string/split (string/trim (get r :stdout)) "\n")))
-          (if (= (length parts) 2)
-              (list (string/to-number (nth parts 0))
-                    (string/to-number (nth parts 1)))
-              (list 80 24)))
-        (list 80 24))))
+(defn say (s) (display s) (newline))
+(defn print-error (msg) (io/println-error (str "error: " msg)))
+
+(defn fail (code msg)
+  (print-error msg)
+  (exit code))
 
 ;; ----------------------------------------------------------------------------
-;; Status model.
+;; Cancel. `sys/on-signal` installs a SA_RESTART handler that only raises a
+;; flag; callbacks run when we call `sys/check-signals`, which every polling
+;; loop (curl stream, bash tool) does between reads.
 ;; ----------------------------------------------------------------------------
+
+(def CANCELLED false)
+(def SIGINT-INSTALLED false)
+
+(defn install-sigint! ()
+  (when (not SIGINT-INSTALLED)
+    (sys/on-signal :int (fn () (set! CANCELLED true)))
+    (set! SIGINT-INSTALLED true)))
+
+(defn cancelled? ()
+  (sys/check-signals)
+  CANCELLED)
+
+(defn clear-cancel! ()
+  (sys/check-signals)
+  (set! CANCELLED false))
+
+;; ----------------------------------------------------------------------------
+;; Time and IDs.
+;; ----------------------------------------------------------------------------
+
+;; RFC 3339 UTC with milliseconds. `time/format` formats UTC.
+(defn iso-now ()
+  (let* ((now (time/now))
+         (sec (int now))
+         (ms (int (* (- now sec) 1000))))
+    (str (time/format sec "%Y-%m-%dT%H:%M:%S")
+         "." (cond ((< ms 10) "00") ((< ms 100) "0") (else ""))
+         ms "Z")))
+
+;; ULID: 48-bit millisecond timestamp (10 Crockford chars) + 80 random bits
+;; (16 chars). Sema integers are 64-bit, so the timestamp survives.
+(def ULID-ALPHABET "0123456789ABCDEFGHJKMNPQRSTVWXYZ")
+
+(defn ulid-char (i) (string/slice ULID-ALPHABET i (+ i 1)))
+
+(defn ulid-encode-int (n width acc)
+  (if (= width 0)
+      acc
+      (ulid-encode-int (int (/ n 32)) (- width 1) (str (ulid-char (mod n 32)) acc))))
+
+(defn ulid-random-chars (n acc)
+  (if (= n 0)
+      acc
+      (ulid-random-chars (- n 1) (str acc (ulid-char (int (* (math/random) 32)))))))
+
+(defn ulid ()
+  (str (ulid-encode-int (int (* (time/now) 1000)) 10 "")
+       (ulid-random-chars 16 "")))
+
+;; ----------------------------------------------------------------------------
+;; Session state. Only identity lives in globals; everything a status line
+;; needs is derived from the log.
+;; ----------------------------------------------------------------------------
+
+(def SESSION-ID nil)
+(def SESSION-PATH nil)
+(def SESSION-CWD (sys/cwd))
+(def ACTIVE-AGENT "coder")
+
+(defn sessions-dir () (str (sys/home-dir) "/.tinyagent/sessions"))
+
+(defn ensure-sessions-dir ()
+  ;; Sema has no chmod builtin; sessions hold tool output, so 0700.
+  (let ((dir (sessions-dir)))
+    (when (not (file/exists? dir)) (file/mkdir dir))
+    (try (shell "chmod" "700" dir) (catch e nil))))
+
+(def GIT-BRANCH nil)
+
+(defn git-branch ()
+  (when (= GIT-BRANCH nil)
+    (set! GIT-BRANCH
+          (let ((r (try (shell "git" "rev-parse" "--abbrev-ref" "HEAD" {:cwd SESSION-CWD})
+                        (catch e nil))))
+            (if (and (map? r) (= (get r :exit-code) 0))
+                (string/trim (get r :stdout))
+                "no git"))))
+  GIT-BRANCH)
+
+(defn append-entry (entry)
+  (file/append SESSION-PATH (str (json/encode entry) "\n")))
+
+(defn entry (type fields)
+  (assoc (assoc (assoc fields :type type) :id (ulid)) :ts (iso-now)))
+
+(defn open-new-session (agent model)
+  (ensure-sessions-dir)
+  (set! SESSION-ID (ulid))
+  (set! SESSION-PATH (str (sessions-dir) "/" SESSION-ID ".jsonl"))
+  (append-entry (entry "session_start"
+                       {:cwd SESSION-CWD :git_branch (git-branch)
+                        :agent agent :model model})))
+
+(defn read-session-entries ()
+  (if (or (= SESSION-PATH nil) (not (file/exists? SESSION-PATH)))
+      (list)
+      (filter map?
+              (map (fn (line)
+                     (if (= (string/trim line) "") nil (try (json/decode line) (catch e nil))))
+                   (file/read-lines SESSION-PATH)))))
+
+(defn find-last-session-id ()
+  ;; ULIDs sort by time, and `file/glob` sorts by name.
+  (let ((files (file/glob (str (sessions-dir) "/*.jsonl"))))
+    (if (empty? files)
+        nil
+        (string/replace (path/basename (nth files (- (length files) 1))) ".jsonl" ""))))
+
+(defn reopen-session (id-or-last)
+  ;; Everything comes from the .jsonl: cwd from `session_start`.
+  (let ((id (if (= id-or-last "last") (find-last-session-id) id-or-last)))
+    (when (or (= id nil) (not (file/exists? (str (sessions-dir) "/" id ".jsonl"))))
+      (fail 2 (str "no session to resume: " id-or-last)))
+    (set! SESSION-ID id)
+    (set! SESSION-PATH (str (sessions-dir) "/" id ".jsonl"))
+    (let* ((entries (read-session-entries))
+           (start (if (empty? entries) nil (first entries)))
+           (cwd (if (map? start) (get start :cwd) nil)))
+      (cond
+        ((= cwd nil) nil)
+        ((file/is-directory? cwd) (set! SESSION-CWD cwd))
+        (else (print-error (str "session cwd " cwd " is gone; using " SESSION-CWD)))))))
+
+(defn log-user-message (text agent)
+  (append-entry (entry "message" {:role "user" :agent agent
+                                  :content (list {:type "text" :text text})})))
+
+(defn log-assistant-turn (turn agent)
+  (append-entry (entry "message" {:role "assistant" :agent agent
+                                  :content (get turn :content)
+                                  :usage (get turn :usage)
+                                  :stop_reason (get turn :stop-reason)})))
+
+(defn log-tool-use (call-id name input agent)
+  (append-entry (entry "tool_use" {:agent agent :call_id call-id :name name :input input})))
+
+(defn log-tool-result (call-id result agent)
+  ;; Stored in full: later requests are rebuilt from the log.
+  (append-entry (entry "tool_result" {:agent agent :call_id call-id
+                                      :is_error (or (get result :is_error) false)
+                                      :content (or (get result :content) "")
+                                      :truncated (or (get result :truncated) false)
+                                      :original_bytes (or (get result :original_bytes) 0)})))
+
+;; ----------------------------------------------------------------------------
+;; Status line: `<cwd> · <agent> · <model> · <used>/<budget>`, where <used> is
+;; the last assistant turn's input+output tokens for this agent.
+;; ----------------------------------------------------------------------------
+
 (defn context-window ()
-  (let ((v (env-set "TINYAGENT_CONTEXT_WINDOW")))
-    (if (= v nil) 1000000 (string/to-number v))))
-
-(defn current-status ()
-  ;; Derived on every redraw: the agent's resolved provider/model and the
-  ;; session's running token total against the context window.
-  (let ((spec (agent-spec SESSION-LAST-AGENT)))
-    {:cwd (tilde-path (sys/cwd))
-     :agent SESSION-LAST-AGENT
-     :model (get spec :model)
-     :tokens-used (+ SESSION-TOKENS-IN SESSION-TOKENS-OUT)
-     :tokens-budget (context-window)}))
+  (let* ((v (env-set "TINYAGENT_CONTEXT_WINDOW"))
+         (n (if (= v nil) nil (string/to-number v))))
+    (if (number? n) n 1000000)))
 
 (defn tilde-path (p)
   (let ((home (sys/home-dir)))
-    (if (string/starts-with? p home)
-        (str "~" (string/slice p (string/length home)))
-        p)))
+    (if (string/starts-with? p home) (str "~" (string/slice p (string/length home))) p)))
 
 (defn fmt-count (n)
   (cond ((>= n 1000000) (str (/ (round (/ n 100000)) 10) "M"))
         ((>= n 1000) (str (/ (round (/ n 100)) 10) "k"))
         (else (str n))))
 
-(defn status-line (status)
-  (str (get status :cwd)
-       " \u00b7 " (get status :agent)
-       " \u00b7 " (get status :model)
-       " \u00b7 " (fmt-count (get status :tokens-used))
-       "/" (fmt-count (get status :tokens-budget))))
+(defn context-used (agent)
+  (foldl (fn (acc e)
+           (if (and (= (get e :type) "message") (= (get e :role) "assistant")
+                    (= (get e :agent) agent) (map? (get e :usage)))
+               (+ (or (get (get e :usage) :in) 0) (or (get (get e :usage) :out) 0))
+               acc))
+         0
+         (read-session-entries)))
+
+(defn status-line ()
+  (str (tilde-path SESSION-CWD)
+       " · " ACTIVE-AGENT
+       " · " (get (agent-spec ACTIVE-AGENT) :model)
+       " · " (fmt-count (context-used ACTIVE-AGENT))
+       "/" (fmt-count (context-window))))
 
 ;; ----------------------------------------------------------------------------
-;; Footer: 3 content lines framed by a separator. We re-emit it after every
-;; submit so it stays near the cursor. A true fixed-bottom footer needs raw
-;; mode; see JOURNAL for the upstream gap.
-;; ----------------------------------------------------------------------------
-(defn draw-footer (buffer cols)
-  (let ((status (current-status))
-        (sep (string/repeat "\u2500" (min 60 (max 10 (- cols 2))))))
-    (display (gray sep)) (newline)
-    (display (cyan (status-line status))) (newline)
-    (display (bold "> ")) (display buffer) (newline)
-    (display (dim "Enter submit \u00b7 Ctrl-D exit \u00b7 / commands")) (newline)
-    (display (gray sep)) (newline)))
-
-;; ----------------------------------------------------------------------------
-;; Input handling. Commands starting with "/" are intercepted; the only one
-;; today is /exit. Everything else flushes as a user line into scrollback.
-;; ----------------------------------------------------------------------------
-(defn user-line (text)
-  (display (bold "> "))
-  (display text)
-  (newline))
-
-(defn handle-command (cmd cols)
-  (cond
-    ((= cmd "/exit") :exit)
-    ((= cmd "/quit") :exit)
-    ((= cmd "/help")
-     (display (dim "  commands: /exit /quit /help")) (newline)
-     :continue)
-    (else
-     (display (dim (str "  unknown command: " cmd))) (newline)
-     :continue)))
-
-;; ----------------------------------------------------------------------------
-;; Main loop.
-;; ----------------------------------------------------------------------------
-(defn read-submit-loop (interactive?)
-  (let ((line (io/read-line)))
-    (cond
-      ;; sema 2.0 returns nil on EOF (1.13 returned ""). On interactive, also treat
-      ;; empty as "nothing to do"; real Ctrl-D closes stdin which also
-      ;; yields empty, so in practice empty = exit in both modes. We trade
-      ;; "can't send an empty message" for a clean Ctrl-D path — acceptable
-      ;; for step 1.
-      ((or (= line nil) (= line ""))
-       (display (dim "  (eof) bye.")) (newline)
-       :exit)
-
-      ((string/starts-with? line "/")
-       (let ((size (parse-size)))
-         (let ((cols (nth size 0)))
-           (let ((res (handle-command line cols)))
-             (if (= res :exit)
-                 :exit
-                 (begin
-                   (draw-footer "" cols)
-                   (read-submit-loop interactive?)))))))
-
-      (else
-       (user-line line)
-       ;; Run the full agent loop on every Enter. Tokens render as text
-       ;; deltas are parsed out of each turn's HTTP-buffered SSE body.
-       (log-user-message line SESSION-LAST-AGENT)
-       (display (green (str "[" SESSION-LAST-AGENT "] ")))
-       (tui-run-agent line)
-       (let ((size (parse-size)))
-         (let ((cols (nth size 0)))
-           (draw-footer "" cols)
-           (read-submit-loop interactive?)))))))
-
-(defn welcome (cols)
-  (let ((spec (agent-spec SESSION-LAST-AGENT)))
-    (display (green (str "[" SESSION-LAST-AGENT "] tinyagent-sema \u00b7 "
-                         (get spec :provider) "/" (get spec :model))))
-    (newline))
-  (display (dim "  line-buffered input (sema exposes no raw stdin)"))
-  (newline)
-  (draw-footer "" cols))
-
-;; ----------------------------------------------------------------------------
-;; Step 4 — session log (JSONL) + meta + resume.
+;; Replay (`--resume` in the REPL).
 ;; ----------------------------------------------------------------------------
 
-;; Mutable globals: session state. sema has no atom/ref — `set!` on a `def`
-;; works on globals, so we keep a handful of them.
-(def SESSION-ID nil)            ;; ULID string for the current session
-(def SESSION-PATH nil)          ;; path to <ulid>.jsonl
-(def SESSION-META-PATH nil)     ;; path to <ulid>.meta.json
-(def SESSION-CREATED-AT nil)    ;; ISO-8601 timestamp
-(def SESSION-ENTRY-COUNT 0)     ;; number of entries appended
-(def SESSION-TOKENS-IN 0)
-(def SESSION-TOKENS-OUT 0)
-(def SESSION-TOKENS-CACHE-READ 0)
-(def SESSION-LAST-AGENT "coder")
-(def SESSION-LAST-MODEL nil)
-(def META-FLUSH-EVERY 20)
-
-(defn sessions-dir ()
-  (str (sys/home-dir) "/.tinyagent/sessions"))
-
-(defn ensure-sessions-dir ()
-  ;; file/mkdir is NOT recursive in sema 1.13; walk parents ourselves.
-  (let ((home-ta (str (sys/home-dir) "/.tinyagent"))
-        (sess    (sessions-dir)))
-    (when (not (file/exists? home-ta)) (file/mkdir home-ta))
-    (when (not (file/exists? sess))    (file/mkdir sess))))
-
-;; ---- ISO-8601 UTC timestamp -------------------------------------------------
-;; Sema 1.13 has `time/now` (float epoch-seconds, fractional ms) and
-;; `time/format` (strftime-style). We format the seconds portion and splice
-;; the millisecond fraction manually since strftime's `%f`/`%N` specifiers
-;; aren't portable.
-(defn iso-now ()
-  (let* ((now-sec (time/now))
-         (sec-int (int now-sec))
-         (ms      (int (* (- now-sec sec-int) 1000)))
-         (base    (time/format sec-int "%Y-%m-%dT%H:%M:%S"))
-         (ms-str  (cond ((< ms 10)  (str "00" ms))
-                        ((< ms 100) (str "0" ms))
-                        (else       (str ms)))))
-    (str base "." ms-str "Z")))
-
-;; ---- ULID (Crockford base32) ------------------------------------------------
-;; 26 chars: 10 for timestamp (ms since epoch, base32) + 16 random.
-(def ULID-ALPHABET "0123456789ABCDEFGHJKMNPQRSTVWXYZ")
-
-(defn ulid-char (i)
-  (string/slice ULID-ALPHABET i (+ i 1)))
-
-(defn ulid-encode-int (n width acc)
-  (if (= width 0) acc
-      (ulid-encode-int (int (/ n 32))
-                       (- width 1)
-                       (str (ulid-char (mod n 32)) acc))))
-
-(defn ulid-random-chars (n acc)
-  (if (= n 0) acc
-      (ulid-random-chars (- n 1)
-                         (str acc (ulid-char (int (* (math/random) 32)))))))
-
-(defn ulid ()
-  (let ((ms (int (* (time/now) 1000))))
-    (str (ulid-encode-int ms 10 "")
-         (ulid-random-chars 16 ""))))
-
-;; ---- Entry id (used in the :id field of every entry). 16 random base32
-;; chars. Not a full ULID — the session-wide ULID covers time ordering.
-(defn entry-id ()
-  (ulid-random-chars 16 ""))
-
-;; ---- JSONL append -----------------------------------------------------------
-;; `json/encode` in sema sorts keys alphabetically (probed). Fine for our
-;; use — `jq 'select(.type=="message")'` only cares about the type field.
-;; We append `<json>\n` to the session file.
-(defn append-entry (entry)
-  (when (not (= SESSION-PATH nil))
-    (file/append SESSION-PATH (str (json/encode entry) "\n"))
-    (set! SESSION-ENTRY-COUNT (+ SESSION-ENTRY-COUNT 1))
-    (when (= (mod SESSION-ENTRY-COUNT META-FLUSH-EVERY) 0)
-      (write-meta))))
-
-(defn log-session-start (agent model cwd)
-  (append-entry {:type "session_start"
-                 :id (entry-id)
-                 :ts (iso-now)
-                 :cwd cwd
-                 :agent agent
-                 :model model}))
-
-(defn log-user-message (text agent)
-  (append-entry {:type "message"
-                 :id (entry-id)
-                 :ts (iso-now)
-                 :role "user"
-                 :agent agent
-                 :content (list {:type "text" :text text})}))
-
-(defn log-assistant-message (text agent model usage stop-reason)
-  ;; usage is either nil or a map {:in :out :cache_read}; sema's keyword
-  ;; rendering produces `in`/`out`/`cache_read` as JSON keys.
-  (let ((base {:type "message"
-               :id (entry-id)
-               :ts (iso-now)
-               :role "assistant"
-               :agent agent
-               :content (list {:type "text" :text text})
-               :stop_reason stop-reason}))
-    (append-entry (if (= usage nil) base (assoc base :usage usage)))
-    (when (not (= usage nil))
-      (set! SESSION-TOKENS-IN   (+ SESSION-TOKENS-IN   (or (get usage :in) 0)))
-      (set! SESSION-TOKENS-OUT  (+ SESSION-TOKENS-OUT  (or (get usage :out) 0)))
-      (set! SESSION-TOKENS-CACHE-READ
-            (+ SESSION-TOKENS-CACHE-READ (or (get usage :cache_read) 0))))))
-
-;; ---- meta.json --------------------------------------------------------------
-;; Rewritten (not appended) on clean exit and every N entries.
-(defn write-meta ()
-  (when (not (= SESSION-META-PATH nil))
-    (let ((meta {:id SESSION-ID
-                 :created_at SESSION-CREATED-AT
-                 :updated_at (iso-now)
-                 :pwd (sys/cwd)
-                 :git_branch ""
-                 :last_agent SESSION-LAST-AGENT
-                 :last_model SESSION-LAST-MODEL
-                 :entry_count SESSION-ENTRY-COUNT
-                 :tokens {:in SESSION-TOKENS-IN
-                          :out SESSION-TOKENS-OUT
-                          :cache_read SESSION-TOKENS-CACHE-READ}}))
-      (file/write SESSION-META-PATH (json/encode meta)))))
-
-;; ---- Session open -----------------------------------------------------------
-(defn open-new-session (agent model)
-  (ensure-sessions-dir)
-  (set! SESSION-ID (ulid))
-  (set! SESSION-PATH (str (sessions-dir) "/" SESSION-ID ".jsonl"))
-  (set! SESSION-META-PATH (str (sessions-dir) "/" SESSION-ID ".meta.json"))
-  (set! SESSION-CREATED-AT (iso-now))
-  (set! SESSION-ENTRY-COUNT 0)
-  (set! SESSION-LAST-AGENT agent)
-  (set! SESSION-LAST-MODEL model)
-  (log-session-start agent model (sys/cwd))
-  (write-meta))
-
-(defn reopen-session (id)
-  ;; Used by --resume: file already exists; we keep appending to it and
-  ;; refresh the meta's updated_at on close.
-  (ensure-sessions-dir)
-  (set! SESSION-ID id)
-  (set! SESSION-PATH (str (sessions-dir) "/" id ".jsonl"))
-  (set! SESSION-META-PATH (str (sessions-dir) "/" id ".meta.json"))
-  (set! SESSION-CREATED-AT (iso-now))
-  ;; Best-effort: count existing lines so N=20 flush continues to fire.
-  (let ((existing (if (file/exists? SESSION-PATH)
-                      (file/read-lines SESSION-PATH)
-                      (list))))
-    (set! SESSION-ENTRY-COUNT (length existing))))
-
-(defn close-session ()
-  (write-meta))
-
-;; ---- Resume: find-last + replay --------------------------------------------
-(defn find-last-session-id ()
-  ;; file/glob returns entries sorted alphabetically; ULIDs sort by time
-  ;; (the 10-char timestamp prefix is big-endian base32), so the last entry
-  ;; is the most recent session.
-  (let ((files (file/glob (str (sessions-dir) "/*.jsonl"))))
-    (if (= (length files) 0)
-        nil
-        (let ((path (nth files (- (length files) 1))))
-          (extract-ulid-from-path path)))))
-
-(defn extract-ulid-from-path (path)
-  ;; `/Users/.../.tinyagent/sessions/<ulid>.jsonl` → `<ulid>`.
-  (let ((parts (string/split path "/")))
-    (let ((filename (nth parts (- (length parts) 1))))
-      (let ((dot (string/split filename ".")))
-        (nth dot 0)))))
+(defn blocks-text (blocks)
+  (string/join (map (fn (b) (or (get b :text) "")) (filter text-block? (or blocks (list)))) ""))
 
 (defn render-entry (e)
-  ;; Replay dispatch: plain-map + cond on :type.
   (let ((t (get e :type)))
     (cond
       ((= t "session_start")
-       (display (dim (str "  [session " (get e :id) " started at " (get e :ts) "]")))
-       (newline))
-
+       (say (dim (str "  [session " SESSION-ID " · " (get e :cwd) " · " (get e :ts) "]"))))
+      ((and (= t "message") (= (get e :role) "user"))
+       (say (str (bold "> ") (blocks-text (get e :content)))))
       ((= t "message")
-       (let ((role (get e :role))
-             (content (get e :content)))
-         (cond
-           ((= role "user")
-            (display (bold "> ")) (display (message-text content)) (newline))
-           ((= role "assistant")
-            (display (green "[coder] ")) (display (message-text content)) (newline))
-           (else
-            (display (dim (str "  [" role "] "))) (display (message-text content)) (newline)))))
-
+       (let ((text (blocks-text (get e :content))))
+         (when (not (= text ""))
+           (say (str (green (str "[" (or (get e :agent) "coder") "] ")) text)))))
       ((= t "tool_use")
-       (display (dim (str "  [tool_use " (get e :name) "]"))) (newline))
+       (say (dim (str "  ∘ " (get e :name) "(" (render-tool-arg-sample (get e :input)) ")"))))
+      (else nil))))
 
-      ((= t "tool_result")
-       (display (dim "  [tool_result]")) (newline))
-
-      ((= t "delegate_start")
-       (display (dim (str "  [delegate " (get e :from) " -> " (get e :to) "]"))) (newline))
-
-      ((= t "delegate_end")
-       (display (dim "  [delegate_end]")) (newline))
-
-      (else
-       (display (dim (str "  [unknown entry: " t "]"))) (newline)))))
-
-(defn message-text (content)
-  ;; `content` is a list of blocks; concatenate the text blocks.
-  (cond
-    ((= content nil) "")
-    ((= (length content) 0) "")
-    (else
-     (let ((b (nth content 0)))
-       (str (if (= (get b :type) "text") (or (get b :text) "") "")
-            (message-text (rest content)))))))
-
-(defn replay-session (id)
-  (let ((path (str (sessions-dir) "/" id ".jsonl")))
-    (if (not (file/exists? path))
-        (begin
-          (io/println-error (str "error: session not found: " id))
-          (exit 1))
-        (begin
-          (display (dim (str "== replaying session " id " ==")))
-          (newline)
-          (replay-lines (file/read-lines path))
-          (display (dim "== end of replay ==")) (newline)))))
-
-(defn replay-lines (lines)
-  (cond
-    ((= (length lines) 0) nil)
-    (else
-     (let ((line (nth lines 0)))
-       (when (not (= (string/trim line) ""))
-         (let ((entry (try (json/decode line) (catch e nil))))
-           (when (not (= entry nil))
-             (render-entry entry))))
-       (replay-lines (rest lines))))))
+(defn replay-session ()
+  (say (dim (str "== replaying session " SESSION-ID " ==")))
+  (for-each render-entry (read-session-entries))
+  (say (dim "== end of replay ==")))
 
 ;; ----------------------------------------------------------------------------
-;; Step 5 — Tools (read / write / bash / grep).
-;;
-;; Every tool is a function that takes a sema map (already json/decoded from a
-;; JSON string) and returns a map of the shape
-;;
-;;     {:content "..."           ;; stringified payload
-;;      :is_error <bool>         ;; non-zero exit / binary file / missing path
-;;      :truncated <bool>        ;; output was clipped to fit the cap
-;;      :original_bytes N}       ;; size of the un-truncated payload
-;;
-;; Keys use underscores so `json/encode` produces `is_error` / `original_bytes`
-;; directly — Anthropic's tool-result envelope expects snake_case. Keywords
-;; with dashes (`:is-error`) encode as `"is-error"` with the dash preserved.
-;;
-;; Nothing wires into the agent loop yet — that's step 6. This step only
-;; publishes the four tools + JSON schemas + a `--tool-test` CLI branch so we
-;; can exercise each tool in isolation from shell scripts.
+;; Tools (read / write / bash / grep). Each returns
+;;   {:content "..." :is_error bool :truncated bool :original_bytes N}
+;; Relative paths and commands resolve against the session cwd: sema has no
+;; chdir, and a resumed session keeps the cwd from its `session_start`.
 ;; ----------------------------------------------------------------------------
 
-;; Output caps for bash + grep (per SPEC: 100KB / 2000 lines).
 (def TOOL-OUTPUT-BYTE-CAP 102400)
 (def TOOL-OUTPUT-LINE-CAP 2000)
-;; Default line limit for the `read` tool.
 (def READ-DEFAULT-LIMIT 2000)
-;; Default timeout for the `bash` tool (seconds).
 (def BASH-DEFAULT-TIMEOUT 120)
 
-;; ---- small helpers ----------------------------------------------------------
-
 (defn tool-result (content is-error truncated original-bytes)
-  {:content content
-   :is_error is-error
-   :truncated truncated
-   :original_bytes original-bytes})
+  {:content content :is_error is-error :truncated truncated :original_bytes original-bytes})
 
 (defn tool-error (msg)
-  ;; `original_bytes` counts the error string itself — harmless and lets the
-  ;; agent-loop renderer treat all tool_results uniformly.
-  (tool-result msg true false (string/length msg)))
-
-(defn truthy? (v)
-  (not (or (= v nil) (= v false))))
+  (tool-result msg true false (string/byte-length msg)))
 
 (defn arg-or (args k default)
-  (let ((v (get args k)))
-    (if (= v nil) default v)))
+  (let ((v (get args k))) (if (= v nil) default v)))
 
-(defn clip-lines (lines cap)
-  ;; Returns (kept-lines truncated?). Operates on a list.
-  (if (> (length lines) cap)
-      (list (take cap lines) true)
-      (list lines false)))
+(defn resolve-path (p)
+  (if (string/starts-with? p "/") p (str SESSION-CWD "/" p)))
 
-(defn clip-bytes (s cap)
-  ;; Returns (kept-string truncated?). Uses char count as a proxy for bytes.
-  (if (> (string/length s) cap)
-      (list (string/take s cap) true)
-      (list s false)))
+(defn take-bytes (s cap)
+  ;; Longest prefix of at most `cap` UTF-8 bytes.
+  (let ((t (string/take s cap)))
+    (if (<= (string/byte-length t) cap)
+        t
+        (take-bytes t (- cap (- (string/byte-length t) cap))))))
+
+(defn cap-output (s)
+  ;; → (text truncated?) after the 2000-line / 100 KB caps.
+  (let* ((lines (string/split s "\n"))
+         (line-cut? (> (length lines) TOOL-OUTPUT-LINE-CAP))
+         (by-lines (if line-cut? (string/join (take TOOL-OUTPUT-LINE-CAP lines) "\n") s))
+         (byte-cut? (> (string/byte-length by-lines) TOOL-OUTPUT-BYTE-CAP)))
+    (list (if byte-cut? (take-bytes by-lines TOOL-OUTPUT-BYTE-CAP) by-lines)
+          (or line-cut? byte-cut?))))
 
 ;; ---- read -------------------------------------------------------------------
-;; `(tool-read {:path p :offset o :limit n})`
-;;   - Reads the whole file, rejects binary (UTF-8 error caught in try/catch).
-;;   - Applies (drop offset) + (take limit) over the line list.
-;;   - Records original byte count via `(file/info p)` :size.
 
 (defn tool-read (args)
   (let ((path (get args :path)))
     (cond
       ((= path nil) (tool-error "error: missing required arg \"path\""))
-      ((not (file/exists? path)) (tool-error (str "error: file not found: " path)))
+      ((not (file/exists? (resolve-path path))) (tool-error (str "error: file not found: " path)))
+      ((file/is-directory? (resolve-path path)) (tool-error (str "error: is a directory: " path)))
       (else
-       (let ((read-result (try (file/read path)
-                               (catch e (list :err (get e :message))))))
-         (cond
-           ;; Try returned an error list — the file is binary (or otherwise
-           ;; non-UTF-8), which we surface as a clear tool error.
-           ((and (list? read-result)
-                 (= (nth read-result 0) :err))
-            (tool-error (str "error: binary or non-UTF-8 file: " path)))
-           (else
-            (let* ((content read-result)
-                   (orig-bytes (get (file/info path) :size))
-                   (all-lines (string/split content "\n"))
-                   (offset (arg-or args :offset 0))
-                   (limit (arg-or args :limit READ-DEFAULT-LIMIT))
-                   (after-offset (if (> offset 0) (drop offset all-lines) all-lines))
-                   (clipped (clip-lines after-offset limit))
-                   (kept (nth clipped 0))
-                   (truncated (nth clipped 1))
-                   (joined (string/join kept "\n")))
-              (tool-result joined false truncated orig-bytes)))))))))
+       (let* ((full (resolve-path path))
+              (content (try (file/read full) (catch e nil))))
+         (if (= content nil)
+             (tool-error (str "error: binary or non-UTF-8 file: " path))
+             (let* ((offset (arg-or args :offset 0))
+                    (limit (arg-or args :limit READ-DEFAULT-LIMIT))
+                    (lines (drop offset (string/split content "\n")))
+                    (truncated (> (length lines) limit)))
+               (tool-result (string/join (take limit lines) "\n") false truncated
+                            (string/byte-length content)))))))))
 
 ;; ---- write ------------------------------------------------------------------
-;; `(tool-write {:path p :content c})`
-;;   - Creates parent dirs (one `file/mkdir` call — it IS recursive; the step-4
-;;     probing was wrong about single-level, see JOURNAL #12 retraction).
-;;   - Writes the file. Returns `{bytes_written: N}` as a JSON string.
 
 (defn tool-write (args)
   (let ((path (get args :path))
@@ -535,181 +345,172 @@
       ((= path nil) (tool-error "error: missing required arg \"path\""))
       ((= content nil) (tool-error "error: missing required arg \"content\""))
       (else
-       (let ((parent (path/dirname path)))
-         (when (and (not (= parent ""))
-                    (not (= parent "/"))
-                    (not (= parent "."))
-                    (not (file/exists? parent)))
-           (file/mkdir parent)))
-       (let ((write-result (try
-                             (begin (file/write path content) :ok)
-                             (catch e (get e :message)))))
-         (cond
-           ((= write-result :ok)
-            (let ((n (string/length content)))
-              (tool-result (json/encode {:bytes_written n}) false false n)))
-           (else
-            (tool-error (str "error: write failed: " write-result)))))))))
+       (let* ((full (resolve-path path))
+              (parent (path/dirname full)))
+         (when (and (not (= parent "")) (not (file/exists? parent)))
+           (file/mkdir parent))
+         (let ((err (try (begin (file/write full content) nil)
+                         (catch e (or (get e :message) "write failed")))))
+           (if (= err nil)
+               (let ((n (string/byte-length content)))
+                 (tool-result (json/encode {:bytes_written n}) false false n))
+               (tool-error (str "error: write failed: " err)))))))))
 
 ;; ---- bash -------------------------------------------------------------------
-;; `(tool-bash {:command c :timeout_s n})`
-;;   - Wraps with coreutils `timeout N bash -c <json-quoted-command>`. `shell`
-;;     is synchronous and doesn't expose signal control, so this is the only
-;;     practical way to bound runtime.
-;;   - Concatenates stdout + stderr. Caps at 100KB / 2000 lines.
-;;   - is_error = (exit-code ≠ 0). timeout (exit 124) surfaces as an error.
+;; `bash -c <command>` with stdin = /dev/null, in its own process group
+;; (`proc/spawn` sets pgid = pid). The wrapper prints its pid — the pgid — on
+;; stderr before exec'ing the real command, because sema exposes no pid for a
+;; handle and `proc/kill` only sends SIGKILL. Timeout or cancel: SIGTERM to
+;; the group, SIGKILL (`proc/kill`, group-wide) after 2 s. stdout and stderr
+;; are drained by sema's reader threads, so neither pipe can fill up.
+
+(def BASH-WRAPPER "printf '%s\\n' \"$$\" >&2; exec bash -c \"$1\" </dev/null")
+
+(defn show-tool-output (s)
+  (when (not (= s "")) (display (dim s))))
+
+(defn bash-absorb (st out err)
+  ;; The first stderr line is the wrapper's pid; everything else is output.
+  (let* ((pgid (get st :pgid))
+         (errbuf (str (get st :errbuf) err))
+         (nl (if (= pgid nil) (string/index-of errbuf "\n") nil))
+         (st1 (cond
+                ((not (= pgid nil)) (assoc st :errbuf ""))
+                ((= nl nil) (assoc st :errbuf errbuf))
+                (else (assoc (assoc st :pgid (string/slice errbuf 0 nl)) :errbuf ""))))
+         (err-out (cond ((not (= pgid nil)) err)
+                        ((= nl nil) "")
+                        (else (string/slice errbuf (+ nl 1)))))
+         (chunk (str out err-out)))
+    (show-tool-output chunk)
+    (assoc st1 :out (str (get st1 :out) chunk))))
+
+(defn wait-exit (h ms-left)
+  (when (and (> ms-left 0) (proc/running? h))
+    (sleep 50)
+    (wait-exit h (- ms-left 50))))
+
+(defn bash-kill (h st)
+  (let ((pgid (get st :pgid)))
+    (when (and (string? pgid) (> (string/length pgid) 0) (number? (string/to-number pgid)))
+      (try (shell "kill" "-TERM" "--" (str "-" pgid)) (catch e nil))
+      (wait-exit h 2000)))
+  (proc/kill h))
+
+(defn bash-drain (h st n)
+  ;; After the leader exits, collect what is still in flight without
+  ;; `proc/wait`, which would block on a background job holding the pipes.
+  (let* ((o (proc/read-stdout h))
+         (e (proc/read-stderr h))
+         (st2 (bash-absorb st o e)))
+    (if (or (= n 0) (and (= o "") (= e "") (< n 10)))
+        st2
+        (begin (sleep 15) (bash-drain h st2 (- n 1))))))
+
+(defn bash-pump (h st deadline)
+  (let ((code (proc/exit-code h)))
+    (if (not (= code nil))
+        (assoc (bash-drain h st 10) :exit code)
+        (let* ((o (proc/read-stdout h))
+               (e (proc/read-stderr h))
+               (st2 (bash-absorb st o e)))
+          (cond
+            ((cancelled?) (bash-kill h st2) (assoc (bash-drain h st2 3) :cancelled true))
+            ((> (sys/elapsed) deadline) (bash-kill h st2) (assoc (bash-drain h st2 3) :timed-out true))
+            (else
+             (when (and (= o "") (= e "")) (sleep 10))
+             (bash-pump h st2 deadline)))))))
 
 (defn tool-bash (args)
   (let ((cmd (get args :command))
         (timeout-s (arg-or args :timeout_s BASH-DEFAULT-TIMEOUT)))
-    (cond
-      ((= cmd nil) (tool-error "error: missing required arg \"command\""))
-      (else
-       (let* ((wrapped (str "timeout " timeout-s " bash -c " (json/encode cmd)))
-              (r (shell wrapped))
-              (exit-code (get r :exit-code))
-              (combined (str (get r :stdout) (get r :stderr)))
-              (orig-bytes (string/length combined))
-              (all-lines (string/split combined "\n"))
-              (line-clip (clip-lines all-lines TOOL-OUTPUT-LINE-CAP))
-              (by-lines (string/join (nth line-clip 0) "\n"))
-              (line-truncated (nth line-clip 1))
-              (byte-clip (clip-bytes by-lines TOOL-OUTPUT-BYTE-CAP))
-              (final (nth byte-clip 0))
-              (byte-truncated (nth byte-clip 1))
-              (truncated (or line-truncated byte-truncated))
-              ;; Annotate timeout exits — 124 is coreutils-timeout's signal.
-              (note (cond
-                      ((= exit-code 124) (str "\n[tool:bash timed out after " timeout-s "s]"))
-                      (else ""))))
-         (tool-result (str final note)
-                      (not (zero? exit-code))
-                      truncated
-                      orig-bytes))))))
+    (if (= cmd nil)
+        (tool-error "error: missing required arg \"command\"")
+        (let ((h (try (proc/spawn (list "bash" "-c" BASH-WRAPPER "tinyagent-bash" cmd)
+                                  {:cwd SESSION-CWD})
+                      (catch e nil))))
+          (if (= h nil)
+              (tool-error "error: could not start bash")
+              (let* ((_ (proc/close-stdin h))
+                     (st (bash-pump h {:pgid nil :errbuf "" :out ""}
+                                    (+ (sys/elapsed) (* timeout-s 1000000000))))
+                     (_ (proc/close h))
+                     (out (get st :out))
+                     (capped (cap-output out))
+                     (status (cond
+                               ((get st :timed-out) (str "killed after " timeout-s "s timeout"))
+                               ((get st :cancelled) "cancelled by user (SIGINT)")
+                               (else (str "exit=" (get st :exit)))))
+                     (body (nth capped 0)))
+                (when (and (not (= out "")) (not (string/ends-with? out "\n"))) (newline))
+                (tool-result (str body (if (or (= body "") (string/ends-with? body "\n")) "" "\n") status)
+                             (not (= status "exit=0"))
+                             (nth capped 1)
+                             (string/byte-length out))))))))
 
 ;; ---- grep -------------------------------------------------------------------
-;; `(tool-grep {:pattern p :path p :glob g :case_insensitive? b})`
-;;   - Prefers `rg -n`. Falls back to `grep -R -n` if `rg` is missing.
-;;   - Applies same cap as bash.
-;;   - exit-code 1 from rg/grep means "no matches" — surfaced as non-error
-;;     with empty content (agent-friendly; the model can act on "no hits").
 
-(defn build-rg-command (pattern path glob case-insensitive?)
-  (let* ((case-flag (if case-insensitive? " -i" ""))
-         (glob-flag (if (and (not (= glob nil)) (not (= glob "")))
-                        (str " --glob " (json/encode glob))
-                        ""))
-         (target (if (or (= path nil) (= path "")) "." path)))
-    (str "rg -n --no-heading"
-         case-flag
-         glob-flag
-         " -- " (json/encode pattern)
-         " " (json/encode target))))
-
-(defn build-grep-fallback-command (pattern path glob case-insensitive?)
-  ;; `grep -R -n` doesn't support --glob; we apply --include if a glob is
-  ;; provided, which is the usual BSD/GNU grep shape.
-  (let* ((case-flag (if case-insensitive? " -i" ""))
-         (include-flag (if (and (not (= glob nil)) (not (= glob "")))
-                           (str " --include=" (json/encode glob))
-                           ""))
-         (target (if (or (= path nil) (= path "")) "." path)))
-    (str "grep -R -n"
-         case-flag
-         include-flag
-         " -e " (json/encode pattern)
-         " " (json/encode target))))
+(defn grep-argv (pattern path glob ci?)
+  (let ((target (if (or (= path nil) (= path "")) "." path))
+        (has-glob? (and (string? glob) (not (= glob "")))))
+    (if (not (= (sys/which "rg") nil))
+        (append (list "rg" "-n" "--no-heading")
+                (if ci? (list "-i") (list))
+                (if has-glob? (list "--glob" glob) (list))
+                (list "--" pattern target))
+        (append (list "grep" "-R" "-n")
+                (if ci? (list "-i") (list))
+                (if has-glob? (list (str "--include=" glob)) (list))
+                (list "-e" pattern target)))))
 
 (defn tool-grep (args)
   (let ((pattern (get args :pattern)))
-    (cond
-      ((= pattern nil) (tool-error "error: missing required arg \"pattern\""))
-      (else
-       (let* ((path (get args :path))
-              (glob (get args :glob))
-              (ci?  (truthy? (get args :case_insensitive)))
-              (have-rg? (not (= (sys/which "rg") nil)))
-              (cmd (if have-rg?
-                       (build-rg-command pattern path glob ci?)
-                       (build-grep-fallback-command pattern path glob ci?)))
-              (r (shell cmd))
-              (exit-code (get r :exit-code))
-              (combined (str (get r :stdout) (get r :stderr)))
-              (orig-bytes (string/length combined))
-              (line-clip (clip-lines (string/split combined "\n")
-                                     TOOL-OUTPUT-LINE-CAP))
-              (by-lines (string/join (nth line-clip 0) "\n"))
-              (line-truncated (nth line-clip 1))
-              (byte-clip (clip-bytes by-lines TOOL-OUTPUT-BYTE-CAP))
-              (final (nth byte-clip 0))
-              (byte-truncated (nth byte-clip 1))
-              (truncated (or line-truncated byte-truncated))
-              ;; rg/grep exit 1 means "no matches" — not an error for us.
-              (no-matches? (= exit-code 1))
-              (is-error (and (not (zero? exit-code)) (not no-matches?))))
-         (tool-result final is-error truncated orig-bytes))))))
+    (if (= pattern nil)
+        (tool-error "error: missing required arg \"pattern\"")
+        (let* ((argv (grep-argv pattern (get args :path) (get args :glob)
+                                (= (get args :case_insensitive) true)))
+               (r (apply shell (append argv (list {:cwd SESSION-CWD}))))
+               (code (get r :exit-code))
+               (combined (str (get r :stdout) (get r :stderr)))
+               (capped (cap-output combined)))
+          ;; exit 1 = no matches, which is an answer, not an error.
+          (tool-result (if (and (= code 1) (= combined "")) "no matches" (nth capped 0))
+                       (not (or (= code 0) (= code 1)))
+                       (nth capped 1)
+                       (string/byte-length combined))))))
 
-;; ---- JSON schemas -----------------------------------------------------------
-;; Kept as plain sema maps. Step 6's agent loop will `json/encode` these into
-;; the `tools: [...]` array sent to Anthropic. Schemas are also the contract
-;; we test against in `--tool-test` validation (informally, for now).
+;; ---- registry ---------------------------------------------------------------
 
 (def TOOL-SCHEMAS
   (list
     {:name "bash"
-     :description "Run a shell command with a timeout. Streams stdout+stderr. Output is capped at 100KB/2000 lines."
+     :description "Run a shell command with bash -c (stdin is /dev/null). Streams stdout+stderr. Output is capped at 100KB/2000 lines; the result ends with exit=<n>."
      :input_schema {:type "object"
-                    :properties {:command {:type "string"
-                                           :description "The shell command to run."}
+                    :properties {:command {:type "string" :description "The shell command to run."}
                                  :timeout_s {:type "integer"
-                                             :description "Max seconds before the process is killed. Default 120."
-                                             :default 120}}
+                                             :description "Seconds before the process group is killed. Default 120."}}
                     :required (list "command")}}
     {:name "grep"
-     :description "Search files for a regex pattern. Uses ripgrep when available, falls back to `grep -R`."
+     :description "Search files for a regex pattern. Uses ripgrep (respects .gitignore) when available, falls back to grep -R."
      :input_schema {:type "object"
-                    :properties {:pattern {:type "string"
-                                           :description "Regex pattern to search for."}
-                                 :path {:type "string"
-                                        :description "Directory or file to search. Defaults to the cwd."}
-                                 :glob {:type "string"
-                                        :description "Optional glob filter (e.g. \"*.sema\")."}
-                                 :case_insensitive {:type "boolean"
-                                                    :description "If true, pattern is case-insensitive."}}
+                    :properties {:pattern {:type "string" :description "Regex pattern to search for."}
+                                 :path {:type "string" :description "Directory or file to search. Defaults to the working directory."}
+                                 :glob {:type "string" :description "Optional glob filter (e.g. \"*.sema\")."}
+                                 :case_insensitive {:type "boolean" :description "Case-insensitive match."}}
                     :required (list "pattern")}}
     {:name "read"
-     :description "Read a UTF-8 text file. Returns offset..offset+limit lines. Binary files are rejected."
+     :description "Read a UTF-8 text file: lines offset..offset+limit. Binary files are rejected."
      :input_schema {:type "object"
-                    :properties {:path {:type "string"
-                                        :description "Absolute or relative path to the file."}
-                                 :offset {:type "integer"
-                                          :description "Zero-based line offset. Defaults to 0."
-                                          :default 0}
-                                 :limit {:type "integer"
-                                         :description "Max lines to return. Defaults to 2000."
-                                         :default 2000}}
+                    :properties {:path {:type "string" :description "File path, absolute or relative to the working directory."}
+                                 :offset {:type "integer" :description "Zero-based line offset. Default 0."}
+                                 :limit {:type "integer" :description "Max lines to return. Default 2000."}}
                     :required (list "path")}}
     {:name "write"
-     :description "Write (overwrite) a file. Parent directories are created as needed. Returns {bytes_written}."
+     :description "Write (overwrite) a file, creating parent directories. Returns {bytes_written}."
      :input_schema {:type "object"
-                    :properties {:path {:type "string"
-                                        :description "Target file path."}
-                                 :content {:type "string"
-                                           :description "Full file contents."}}
+                    :properties {:path {:type "string" :description "Target file path."}
+                                 :content {:type "string" :description "Full file contents."}}
                     :required (list "path" "content")}}))
-
-(defn get-tool-schema (name)
-  ;; Linear scan — there are four of them. No `find` builtin in the bits we've
-  ;; probed; `filter` + `first` would also work but costs a list allocation.
-  (get-tool-schema-loop name TOOL-SCHEMAS))
-
-(defn get-tool-schema-loop (name schemas)
-  (cond
-    ((= (length schemas) 0) nil)
-    ((= (get (nth schemas 0) :name) name) (nth schemas 0))
-    (else (get-tool-schema-loop name (rest schemas)))))
-
-;; ---- dispatcher -------------------------------------------------------------
 
 (defn dispatch-tool (name args)
   (cond
@@ -719,45 +520,42 @@
     ((= name "grep")  (tool-grep args))
     (else (tool-error (str "error: unknown tool: " name)))))
 
-;; ---- --tool-test CLI branch -------------------------------------------------
-;; `./tinyagent-sema --tool-test <name> <json-args>` → run one tool, print the
-;; full result map (json/encoded) to stdout, exit 0. Errors in arg decoding or
-;; dispatch still return a well-formed envelope; we exit 1 only when the CLI
-;; invocation itself is malformed (missing args).
+(defn run-tool-test (name json-args)
+  (let ((args (try (json/decode json-args) (catch e nil))))
+    (say (json/encode (if (map? args)
+                          (dispatch-tool name args)
+                          (tool-error "error: --tool-test args must be a JSON object"))))
+    (exit 0)))
 
-(defn run-tool-test (name json-args-str)
-  (cond
-    ((or (= name nil) (= name ""))
-     (io/println-error "error: --tool-test requires <name> <json-args>")
-     (exit 1))
-    ((or (= json-args-str nil) (= json-args-str ""))
-     (io/println-error "error: --tool-test requires <name> <json-args>")
-     (exit 1))
-    (else
-     (let ((args (try (json/decode json-args-str)
-                      (catch e (list :err (get e :message))))))
-       (cond
-         ((and (list? args) (= (length args) 2) (= (nth args 0) :err))
-          (let ((err (tool-error (str "error: invalid JSON args: " (nth args 1)))))
-            (display (json/encode err))
-            (newline)
-            (exit 0)))
-         (else
-          (let ((result (dispatch-tool name args)))
-            (display (json/encode result))
-            (newline)
-            (exit 0))))))))
+;; ----------------------------------------------------------------------------
+;; Prompt templates: `prompts/*.md` are bundled into the binary with
+;; `sema build --include prompts` and read back through sema's VFS, which
+;; `file/read` consults before the real filesystem.
+;; ----------------------------------------------------------------------------
+
+(defn tools-markdown ()
+  (string/join (map (fn (t) (str "- `" (get t :name) "`: " (get t :description))) TOOL-SCHEMAS)
+               "\n"))
+
+(defn system-prompt (agent model)
+  (let ((tpl (try (file/read (str "prompts/" agent ".md")) (catch e nil))))
+    (when (= tpl nil)
+      (fail 1 (str "prompts/" agent ".md is not bundled in this binary (build with `just build`)")))
+    (foldl (fn (s kv) (string/replace s (first kv) (nth kv 1)))
+           tpl
+           (list (list "{{pwd}}" SESSION-CWD)
+                 (list "{{git_branch}}" (git-branch))
+                 (list "{{date}}" (time/format (time/now) "%Y-%m-%d"))
+                 (list "{{model}}" model)
+                 (list "{{tools}}" (tools-markdown))
+                 (list "{{task}}" "none")
+                 (list "{{observations}}" "")))))
 
 ;; ----------------------------------------------------------------------------
 ;; Providers — two wire formats, resolved per agent from the environment.
-;;
-;; A provider is a row of data, not a module: everything that differs between
-;; `openai` and `anthropic` is either in this table or in the two request
-;; builders / SSE walkers below. Both walkers fold their stream into the same
-;; provider-neutral "turn" record:
-;;
-;;   {:content (<anthropic-shaped blocks>) :stop-reason "end_turn"|"tool_use"|…
-;;    :usage {:in :out :cache_read} :text "<all text>" :error nil|"<message>"}
+;; Both SSE folds produce the same provider-neutral turn:
+;;   {:content (<anthropic-shaped blocks>) :stop-reason :usage {:in :out :cache_read}
+;;    :text "<all text>" :error nil|"<message>"}
 ;; ----------------------------------------------------------------------------
 
 (def PROVIDERS
@@ -765,24 +563,21 @@
                 :base-var "OPENAI_BASE_URL"
                 :base-default "https://api.openai.com/v1"
                 :path "/chat/completions"
-                :models {"explorer" "gpt-6-luna"
-                         "planner"  "gpt-6-luna"
-                         "coder"    "gpt-6-luna"}}
+                :models {"explorer" "gpt-6-luna" "planner" "gpt-6-luna" "coder" "gpt-6-luna"}}
    "anthropic" {:key-var "ANTHROPIC_API_KEY"
                 :base-var "ANTHROPIC_BASE_URL"
                 :base-default "https://api.anthropic.com"
                 :path "/v1/messages"
-                :models {"explorer" "claude-haiku-5-5"
-                         "planner"  "claude-opus-5-5"
-                         "coder"    "claude-opus-5-5"}}})
+                :models {"explorer" "claude-haiku-5-5" "planner" "claude-opus-5-5" "coder" "claude-opus-5-5"}}})
 
 (def AGENT-KINDS (list "explorer" "planner" "coder"))
-(def MAX-OUTPUT-TOKENS 32000)
+(def AGENT-MAX-TOKENS 32000)
+(def DEBUG-MAX-TOKENS 1024)
 (def AGENT-MAX-TURNS 50)
 (def ANTHROPIC-VERSION "2023-06-01")
 
 (defn env-set (name)
-  ;; An empty variable counts as unset for resolution purposes.
+  ;; An empty variable counts as unset.
   (let ((v (env name)))
     (if (or (= v nil) (= v "")) nil v)))
 
@@ -801,45 +596,51 @@
     {:agent agent :provider provider :model (resolve-model agent provider)}))
 
 (defn validate-providers ()
-  ;; Startup check: an unknown provider value for any agent is fatal.
   (for-each
     (fn (agent)
       (let ((p (resolve-provider agent)))
         (when (= (get PROVIDERS p) nil)
-          (io/println-error (str "error: unknown provider \"" p "\" for " agent
-                                 " (expected openai or anthropic)"))
-          (exit 2))))
+          (fail 2 (str "unknown provider \"" p "\" in "
+                       (if (env-set (str "TINYAGENT_" (string/upper agent) "_PROVIDER"))
+                           (str "TINYAGENT_" (string/upper agent) "_PROVIDER")
+                           "TINYAGENT_PROVIDER")
+                       " (expected openai or anthropic)")))))
     AGENT-KINDS))
 
+(defn provider-key (provider)
+  (env-set (get (get PROVIDERS provider) :key-var)))
+
+(defn check-keys (providers)
+  ;; Exit 2 naming the first missing key. Called before anything is written.
+  (for-each
+    (fn (p)
+      (when (= (provider-key p) nil)
+        (fail 2 (str (get (get PROVIDERS p) :key-var) " is not set (needed by provider " p ")"))))
+    providers))
+
+(defn check-all-keys ()
+  ;; Every provider any agent resolves to, so a missing key fails up front.
+  (check-keys (map resolve-provider AGENT-KINDS)))
+
 (defn strip-trailing-slash (s)
-  (if (string/ends-with? s "/")
-      (string/slice s 0 (- (string/length s) 1))
-      s))
+  (if (string/ends-with? s "/") (string/slice s 0 (- (string/length s) 1)) s))
 
 (defn provider-url (provider)
   (let ((p (get PROVIDERS provider)))
-    (str (strip-trailing-slash (or (env-set (get p :base-var))
-                                   (get p :base-default)))
+    (str (strip-trailing-slash (or (env-set (get p :base-var)) (get p :base-default)))
          (get p :path))))
 
-(defn provider-key (provider)
-  ;; Read lazily at the first request, so --help / --resume replay need no key.
-  (let* ((var (get (get PROVIDERS provider) :key-var))
-         (k (env-set var)))
-    (when (= k nil)
-      (io/println-error (str "error: " var " is not set (needed by provider " provider ")"))
-      (exit 2))
-    k))
+(defn provider-headers (provider)
+  ;; → list of (name value) pairs.
+  (let ((key (provider-key provider)))
+    (if (= provider "anthropic")
+        (list (list "x-api-key" key)
+              (list "anthropic-version" ANTHROPIC-VERSION)
+              (list "content-type" "application/json"))
+        (list (list "authorization" (str "Bearer " key))
+              (list "content-type" "application/json")))))
 
-(defn provider-headers (provider key)
-  (if (= provider "anthropic")
-      {"x-api-key" key
-       "anthropic-version" ANTHROPIC-VERSION
-       "content-type" "application/json"}
-      {"authorization" (str "Bearer " key)
-       "content-type" "application/json"}))
-
-;; ----- block predicates ------------------------------------------------------
+;; ----- blocks ----------------------------------------------------------------
 
 (defn block-type? (t) (fn (b) (= (get b :type) t)))
 (def text-block? (block-type? "text"))
@@ -847,209 +648,254 @@
 (def tool-result-block? (block-type? "tool_result"))
 
 (defn clean-blocks (blocks)
-  ;; Providers reject empty text blocks; drop them before logging or sending.
+  ;; Providers reject empty text blocks.
   (filter (fn (b) (not (and (text-block? b) (= (or (get b :text) "") ""))))
           (or blocks (list))))
 
-(defn blocks-text (blocks)
-  (string/join (map (fn (b) (or (get b :text) "")) (filter text-block? blocks)) ""))
+;; ----- rebuilding a request from the log -------------------------------------
+;; Take the active agent's entries and repair them (spec rules 1–5):
+;;   1. skip everything between this agent's delegate_start and delegate_end;
+;;   2. a tool_use without a result gets a synthetic error result;
+;;   3. a result whose tool_use is not in the request is dropped;
+;;   4. duplicate call_ids keep the first;
+;;   5. consecutive same-role messages merge, tool results before text.
+;; Results are collected per assistant turn and flushed as one user message
+;; (in call order) when the next message arrives. Standalone `tool_use`
+;; entries are skipped: calls come from the assistant message's content.
 
-;; ----- conversation from the session log -------------------------------------
-;; The JSONL file is the only source of truth: every turn re-reads it, keeps
-;; the entries that belong to this agent, and folds them into neutral
-;; {:role :content} messages (consecutive same-role messages merged). That is
-;; what makes `--resume` — including across providers — work for free.
+(def INTERRUPTED "[tool call interrupted: no result recorded]")
 
-(defn read-session-entries ()
-  (if (or (= SESSION-PATH nil) (not (file/exists? SESSION-PATH)))
-      (list)
-      (filter (fn (e) (map? e))
-              (map (fn (line)
-                     (if (= (string/trim line) "")
-                         nil
-                         (try (json/decode line) (catch e nil))))
-                   (file/read-lines SESSION-PATH)))))
+(def REBUILD-INITIAL {:msgs (list) :pending (list) :results {} :seen {} :depth 0})
 
-(defn entry-message (e agent)
-  (let ((owner (get e :agent)))
+(defn flush-results (st)
+  (if (empty? (get st :pending))
+      st
+      (let ((blocks (map (fn (id)
+                           (or (get (get st :results) id)
+                               {:type "tool_result" :tool_use_id id :is_error true :content INTERRUPTED}))
+                         (get st :pending))))
+        (assoc (assoc (assoc st :msgs (cons {:role "user" :content blocks} (get st :msgs)))
+                      :pending (list))
+               :results {}))))
+
+(defn push-msg (st m)
+  (if (empty? (get m :content)) st (assoc st :msgs (cons m (get st :msgs)))))
+
+(defn rebuild-step (st e agent)
+  (let ((t (get e :type))
+        (owner (get e :agent)))
     (cond
-      ((not (or (= owner nil) (= owner agent))) nil)
-      ((= (get e :type) "message")
-       {:role (get e :role) :content (clean-blocks (get e :content))})
-      ((= (get e :type) "tool_result")
-       {:role "user"
-        :content (list {:type "tool_result"
-                        :tool_use_id (get e :call_id)
-                        :is_error (or (get e :is_error) false)
-                        :content (or (get e :content) "")})})
-      (else nil))))
+      ((and (= t "delegate_start") (= (get e :from) agent)) (assoc st :depth (+ (get st :depth) 1)))
+      ((and (= t "delegate_end") (= (get e :from) agent)) (assoc st :depth (max 0 (- (get st :depth) 1))))
+      ((> (get st :depth) 0) st)
+      ((not (or (= owner nil) (= owner agent))) st)
+      ((and (= t "message") (= (get e :role) "assistant"))
+       (let* ((st1 (flush-results st))
+              (blocks (filter (fn (b) (not (and (tool-use-block? b)
+                                                (get (get st1 :seen) (get b :id)))))
+                              (clean-blocks (get e :content))))
+              (ids (map (fn (b) (get b :id)) (filter tool-use-block? blocks)))
+              (seen (foldl (fn (s id) (assoc s id true)) (get st1 :seen) ids)))
+         (assoc (assoc (push-msg st1 {:role "assistant" :content blocks}) :seen seen) :pending ids)))
+      ((= t "message")
+       (push-msg (flush-results st) {:role "user" :content (filter text-block? (clean-blocks (get e :content)))}))
+      ((= t "tool_result")
+       (let ((id (get e :call_id)))
+         (if (and (any? (fn (p) (= p id)) (get st :pending))
+                  (= (get (get st :results) id) nil))
+             (assoc st :results (assoc (get st :results) id
+                                       {:type "tool_result" :tool_use_id id
+                                        :is_error (or (get e :is_error) false)
+                                        :content (or (get e :content) "")}))
+             st)))
+      (else st))))
+
+(defn merge-same-role (msgs)
+  (reverse
+    (foldl (fn (acc m)
+             (if (and (not (empty? acc)) (= (get (first acc) :role) (get m :role)))
+                 (cons {:role (get m :role) :content (append (get (first acc) :content) (get m :content))}
+                       (rest acc))
+                 (cons m acc)))
+           (list)
+           msgs)))
 
 (defn conversation (agent)
-  (reverse
-    (foldl (fn (acc e)
-             (let ((m (entry-message e agent)))
-               (cond
-                 ((or (= m nil) (empty? (get m :content))) acc)
-                 ((and (not (empty? acc)) (= (get (first acc) :role) (get m :role)))
-                  (cons {:role (get m :role)
-                         :content (append (get (first acc) :content) (get m :content))}
-                        (rest acc)))
-                 (else (cons m acc)))))
-           (list)
-           (read-session-entries))))
+  (merge-same-role
+    (reverse (get (flush-results (foldl (fn (st e) (rebuild-step st e agent))
+                                        REBUILD-INITIAL
+                                        (read-session-entries)))
+                  :msgs))))
 
 ;; ----- wire format: anthropic ------------------------------------------------
 
 (defn anthropic-block (b)
   (cond
     ((text-block? b) {:type "text" :text (get b :text)})
-    ((tool-use-block? b)
-     {:type "tool_use" :id (get b :id) :name (get b :name) :input (or (get b :input) {})})
-    ((tool-result-block? b)
-     {:type "tool_result"
-      :tool_use_id (get b :tool_use_id)
-      :is_error (or (get b :is_error) false)
-      :content (get b :content)})
+    ((tool-use-block? b) {:type "tool_use" :id (get b :id) :name (get b :name) :input (or (get b :input) {})})
+    ((tool-result-block? b) {:type "tool_result" :tool_use_id (get b :tool_use_id)
+                             :is_error (or (get b :is_error) false) :content (get b :content)})
     (else nil)))
 
-(defn anthropic-body (spec system msgs stream?)
+(defn anthropic-body (spec system msgs stream? max-tokens)
   (json/encode
     {:model (get spec :model)
-     :max_tokens MAX-OUTPUT-TOKENS
+     :max_tokens max-tokens
      :stream stream?
      :system system
      :tools TOOL-SCHEMAS
-     :messages (map (fn (m)
-                      {:role (get m :role)
-                       :content (filter (fn (b) (not (= b nil)))
-                                        (map anthropic-block (get m :content)))})
+     :messages (map (fn (m) {:role (get m :role)
+                             :content (filter (fn (b) (not (= b nil))) (map anthropic-block (get m :content)))})
                     msgs)}))
 
 ;; ----- wire format: openai ---------------------------------------------------
-
-(defn stringify (v)
-  (if (string? v) v (json/encode v)))
 
 (defn openai-message (m)
   ;; One neutral message → one or more Chat Completions messages.
   (let* ((blocks (get m :content))
          (text (blocks-text blocks)))
     (if (= (get m :role) "assistant")
-        (let ((calls (map (fn (b)
-                            {:id (get b :id)
-                             :type "function"
-                             :function {:name (get b :name)
-                                        :arguments (json/encode (or (get b :input) {}))}})
+        (let ((calls (map (fn (b) {:id (get b :id) :type "function"
+                                   :function {:name (get b :name)
+                                              :arguments (json/encode (or (get b :input) {}))}})
                           (filter tool-use-block? blocks))))
           (list (if (empty? calls)
                     {:role "assistant" :content text}
-                    {:role "assistant"
-                     :content (if (= text "") nil text)
-                     :tool_calls calls})))
-        (append (map (fn (b)
-                       {:role "tool"
-                        :tool_call_id (get b :tool_use_id)
-                        :content (stringify (get b :content))})
+                    {:role "assistant" :content (if (= text "") nil text) :tool_calls calls})))
+        ;; No error flag on the wire: errors are sent as "Error: " + content.
+        (append (map (fn (b) {:role "tool" :tool_call_id (get b :tool_use_id)
+                              :content (str (if (= (get b :is_error) true) "Error: " "")
+                                            (let ((c (get b :content))) (if (string? c) c (json/encode c))))})
                      (filter tool-result-block? blocks))
                 (if (= text "") (list) (list {:role "user" :content text}))))))
 
 (defn openai-tools ()
-  (map (fn (t)
-         {:type "function"
-          :function {:name (get t :name)
-                     :description (get t :description)
-                     :parameters (get t :input_schema)}})
+  (map (fn (t) {:type "function"
+                :function {:name (get t :name) :description (get t :description)
+                           :parameters (get t :input_schema)}})
        TOOL-SCHEMAS))
 
 (defn reasoning-effort ()
-  ;; Unset → "none" (required for function tools on gpt-6-luna); set to "" →
-  ;; omit the field for servers that don't know it.
+  ;; Unset → "none" (gpt-6-luna needs it for function tools); "" → omit.
   (let ((v (env "OPENAI_REASONING_EFFORT")))
-    (cond ((= v nil) "none")
-          ((= v "") nil)
-          (else v))))
+    (cond ((= v nil) "none") ((= v "") nil) (else v))))
 
-(defn openai-body (spec system msgs stream?)
+(defn openai-body (spec system msgs stream? max-tokens)
   (let* ((base {:model (get spec :model)
                 :stream stream?
-                :max_completion_tokens MAX-OUTPUT-TOKENS
+                :max_completion_tokens max-tokens
                 :messages (cons {:role "system" :content system}
-                                (apply append (map openai-message msgs)))
+                                (apply append (cons (list) (map openai-message msgs))))
                 :tools (openai-tools)})
-         (with-usage (if stream?
-                         (assoc base :stream_options {:include_usage true})
-                         base))
+         (b1 (if stream? (assoc base :stream_options {:include_usage true}) base))
          (effort (reasoning-effort)))
-    (json/encode (if (= effort nil)
-                     with-usage
-                     (assoc with-usage :reasoning_effort effort)))))
+    (json/encode (if (= effort nil) b1 (assoc b1 :reasoning_effort effort)))))
 
-;; ----- transport -------------------------------------------------------------
+(defn request-body (spec system msgs stream? max-tokens)
+  (if (= (get spec :provider) "anthropic")
+      (anthropic-body spec system msgs stream? max-tokens)
+      (openai-body spec system msgs stream? max-tokens)))
 
-(defn provider-post (spec system msgs stream?)
-  ;; → the http response map, or {:transport-error "<message>"}.
-  (let* ((provider (get spec :provider))
-         (key (provider-key provider))
-         (body (if (= provider "anthropic")
-                   (anthropic-body spec system msgs stream?)
-                   (openai-body spec system msgs stream?))))
-    (try (http/post (provider-url provider) body
-                    {:headers (provider-headers provider key)})
-         (catch e {:transport-error (get e :message)}))))
-
-(defn ok-status? (resp)
-  (let ((s (get resp :status)))
-    (and (not (= s nil)) (>= s 200) (< s 300))))
-
-(defn http-error-message (resp)
+(defn http-error-message (status body)
   ;; Both providers wrap failures as {"error": {"message": …}}.
-  (let* ((body (or (get resp :body) ""))
-         (parsed (try (json/decode body) (catch e nil)))
+  (let* ((parsed (try (json/decode body) (catch e nil)))
          (err (if (map? parsed) (get parsed :error) nil))
          (msg (if (map? err) (get err :message) nil)))
-    (str "HTTP " (get resp :status) ": " (or msg body))))
+    (str "HTTP " status ": " (or msg (string/trim body)))))
 
-;; ----- SSE framing -----------------------------------------------------------
-;; Frames are separated by a blank line; a frame's `data:` lines carry the
-;; payload. `event:` lines are ignored — both formats repeat the event type
-;; inside the JSON.
+;; ----- streaming transport: curl under proc/spawn ----------------------------
+;; curl reads its whole config — URL, headers (with the key), body and the
+;; write-out format — from stdin (`-K -`), so nothing secret is on argv. The
+;; HTTP status comes back on stderr behind a marker. Non-2xx bodies are JSON,
+;; carry no `data:` lines, and are read whole at the end.
 
-(defn sse-payloads (body)
-  (filter (fn (p) (not (= p nil)))
-          (map (fn (frame)
-                 (let ((data (filter (fn (l) (string/starts-with? l "data:"))
-                                     (string/split frame "\n"))))
-                   (if (empty? data)
-                       nil
-                       (string/join (map (fn (l) (string/trim (string/slice l 5))) data)
-                                    "\n"))))
-               (string/split (string/replace body "\r\n" "\n") "\n\n"))))
+(def STATUS-MARK "@@tinyagent-status ")
 
-(defn decode-or-nil (s)
-  (try (json/decode s) (catch e nil)))
+(defn curl-quote (s)
+  (str "\"" (string/replace (string/replace s "\\" "\\\\") "\"" "\\\"") "\""))
+
+(defn curl-config (url headers body)
+  (str "url = " (curl-quote url) "\n"
+       (string/join (map (fn (h) (str "header = " (curl-quote (str (first h) ": " (nth h 1))) "\n")) headers) "")
+       "data-binary = " (curl-quote body) "\n"
+       ;; Unquoted by curl-quote on purpose: `\n` here is curl's own escape.
+       "write-out = \"%{stderr}\\n" STATUS-MARK "%{http_code}\\n\"\n"))
+
+(defn frame-payload (frame)
+  ;; A frame's `data:` lines joined; nil when it has none.
+  (let ((data (filter (fn (l) (string/starts-with? l "data:")) (string/split frame "\n"))))
+    (if (empty? data)
+        nil
+        (string/join (map (fn (l) (string/trim (string/slice l 5))) data) "\n"))))
+
+(defn feed-frames (buf state step final?)
+  ;; Fold every complete frame in `buf` into `state`. → (rest state)
+  (let* ((parts (string/split (string/replace buf "\r\n" "\n") "\n\n"))
+         (complete (if final? parts (take (- (length parts) 1) parts)))
+         (rest-buf (if final? "" (nth parts (- (length parts) 1))))
+         (state2 (foldl (fn (s frame)
+                          (let ((p (frame-payload frame))) (if (= p nil) s (step s p))))
+                        state complete)))
+    (list rest-buf state2)))
+
+(defn stream-pump (h buf raw state step)
+  (let ((exited? (not (= (proc/exit-code h) nil))))
+    (when exited? (proc/wait h))
+    (let* ((chunk (proc/read-stdout h))
+           (fed (feed-frames (str buf chunk) state step exited?))
+           (raw2 (if (> (string/length raw) 1000000) raw (str raw chunk))))
+      (cond
+        (exited? {:state (nth fed 1) :raw raw2 :code (proc/exit-code h) :stderr (proc/read-stderr h)})
+        ((cancelled?) (proc/kill h) (proc/wait h) {:cancelled true :state (nth fed 1)})
+        (else
+         (when (= chunk "") (sleep 5))
+         (stream-pump h (nth fed 0) raw2 (nth fed 1) step))))))
+
+(defn stream-post (url headers body init step)
+  ;; → {:state} on 2xx, {:error msg}, or {:cancelled true}.
+  (let ((h (try (proc/spawn (list "curl" "-sS" "-N" "-K" "-")) (catch e nil))))
+    (if (= h nil)
+        {:error "curl is required for streaming and was not found on PATH"}
+        (begin
+          (proc/write-stdin h (curl-config url headers body))
+          (proc/close-stdin h)
+          (let ((r (stream-pump h "" "" init step)))
+            (proc/close h)
+            (if (get r :cancelled)
+                r
+                (let* ((err (or (get r :stderr) ""))
+                       (at (string/last-index-of err STATUS-MARK))
+                       (status (if (= at nil) 0
+                                   (or (string/to-number (string/trim (string/slice err (+ at (string/length STATUS-MARK))))) 0)))
+                       (curl-err (string/trim (if (= at nil) err (string/slice err 0 at)))))
+                  (cond
+                    ((and (>= status 200) (< status 300) (= (get r :code) 0)) r)
+                    ((>= status 300) {:error (http-error-message status (get r :raw))})
+                    (else {:error (str "transport: "
+                                       (if (= curl-err "") (str "curl exit " (get r :code)) curl-err))})))))))))
+
+;; ----- SSE fold: openai ------------------------------------------------------
+
+(def TEXT-PREFIX "")
+(def TEXT-STARTED false)
 
 (defn emit-text (text)
-  (when (not (= text "")) (display text)))
+  (when (not (= text ""))
+    (when (not TEXT-STARTED)
+      (display TEXT-PREFIX)
+      (set! TEXT-STARTED true))
+    (display text)))
 
-(defn parse-tool-input (s)
-  (let ((v (if (or (= s nil) (= s "")) {} (decode-or-nil s))))
-    (if (map? v) v {})))
-
-;; ----- SSE walker: openai ----------------------------------------------------
-
-(def OPENAI-INITIAL
-  {:text "" :calls {} :order (list) :finish nil :usage nil :error nil})
+(def OPENAI-INITIAL {:text "" :calls {} :order (list) :finish nil :usage nil :error nil})
 
 (defn openai-merge-call (state tc)
-  ;; tool_calls deltas are keyed by :index; the first carries id + name, the
-  ;; rest carry argument fragments.
+  ;; Keyed by :index; the first chunk carries id + name, later ones carry
+  ;; argument fragments.
   (let* ((idx (or (get tc :index) 0))
          (calls (get state :calls))
          (fresh? (= (get calls idx) nil))
          (fnc (or (get tc :function) {}))
-         (cur (if fresh?
-                  {:id (or (get tc :id) "") :name (or (get fnc :name) "") :args ""}
-                  (get calls idx)))
+         (cur (if fresh? {:id (or (get tc :id) "") :name (or (get fnc :name) "") :args ""} (get calls idx)))
          (cur2 (assoc cur :args (str (get cur :args) (or (get fnc :arguments) "")))))
     (assoc (assoc state :calls (assoc calls idx cur2))
            :order (if fresh? (append (get state :order) (list idx)) (get state :order)))))
@@ -1060,12 +906,13 @@
      :out (or (get u :completion_tokens) 0)
      :cache_read (or (if (map? details) (get details :cached_tokens) nil) 0)}))
 
+(defn decode-or-nil (s) (try (json/decode s) (catch e nil)))
+
 (defn openai-chunk (state payload)
   (let ((chunk (if (= payload "[DONE]") nil (decode-or-nil payload))))
     (cond
       ((not (map? chunk)) state)
-      ((map? (get chunk :error))
-       (assoc state :error (or (get (get chunk :error) :message) payload)))
+      ((map? (get chunk :error)) (assoc state :error (or (get (get chunk :error) :message) payload)))
       (else
        (let* ((u (get chunk :usage))
               (s1 (if (map? u) (assoc state :usage (openai-usage u)) state))
@@ -1076,8 +923,7 @@
              (let* ((delta (or (get choice :delta) {}))
                     (content (get delta :content))
                     (s2 (if (and (string? content) (not (= content "")))
-                            (begin (emit-text content)
-                                   (assoc s1 :text (str (get s1 :text) content)))
+                            (begin (emit-text content) (assoc s1 :text (str (get s1 :text) content)))
                             s1))
                     (s3 (foldl openai-merge-call s2 (or (get delta :tool_calls) (list))))
                     (fr (get choice :finish_reason)))
@@ -1089,16 +935,16 @@
         ((= finish "length") "max_tokens")
         (else "end_turn")))
 
-(defn openai-turn (body)
-  (let* ((s (foldl openai-chunk OPENAI-INITIAL (sse-payloads body)))
-         (text (get s :text))
-         (calls (get s :calls)))
+(defn parse-tool-input (s)
+  (let ((v (if (or (= s nil) (= s "")) {} (decode-or-nil s))))
+    (if (map? v) v {})))
+
+(defn openai-finish (s)
+  (let ((text (get s :text)) (calls (get s :calls)))
     {:content (append (if (= text "") (list) (list {:type "text" :text text}))
                       (map (fn (idx)
                              (let ((c (get calls idx)))
-                               {:type "tool_use"
-                                :id (get c :id)
-                                :name (get c :name)
+                               {:type "tool_use" :id (get c :id) :name (get c :name)
                                 :input (parse-tool-input (get c :args))}))
                            (get s :order)))
      :stop-reason (openai-stop-reason (get s :finish))
@@ -1106,10 +952,9 @@
      :text text
      :error (get s :error)}))
 
-;; ----- SSE walker: anthropic -------------------------------------------------
+;; ----- SSE fold: anthropic ---------------------------------------------------
 
-(def ANTHROPIC-INITIAL
-  {:blocks {} :order (list) :in 0 :out 0 :cache_read 0 :stop nil :text "" :error nil})
+(def ANTHROPIC-INITIAL {:blocks {} :order (list) :in 0 :out 0 :cache_read 0 :stop nil :text "" :error nil})
 
 (defn anthropic-event (state payload)
   (let* ((evt (decode-or-nil payload))
@@ -1120,7 +965,6 @@
        (let ((u (or (get (or (get evt :message) {}) :usage) {})))
          (assoc (assoc state :in (or (get u :input_tokens) 0))
                 :cache_read (or (get u :cache_read_input_tokens) 0))))
-
       ((= etype "content_block_start")
        (let* ((idx (get evt :index))
               (cb (or (get evt :content_block) {}))
@@ -1129,7 +973,6 @@
                          {:type "text" :text ""})))
          (assoc (assoc state :blocks (assoc blocks idx block))
                 :order (append (get state :order) (list idx)))))
-
       ((= etype "content_block_delta")
        (let* ((idx (get evt :index))
               (delta (or (get evt :delta) {}))
@@ -1142,31 +985,24 @@
               (assoc (assoc state :blocks (assoc blocks idx (assoc block :text (str (get block :text) t))))
                      :text (str (get state :text) t))))
            ((= (get delta :type) "input_json_delta")
-            (assoc state :blocks
-                   (assoc blocks idx (assoc block :json (str (get block :json)
-                                                             (or (get delta :partial_json) ""))))))
+            (assoc state :blocks (assoc blocks idx (assoc block :json (str (get block :json) (or (get delta :partial_json) ""))))))
            (else state))))
-
       ((= etype "message_delta")
        (let* ((sr (get (or (get evt :delta) {}) :stop_reason))
               (out (get (or (get evt :usage) {}) :output_tokens))
               (s1 (if (= sr nil) state (assoc state :stop sr))))
          (if (= out nil) s1 (assoc s1 :out out))))
-
       ((= etype "error")
        (assoc state :error (or (get (or (get evt :error) {}) :message) payload)))
-
       (else state))))
 
-(defn anthropic-turn (body)
-  (let* ((s (foldl anthropic-event ANTHROPIC-INITIAL (sse-payloads body)))
-         (blocks (get s :blocks)))
+(defn anthropic-finish (s)
+  (let ((blocks (get s :blocks)))
     {:content (clean-blocks
                 (map (fn (idx)
                        (let ((b (get blocks idx)))
                          (if (= (get b :type) "tool_use")
-                             {:type "tool_use" :id (get b :id) :name (get b :name)
-                              :input (parse-tool-input (get b :json))}
+                             {:type "tool_use" :id (get b :id) :name (get b :name) :input (parse-tool-input (get b :json))}
                              {:type "text" :text (get b :text)})))
                      (get s :order)))
      :stop-reason (or (get s :stop) "end_turn")
@@ -1174,240 +1010,231 @@
      :text (get s :text)
      :error (get s :error)}))
 
+(defn provider-turn (spec system msgs)
+  ;; One streamed round-trip. → turn | {:error} | {:cancelled true}
+  (let* ((provider (get spec :provider))
+         (anthropic? (= provider "anthropic"))
+         (r (stream-post (provider-url provider)
+                         (provider-headers provider)
+                         (request-body spec system msgs true AGENT-MAX-TOKENS)
+                         (if anthropic? ANTHROPIC-INITIAL OPENAI-INITIAL)
+                         (if anthropic? anthropic-event openai-chunk))))
+    (cond
+      ((get r :cancelled) r)
+      ((get r :error) r)
+      (anthropic? (anthropic-finish (get r :state)))
+      (else (openai-finish (get r :state))))))
+
 ;; ----------------------------------------------------------------------------
-;; Agent loop.
-;;
-;; Each step: rebuild the conversation from the log → POST in the agent's
-;; wire format → fold the SSE body into a turn → log the assistant message →
-;; run any tool_use blocks (logging tool_use + tool_result) → repeat. Returns
-;; {:ok bool :turns n :tools n :in n :out n}; callers decide exit codes, so a
-;; provider error in the REPL returns to the prompt instead of exiting.
+;; Agent loop. Each step rebuilds the conversation from the log, streams one
+;; round-trip, logs the assistant message (never on error or when empty),
+;; runs every tool_use (regardless of stop_reason), and loops — at most 50
+;; round-trips per user turn. Returns {:ok :stop-reason :turns :tools :in :out}.
 ;; ----------------------------------------------------------------------------
-
-(def CODER-SYSTEM-PROMPT
-  (str "You are the coder — tinyagent's default agent. "
-       "You implement tasks with minimal deviation and verify your work.\n\n"
-       "Rules:\n"
-       "- Match existing code style; prefer small diffs.\n"
-       "- Use the provided tools (bash, grep, read, write) to accomplish tasks.\n"
-       "- When asked to create a file, use the `write` tool; then verify by reading it back with `read`.\n"
-       "- When the task is done, reply with a short confirmation — do not repeat tool output.\n"
-       "- Destructive operations (rm -rf, mass deletions, force-pushes) must be deliberate.\n"))
-
-(defn system-prompt (agent) CODER-SYSTEM-PROMPT)
-
-(defn log-tool-use (call-id name input agent)
-  (append-entry {:type "tool_use"
-                 :id (entry-id)
-                 :ts (iso-now)
-                 :call_id call-id
-                 :agent agent
-                 :name name
-                 :input input}))
-
-(defn log-tool-result (call-id result agent)
-  ;; The full (already capped) tool output is logged: the log is what the
-  ;; next request is built from, so it must hold what the model saw.
-  (append-entry {:type "tool_result"
-                 :id (entry-id)
-                 :ts (iso-now)
-                 :call_id call-id
-                 :agent agent
-                 :is_error (or (get result :is_error) false)
-                 :content (or (get result :content) "")
-                 :original_bytes (or (get result :original_bytes) 0)
-                 :truncated (or (get result :truncated) false)}))
-
-(defn log-assistant-turn (turn agent)
-  (let ((usage (get turn :usage)))
-    (append-entry {:type "message"
-                   :id (entry-id)
-                   :ts (iso-now)
-                   :role "assistant"
-                   :agent agent
-                   :content (get turn :content)
-                   :usage usage
-                   :stop_reason (get turn :stop-reason)})
-    (set! SESSION-TOKENS-IN (+ SESSION-TOKENS-IN (get usage :in)))
-    (set! SESSION-TOKENS-OUT (+ SESSION-TOKENS-OUT (get usage :out)))
-    (set! SESSION-TOKENS-CACHE-READ (+ SESSION-TOKENS-CACHE-READ (get usage :cache_read)))))
 
 (defn render-tool-arg-sample (input)
-  (let ((raw (json/encode input)))
+  (let ((raw (json/encode (or input {}))))
     (if (> (string/length raw) 80) (str (string/take raw 77) "...") raw)))
 
-(defn run-tool-use (tu agent tui?)
-  (let* ((name (get tu :name))
-         (input (or (get tu :input) {}))
-         (marker (str "  ∘ " name "(" (render-tool-arg-sample input) ")")))
-    (display (if tui? (dim marker) marker))
-    (newline)
-    (log-tool-use (get tu :id) name input agent)
-    (log-tool-result (get tu :id) (dispatch-tool name input) agent)))
+(defn run-tools (tool-uses agent)
+  ;; → true when every tool ran, false when SIGINT cancelled one.
+  (cond
+    ((empty? tool-uses) true)
+    (else
+     (let* ((tu (first tool-uses))
+            (input (or (get tu :input) {})))
+       (say (dim (str "  ∘ " (get tu :name) "(" (render-tool-arg-sample input) ")")))
+       (log-tool-use (get tu :id) (get tu :name) input agent)
+       (let ((result (dispatch-tool (get tu :name) input)))
+         (log-tool-result (get tu :id) result agent)
+         (if (cancelled?) false (run-tools (rest tool-uses) agent)))))))
 
-(defn print-error (msg)
-  (io/println-error (str "error: " msg)))
+(defn run-agent-loop (spec)
+  (clear-cancel!)
+  (run-agent-step spec {:turns 0 :tools 0 :in 0 :out 0}))
 
-(defn run-agent-loop (spec tui?)
-  (run-agent-step spec tui? {:turns 0 :tools 0 :in 0 :out 0}))
-
-(defn run-agent-step (spec tui? totals)
+(defn run-agent-step (spec totals)
   (if (>= (get totals :turns) AGENT-MAX-TURNS)
-      (begin (print-error (str "hit max turns (" AGENT-MAX-TURNS ")"))
-             (assoc totals :ok false))
+      (begin (print-error (str "loop cap: " AGENT-MAX-TURNS " model round-trips in one turn"))
+             (assoc (assoc totals :ok false) :stop-reason "loop_cap"))
       (let* ((agent (get spec :agent))
-             (resp (provider-post spec (system-prompt agent) (conversation agent) true)))
+             (_ (set! TEXT-STARTED false))
+             (turn (provider-turn spec (system-prompt agent (get spec :model)) (conversation agent))))
+        (when TEXT-STARTED (newline))
         (cond
-          ((get resp :transport-error)
-           (print-error (get resp :transport-error))
-           (assoc totals :ok false))
-          ((not (ok-status? resp))
-           (print-error (http-error-message resp))
-           (assoc totals :ok false))
+          ((get turn :cancelled)
+           (say (dim "  ^C cancelled"))
+           (assoc (assoc totals :ok false) :stop-reason "cancelled"))
+          ((get turn :error)
+           (print-error (get turn :error))
+           (assoc (assoc totals :ok false) :stop-reason "error"))
           (else
-           (let* ((turn (if (= (get spec :provider) "anthropic")
-                            (anthropic-turn (get resp :body))
-                            (openai-turn (get resp :body))))
-                  (tool-uses (filter tool-use-block? (get turn :content)))
+           (let* ((tool-uses (filter tool-use-block? (get turn :content)))
+                  (usage (get turn :usage))
                   (after {:turns (+ (get totals :turns) 1)
-                         :tools (+ (get totals :tools) (length tool-uses))
-                         :in (+ (get totals :in) (get (get turn :usage) :in))
-                         :out (+ (get totals :out) (get (get turn :usage) :out))}))
-             (when (not (= (get turn :text) "")) (newline))
+                          :tools (+ (get totals :tools) (length tool-uses))
+                          :in (+ (get totals :in) (get usage :in))
+                          :out (+ (get totals :out) (get usage :out))}))
+             (when (not (empty? (get turn :content)))
+               (log-assistant-turn turn agent))
              (cond
-               ((get turn :error)
-                (print-error (get turn :error))
-                (assoc after :ok false))
+               ((empty? tool-uses)
+                (assoc (assoc after :stop-reason (get turn :stop-reason))
+                       :ok (= (get turn :stop-reason) "end_turn")))
+               ((run-tools tool-uses agent) (run-agent-step spec after))
                (else
-                (log-assistant-turn turn agent)
-                (cond
-                  ;; Run tools whenever the turn holds tool_use blocks, even if
-                  ;; a server reported finish_reason "stop": every logged
-                  ;; tool_use must get its tool_result or the next request 400s.
-                  ((not (empty? tool-uses))
-                   (for-each (fn (tu) (run-tool-use tu agent tui?)) tool-uses)
-                   (run-agent-step spec tui? after))
-                  (else
-                   (assoc (assoc after :stop-reason (get turn :stop-reason))
-                          :ok (= (get turn :stop-reason) "end_turn"))))))))))))
+                (say (dim "  ^C cancelled"))
+                (assoc (assoc after :ok false) :stop-reason "cancelled")))))))))
 
 ;; ----- `--debug-prompt`: one non-streaming request, raw JSON to stderr --------
 
 (defn debug-prompt (prompt)
   (let* ((spec (agent-spec "coder"))
-         (msgs (list {:role "user" :content (list {:type "text" :text prompt})}))
-         (resp (provider-post spec (system-prompt "coder") msgs false)))
-    (cond
-      ((get resp :transport-error)
-       (print-error (get resp :transport-error))
-       (exit 1))
-      ((ok-status? resp)
-       (io/println-error (get resp :body))
-       (exit 0))
-      (else
-       (print-error (str "HTTP " (get resp :status)))
-       (io/println-error (get resp :body))
-       (exit 1)))))
+         (provider (get spec :provider)))
+    (check-keys (list provider))
+    (let* ((msgs (list {:role "user" :content (list {:type "text" :text prompt})}))
+           (body (request-body spec (system-prompt "coder" (get spec :model)) msgs false DEBUG-MAX-TOKENS))
+           (headers (foldl (fn (m h) (assoc m (first h) (nth h 1))) {} (provider-headers provider)))
+           (resp (try (http/post (provider-url provider) body {:headers headers})
+                      (catch e {:transport-error (get e :message)}))))
+      (cond
+        ((get resp :transport-error) (fail 1 (str "transport: " (get resp :transport-error))))
+        ((and (>= (get resp :status) 200) (< (get resp :status) 300))
+         (io/println-error (get resp :body))
+         (exit 0))
+        (else
+         (print-error (http-error-message (get resp :status) (get resp :body)))
+         (io/println-error (get resp :body))
+         (exit 1))))))
 
-;; ----- `--prompt`: one headless user turn through the full loop -------------
+;; ----- `--prompt`: one headless user turn ------------------------------------
 
 (defn headless-prompt (prompt agent)
   (let ((spec (agent-spec agent)))
-    (when (= SESSION-ID nil)
-      (open-new-session agent (get spec :model)))
+    (check-all-keys)
+    (when (= SESSION-ID nil) (open-new-session agent (get spec :model)))
     (io/println-error (str "session: " SESSION-PATH))
+    (install-sigint!)
     (log-user-message prompt agent)
-    (let ((result (run-agent-loop spec false)))
-      (close-session)
+    (let ((result (run-agent-loop spec)))
       (io/println-error (str "[usage] " (get spec :provider) "/" (get spec :model)
-                             " input=" (get result :in)
-                             " output=" (get result :out)
-                             " turns=" (get result :turns)
-                             " tool_calls=" (get result :tools)))
+                             " input=" (get result :in) " output=" (get result :out)
+                             " turns=" (get result :turns) " tool_calls=" (get result :tools)
+                             " stop=" (get result :stop-reason)))
       (exit (if (get result :ok) 0 1)))))
 
-(defn tui-run-agent (prompt)
-  (run-agent-loop (agent-spec SESSION-LAST-AGENT) true))
-
 ;; ----------------------------------------------------------------------------
-;; argv parsing. `(sys/args)` returns the full argv including the binary's
-;; own path at index 0, e.g. `("/path/to/tinyagent-sema" "--debug-prompt"
-;; "hi")`. A tiny recursive search keeps us away from mutable indices.
-;; ----------------------------------------------------------------------------
-
-(defn find-flag-value (args flag)
-  (cond
-    ((= (length args) 0) nil)
-    ((= (nth args 0) flag)
-     (if (> (length args) 1) (nth args 1) ""))
-    (else (find-flag-value (rest args) flag))))
-
-(defn find-flag-two-values (args flag)
-  ;; For flags that take two args (e.g. `--tool-test <name> <json>`). Returns
-  ;; a 2-list `(v1 v2)` or nil.
-  (cond
-    ((= (length args) 0) nil)
-    ((= (nth args 0) flag)
-     (if (> (length args) 2)
-         (list (nth args 1) (nth args 2))
-         (list (if (> (length args) 1) (nth args 1) "") "")))
-    (else (find-flag-two-values (rest args) flag))))
-
-;; ----------------------------------------------------------------------------
-;; Main dispatch.
+;; REPL: print the status line, read a line, run the agent step, repeat.
+;;
+;; On a TTY each line is read by a child `bash` (`read -r`) that owns the
+;; terminal through `proc/run`. Sema's SIGINT handler is SA_RESTART, so a
+;; blocked `io/read-line` would swallow Ctrl-C at the idle prompt; the child
+;; dies on it instead, which we treat like Ctrl-D. With stdin not a TTY,
+;; plain `io/read-line`.
 ;; ----------------------------------------------------------------------------
 
-;; Only the coder agent is wired today (explorer + planner arrive with spec
-;; steps 7–8); resolution above is already per-agent.
-(def WIRED-AGENTS (list "coder"))
+(def READ-SCRIPT
+  "umask 077; IFS= read -r line; rc=$?; [ $rc -ne 0 ] && [ -z \"$line\" ] && exit 3; printf '%s' \"$line\" > \"$1\"")
 
+(defn tty-read-line ()
+  (let* ((tmp (str (sys/temp-dir) "/tinyagent-sema-" (sys/pid) ".line"))
+         (code (try (proc/run (list "bash" "-c" READ-SCRIPT "tinyagent" tmp)) (catch e 3))))
+    (clear-cancel!)
+    (if (and (= code 0) (file/exists? tmp))
+        (let ((line (file/read tmp))) (file/delete tmp) line)
+        nil)))
+
+(defn read-input ()
+  (if (sys/interactive?) (tty-read-line) (io/read-line)))
+
+(defn repl-submit (line)
+  (when (= SESSION-ID nil)
+    (check-all-keys)
+    (open-new-session ACTIVE-AGENT (get (agent-spec ACTIVE-AGENT) :model))
+    (say (dim (str "  session: " SESSION-PATH))))
+  (log-user-message line ACTIVE-AGENT)
+  (set! TEXT-PREFIX (green (str "[" ACTIVE-AGENT "] ")))
+  (run-agent-loop (agent-spec ACTIVE-AGENT)))
+
+(defn repl-loop ()
+  (say (cyan (status-line)))
+  (display (bold "> "))
+  (let ((line (read-input)))
+    (cond
+      ((= line nil) (newline) nil)
+      ((or (= line "/exit") (= line "/quit")) nil)
+      ((= (string/trim line) "") (repl-loop))
+      ((string/starts-with? line "/")
+       (say (dim "  commands: /exit"))
+       (repl-loop))
+      (else
+       (when (not (sys/interactive?)) (newline))
+       (repl-submit line)
+       (repl-loop)))))
+
+(defn run-repl (resumed?)
+  (install-sigint!)
+  (when resumed? (replay-session))
+  (repl-loop)
+  (exit 0))
+
+;; ----------------------------------------------------------------------------
+;; argv. Unknown flags, missing values and stray arguments exit 2.
+;; ----------------------------------------------------------------------------
+
+(def FLAG-ARITY
+  {"--prompt" 1 "--agent-prompt" 1 "--debug-prompt" 1 "--resume" 1 "--agent" 1
+   "--tool-test" 2 "--help" 0 "-h" 0})
+
+(def USAGE
+  (str "usage: tinyagent-sema [--agent coder] [--resume <id>|last] [--prompt <text>]\n"
+       "       tinyagent-sema --debug-prompt <text>\n"
+       "       tinyagent-sema --tool-test <bash|grep|read|write> <json-args>\n"))
+
+(defn parse-args (args acc)
+  (if (empty? args)
+      acc
+      (let* ((flag (first args))
+             (arity (get FLAG-ARITY flag)))
+        (cond
+          ((= arity nil)
+           (io/print-error USAGE)
+           (fail 2 (str (if (string/starts-with? flag "-") "unknown flag: " "unexpected argument: ") flag)))
+          ((< (length (rest args)) arity)
+           (fail 2 (str flag " needs " arity (if (= arity 1) " value" " values"))))
+          (else
+           (parse-args (drop (+ arity 1) args)
+                       (assoc acc flag (if (= arity 0) true (take arity (rest args))))))))))
+
+(defn flag-1 (opts flag)
+  (let ((v (get opts flag))) (if (= v nil) nil (first v))))
+
+;; Only the coder agent is wired (explorer and planner are spec steps 7–8).
 (defn pick-agent (requested)
-  (let ((agent (if (or (= requested nil) (= requested "")) "coder" requested)))
-    (when (not (any? (fn (a) (= a agent)) WIRED-AGENTS))
-      (io/println-error (str "error: agent \"" agent "\" is not implemented in tinyagent-sema yet (only: coder)"))
-      (exit 2))
-    agent))
-
-(defn run-tui ()
-  (let ((size (parse-size)))
-    (let ((cols (nth size 0))
-          (interactive? (sys/interactive?)))
-      (when (= SESSION-ID nil)
-        (open-new-session SESSION-LAST-AGENT (get (agent-spec SESSION-LAST-AGENT) :model)))
-      (welcome cols)
-      (display (dim (str "  session: " SESSION-PATH))) (newline)
-      (read-submit-loop interactive?)
-      (close-session)
-      (exit 0))))
-
-(defn resolve-session-id (id-or-last)
-  (let ((resolved (if (= id-or-last "last") (find-last-session-id) id-or-last)))
-    (when (or (= resolved nil)
-              (not (file/exists? (str (sessions-dir) "/" resolved ".jsonl"))))
-      (io/println-error (str "error: no session to resume: " id-or-last))
-      (exit 1))
-    resolved))
+  (let ((agent (or requested "coder")))
+    (cond
+      ((not (any? (fn (a) (= a agent)) AGENT-KINDS))
+       (fail 2 (str "unknown agent \"" agent "\" (expected explorer, planner or coder)")))
+      ((not (= agent "coder"))
+       (fail 2 (str "agent \"" agent "\" is not implemented in tinyagent-sema yet (only: coder)")))
+      (else agent))))
 
 (defn main ()
-  (let* ((args (sys/args))
-         (debug-p   (find-flag-value args "--debug-prompt"))
-         ;; `--agent-prompt` is the pre-2026-11-30 spelling, kept as an alias.
-         (prompt-p  (or (find-flag-value args "--prompt")
-                        (find-flag-value args "--agent-prompt")))
-         (resume-p  (find-flag-value args "--resume"))
-         (tool-test (find-flag-two-values args "--tool-test")))
-    (when (not (= tool-test nil))
-      (run-tool-test (nth tool-test 0) (nth tool-test 1)))
+  (let* ((opts (parse-args (rest (sys/args)) {}))
+         (tool-test (get opts "--tool-test"))
+         (prompt (or (flag-1 opts "--prompt") (flag-1 opts "--agent-prompt")))
+         (resume (flag-1 opts "--resume")))
+    (when (or (get opts "--help") (get opts "-h"))
+      (display USAGE)
+      (exit 0))
+    (when (not (= tool-test nil)) (run-tool-test (first tool-test) (nth tool-test 1)))
     (validate-providers)
-    (set! SESSION-LAST-AGENT (pick-agent (find-flag-value args "--agent")))
-    (when (not (= resume-p nil))
-      (reopen-session (resolve-session-id resume-p)))
+    (set! ACTIVE-AGENT (pick-agent (flag-1 opts "--agent")))
+    (init-color!)
+    (when (not (= resume nil)) (reopen-session resume))
     (cond
-      ((not (= debug-p nil)) (debug-prompt debug-p))
-      ((not (= prompt-p nil)) (headless-prompt prompt-p SESSION-LAST-AGENT))
-      ((not (= resume-p nil))
-       (replay-session SESSION-ID)
-       (run-tui))
-      (else (run-tui)))))
+      ((not (= (flag-1 opts "--debug-prompt") nil)) (debug-prompt (flag-1 opts "--debug-prompt")))
+      ((not (= prompt nil)) (headless-prompt prompt ACTIVE-AGENT))
+      (else (run-repl (not (= resume nil)))))))
 
 (main)

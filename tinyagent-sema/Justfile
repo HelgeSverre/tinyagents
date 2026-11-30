@@ -16,11 +16,11 @@ dev path=".":
 
 # Build the binary (debug profile).
 build:
-    cd "{{project_dir}}" && sema build src/main.sema -o tinyagent-sema
+    cd "{{project_dir}}" && sema build src/main.sema --include prompts -o tinyagent-sema
 
 # Release build (optimized, for install).
 build-release:
-    cd "{{project_dir}}" && sema build src/main.sema -o tinyagent-sema  # no distinct release profile yet; revisit if sema grows one
+    cd "{{project_dir}}" && sema build src/main.sema --include prompts -o tinyagent-sema  # no distinct release profile yet; revisit if sema grows one
 
 # Remove build artifacts.
 clean:

@@ -417,3 +417,58 @@ R2 --resume <E session> --prompt "which two tools…?" on openai/gpt-6-luna     
 - Build: 0.2s. Binary: 32.9 MB (sema 2.0 runtime; was 17.9 MB on 1.13).
 - `--tool-test bash '{"command":"true"}'`: 0.016s wall.
 
+
+### 2026-11-30: Spec tightening (repair rules, no meta.json, streaming, cancel, process groups)
+
+The spec (commit 3c5472d) turned several of this track's documented deviations into requirements. This pass fixes all of them within steps 1–6 and rewrites most of `src/main.sema` around two sema 2.0 primitives the track had not used: `proc/spawn` and `sys/on-signal`.
+
+**What changed**
+
+- **Real streaming.** Sema 2.0's stdlib has no streaming HTTP client: `http/post` / `http/request` buffer, and `http/stream` is the *server* side of SSE. Agent turns now run `curl -sS -N -K -` under `proc/spawn`. The whole curl config (URL, headers with the key, body, a `write-out` that prints the status on stderr behind a marker) goes to curl's stdin, so nothing secret is on argv. The loop polls `proc/read-stdout` every 5 ms and folds each complete SSE frame into the turn, so text renders as it arrives. The SSE folds didn't change; they now take frames one batch at a time instead of one buffered body. `--debug-prompt` keeps `http/post`, since it is non-streaming by contract.
+- **Cancel.** `sys/on-signal :int` installs a `SA_RESTART` handler that only raises a flag, and the callback runs when you call `sys/check-signals`. The curl poll and the `bash` poll both check it between reads. On Ctrl-C the stream is killed, nothing is logged for the partial reply, and the REPL returns to the prompt. A cancelled tool gets a `cancelled by user (SIGINT)` result. `--prompt` exits 1.
+- **Idle Ctrl-C.** Because of `SA_RESTART`, a blocked `io/read-line` ignores SIGINT until Enter. On a TTY the REPL therefore reads each line with a child `bash -c 'read -r'` through `proc/run`, which gives the child the terminal. Ctrl-C kills the child, and the REPL treats that like Ctrl-D. Piped stdin still uses `io/read-line`. Side effect: an empty line no longer exits the REPL.
+- **`bash` tool.** Replaced `shell "timeout N bash -c …"` (GNU coreutils `timeout`, not on stock macOS) with `proc/spawn ["bash" "-c" WRAPPER "tinyagent-bash" cmd]`. `proc/spawn` already puts the child in its own process group. The wrapper prints `$$` on stderr and then `exec bash -c "$1" </dev/null`, which gives the pgid (sema has no pid accessor, and `proc/kill` only sends SIGKILL) and makes stdin `/dev/null`. Timeout or cancel: `kill -TERM -- -<pgid>`, wait up to 2 s, then `proc/kill` (SIGKILL to the group). Output streams to stdout while the command runs. The result ends with `exit=<n>` or `killed after <n>s timeout`.
+- **Prompts from `prompts/coder.md`.** `sema build --include prompts` bundles the directory into the binary's VFS, and `file/read "prompts/coder.md"` reads it from there (VFS first, then disk). Verified from a directory with no `prompts/`. Rendered per request: `{{pwd}}`, `{{git_branch}}`, `{{date}}`, `{{model}}`, `{{tools}}` (from `TOOL-SCHEMAS`), `{{task}}` → `none`.
+- **Request rebuild with repair.** One fold over the log, per agent: skip delegate ranges, skip standalone `tool_use` entries, dedupe `call_id`s, collect results per assistant turn, and flush them as one user message in call order, with a synthetic `[tool call interrupted: no result recorded]` for any call without a result. Orphaned results are dropped. Same-role messages merge. The SIGINT test exercises this: the next turn after a cancelled tool goes through cleanly.
+- **No `.meta.json`.** Removed with the token globals. The status line derives `<used>` from the last assistant `usage` in the log, and `--resume` reads `cwd` from `session_start`. Sema has no `chdir`, so the session cwd is passed to tools as `:cwd`, used to resolve relative paths, and fills `{{pwd}}`. `session_start` now also carries `git_branch`.
+- **Keys before writes.** `--prompt` checks every provider any agent resolves to before creating the session file. The REPL creates its session lazily on the first submit, after the same check. Missing key: exit 2, no file.
+- **Smaller fixes.** `Error: ` prefix on OpenAI error tool results. `--debug-prompt` uses 1024 output tokens. A `loop_cap` stop reason replaces "hit max turns". No assistant message is written on an error or an empty reply. Entry ids are full ULIDs. `~/.tinyagent/sessions` is chmod 700 (sema has no chmod builtin). Unknown flags, stray arguments, unknown agents and "no session to resume" exit 2. Added `--help`. Byte counts use `string/byte-length`. Removed the `tput` call per prompt, the redrawn separator footer and the input echo.
+- **Color.** Color is used only when stdout is a TTY and `NO_COLOR` is unset or empty. Sema only answers `sys/interactive?` for stdin. `sys/term-size` falls back to stderr and stdin, so it says yes for `--prompt … | cat` in a terminal. stdout is probed with `proc/run ["sh" "-c" "[ -t 1 ]"]`, which only runs with a TTY on stdin. With stdin redirected, output is always plain.
+
+**Sema 2.0 limits found (reported, worked around)**
+
+- No streaming HTTP client in the stdlib. Using curl adds a runtime dependency, which ships with macOS and common Linux distributions.
+- `proc/kill` is SIGKILL-only, and there is no `proc/pid` and no `kill`/`killpg` builtin.
+- `proc/wait` joins the pipe reader threads, so a background job that holds stdout blocks it. The `bash` tool polls `proc/exit-code` and drains instead. `proc/close` SIGKILLs the whole group, so `cmd &` inside a tool call dies when the call returns.
+- `sys/on-signal` has no unregister, and its handler is `SA_RESTART`: it can't interrupt a blocking `io/read-line`.
+- There is no stdout-TTY predicate, no `chdir` and no `chmod`.
+- `proc/run` refuses to run when stdin is not a TTY.
+
+**Smoke test (real APIs, headless, scratch `HOME`, fresh dirs)**
+
+```
+A   --debug-prompt hello                                   exit 0, gpt-6-luna JSON on stderr, 0 session files
+B   --prompt "Create hello.txt … read it back"  openai     exit 0  ∘ bash(printf 'hi' > hello.txt && cat …)  hello.txt == hi
+B'  same, anthropic/claude-haiku-5-5                       exit 0  ∘ write(…) ∘ read(…)  hello.txt == hi
+G   OPENAI_BASE_URL=…/v1/ --debug-prompt hello             exit 0
+H   env -u OPENAI_API_KEY --prompt hi                      exit 2 "OPENAI_API_KEY is not set (needed by provider openai)"
+N2  same with OPENAI_API_KEY= (empty), and REPL first submit   exit 2, 0 new session files
+P   "what agent are you and what is your working directory?"   "I am the coder, working in `…/fix-sema/p`."
+N3  find ~/.tinyagent -name '*.meta.json'                  0;  --resume last --prompt …  exit 0 ("2" user messages)
+R   openai session resumed on anthropic, and anthropic session (parallel toolu_ calls) on openai: both exit 0, correct recall
+N4  jq over every session: message / tool_use / tool_result all carry agent=coder
+N1  --prompt … | cat  and  NO_COLOR=1:  0 ESC bytes
+N5  --tool-test bash sleep 30 & sleep 30, timeout_s 2      "killed after 2s timeout", 2.02 s wall, pgrep '^sleep 30$' empty
+N6  printf 'say hi\n' | tinyagent-sema                     status line, "[coder] Hi!", status line, exit 0, 0 ESC bytes
+S   200-word reply piped through a chunk timer             openai 264 chunks 0.77 s → 3.15 s; anthropic 117 chunks 0.68 s → 3.07 s
+TTY under `script` (pty): colored output; ^C during bash "sleep 30" → "^C cancelled", sleep gone, next turn "still here";
+    ^C mid-stream → partial text, "^C cancelled", no assistant entry logged, next turn fine; idle ^C → exit 0
+Fake local SSE server (always a bash tool call, finish_reason "stop"): 50 requests, "loop cap", exit 1, stop=loop_cap;
+    request 2 carries {"role":"tool","content":"Error: exit=1"}; agent turns send max_completion_tokens 32000, --debug-prompt 1024
+```
+
+**Metrics**
+
+- LOC: 1240 (`src/main.sema`), down from 1413.
+- Build: 0.3 s. Binary: 32.9 MB with 4 bundled files.
+- `--tool-test bash '{"command":"true"}'`: 0.04 s wall (was 0.016 s via `shell`; the wrapper exec and a 15 ms drain after exit cost the difference).
