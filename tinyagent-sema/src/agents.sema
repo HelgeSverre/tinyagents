@@ -1,0 +1,168 @@
+;; agents.sema — prompts, the agent loop and delegation.
+;;
+;; An agent is a resolved provider/model, a bundled prompt and a toolset.
+;; `run-agent` is the loop: rebuild the request from the log, stream one
+;; round-trip, log it, run its tool calls, repeat — 50 round-trips at most.
+;; `delegate` calls `run-agent` for the sub-agent from inside a tool call, so
+;; the caller's loop is simply paused on the stack while the sub-agent runs.
+
+;; ----------------------------------------------------------------------------
+;; Prompt templates: `prompts/*.md` are bundled into the binary with
+;; `sema build --include prompts` and read back through sema's VFS, which
+;; `file/read` consults before the real filesystem.
+;; ----------------------------------------------------------------------------
+
+(defn tools-markdown (agent)
+  (string/join (map (fn (t) (str "- `" (get t :name) "`: " (get t :description)))
+                    (agent-tool-schemas agent))
+               "\n"))
+
+(defn system-prompt (agent model)
+  (let ((tpl (try (file/read (str "prompts/" agent ".md")) (catch e nil))))
+    (when (= tpl nil)
+      (fail 1 (str "prompts/" agent ".md is not bundled in this binary (build with `just build`)")))
+    (foldl (fn (s kv) (string/replace s (first kv) (nth kv 1)))
+           tpl
+           (list (list "{{pwd}}" SESSION-CWD)
+                 (list "{{git_branch}}" (or (git-branch) "no git branch"))
+                 (list "{{date}}" (time/format (time/now) "%Y-%m-%d"))
+                 (list "{{model}}" model)
+                 (list "{{tools}}" (tools-markdown agent))
+                 (list "{{task}}" (task-markdown (active-task)))
+                 (list "{{observations}}" "")))))
+
+;; ----------------------------------------------------------------------------
+;; Agent loop. Returns {:ok :stop-reason :turns :tools :in :out :text}, where
+;; :text is the last non-empty assistant text (a sub-agent's summary).
+;; ----------------------------------------------------------------------------
+
+(defn print-tool-call (name input)
+  (say (dim (str "  ⊙ " name "(" (arg-summary name input) ")"))))
+
+(defn run-tools (tool-uses agent)
+  ;; Sequentially, in the order the model emitted them.
+  ;; → true when every tool ran, false when SIGINT cancelled one.
+  (if (empty? tool-uses)
+      true
+      (let* ((tu (first tool-uses))
+             (name (get tu :name))
+             (input (or (get tu :input) {}))
+             (id (get tu :id))
+             (delegate? (= name "delegate")))
+        (when (not delegate?) (print-tool-call name input))
+        (log-tool-use id name input agent)
+        (let* ((raw (if (agent-has-tool? agent name)
+                        (dispatch-tool name input {:agent agent :call-id id})
+                        (tool-error (str "tool " name " is not available to the " agent))))
+               (cancel? (cancelled?))
+               (result (if cancel? (tool-error CANCELLED-RESULT) raw)))
+          (log-tool-result id result agent)
+          (when (not delegate?) (say (dim (str "    → " (result-summary name result)))))
+          (if cancel? false (run-tools (rest tool-uses) agent))))))
+
+(defn run-agent (agent)
+  (run-agent-step (agent-spec agent) {:turns 0 :tools 0 :in 0 :out 0 :text ""}))
+
+(defn stop-with (totals reason)
+  (assoc (assoc totals :ok (= reason "end_turn")) :stop-reason reason))
+
+(defn run-agent-step (spec totals)
+  (if (>= (get totals :turns) AGENT-MAX-TURNS)
+      (begin (say (str "error: loop cap: " AGENT-MAX-TURNS " model round-trips"))
+             (stop-with totals "loop_cap"))
+      (let* ((agent (get spec :agent))
+             (conv (build-conversation agent))
+             (system (str (system-prompt agent (get spec :model)) "\n\n" (history-manifest conv)))
+             (_ (set! TEXT-PREFIX (green (str "[" agent "] "))))
+             (_ (set! TEXT-STARTED false))
+             (turn (provider-turn spec system (get conv :msgs))))
+        (when TEXT-STARTED (newline))
+        (cond
+          ((get turn :cancelled)
+           ;; Keep non-empty partial text; nothing is logged before the first token.
+           (when (not (= (or (get turn :text) "") ""))
+             (log-assistant-turn {:content (list {:type "text" :text (get turn :text)})
+                                  :stop-reason "cancelled"}
+                                 agent))
+           (stop-with totals "cancelled"))
+          ((get turn :error)
+           (say (str "error: " (get turn :error)))
+           (stop-with totals "error"))
+          (else
+           (let* ((tool-uses (filter tool-use-block? (get turn :content)))
+                  (usage (get turn :usage))
+                  (after {:turns (+ (get totals :turns) 1)
+                          :tools (+ (get totals :tools) (length tool-uses))
+                          :in (+ (get totals :in) (get usage :in))
+                          :out (+ (get totals :out) (get usage :out))
+                          :text (if (= (get turn :text) "") (get totals :text) (get turn :text))}))
+             ;; A provider error or an empty reply never writes a message.
+             (when (not (empty? (get turn :content)))
+               (log-assistant-turn turn agent))
+             (cond
+               ((empty? tool-uses) (stop-with after (get turn :stop-reason)))
+               ((run-tools tool-uses agent) (run-agent-step spec after))
+               (else (stop-with after "cancelled")))))))))
+
+;; ----------------------------------------------------------------------------
+;; delegate(agent, brief). The sub-agent's entries are tagged with its own
+;; name and wrapped in delegate_start / delegate_end, so the caller's request
+;; never sees them and the sub-agent remembers its earlier delegations.
+;; ----------------------------------------------------------------------------
+
+(def DELEGATE-TARGETS (list "explorer" "planner"))
+
+(defn delegate-rejected (args msg)
+  ;; No sub-agent ran, so no ∘ lines: show it like any failed tool call.
+  (let ((r (tool-error msg)))
+    (say (dim (str "  ⊙ delegate(" (or (get args :agent) "") ", \""
+                   (string/take (one-line (or (get args :brief) "")) 60) "\")")))
+    (say (dim (str "    → " (result-summary "delegate" r))))
+    r))
+
+(defn tool-delegate (args ctx)
+  (let ((target (get args :agent))
+        (brief (get args :brief))
+        (caller (get ctx :agent))
+        (call-id (get ctx :call-id)))
+    (cond
+      ((= target caller) (delegate-rejected args (str "the " caller " cannot delegate to itself")))
+      ((not (any? (fn (a) (= a target)) DELEGATE-TARGETS))
+       (delegate-rejected args (str "unknown delegate agent \"" target "\" (expected explorer or planner)")))
+      ((or (not (string? brief)) (= (string/trim brief) "")) (delegate-rejected args "missing required arg \"brief\""))
+      (else
+       (say (dim (str "  ∘ delegate(" target ", \"" (string/take (one-line brief) 60) "\")")))
+       (append-entry (entry "delegate_start" {:from caller :to target :parent_call_id call-id :brief brief}))
+       (log-user-message brief target)
+       (let* ((r (run-agent target))
+              (ok? (get r :ok))
+              (summary (cond ((= (get r :stop-reason) "cancelled") CANCELLED-RESULT)
+                             (ok? (get r :text))
+                             (else (str "the " target " stopped (" (get r :stop-reason) ")"
+                                        (if (= (get r :text) "") "" (str ": " (get r :text))))))))
+         (append-entry (entry "delegate_end" {:from caller :to target :parent_call_id call-id :summary summary}))
+         (say (dim (str "  ∘ delegate → " (string/length summary) " chars")))
+         (if ok? (tool-ok summary) (tool-error summary)))))))
+
+;; ----------------------------------------------------------------------------
+;; `--debug-prompt`: one non-streaming request, raw JSON to stderr.
+;; ----------------------------------------------------------------------------
+
+(defn debug-prompt (prompt)
+  (let* ((spec (agent-spec "coder"))
+         (provider (get spec :provider)))
+    (check-keys (list provider))
+    (let* ((msgs (list {:role "user" :content (list {:type "text" :text prompt})}))
+           (body (request-body spec (system-prompt "coder" (get spec :model)) msgs false DEBUG-MAX-TOKENS))
+           (headers (foldl (fn (m h) (assoc m (first h) (nth h 1))) {} (provider-headers provider)))
+           (resp (try (http/post (provider-url provider) body {:headers headers})
+                      (catch e {:transport-error (get e :message)}))))
+      (cond
+        ((get resp :transport-error) (fail 1 (str "transport: " (get resp :transport-error))))
+        ((and (>= (get resp :status) 200) (< (get resp :status) 300))
+         (io/println-error (get resp :body))
+         (exit 0))
+        (else
+         (print-error (http-error-message (get resp :status) (get resp :body)))
+         (io/println-error (get resp :body))
+         (exit 1))))))

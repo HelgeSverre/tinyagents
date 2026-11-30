@@ -1,0 +1,344 @@
+;; session.sema — time and IDs, the append-only session log, and rebuilding a
+;; provider-neutral request from it (agent filter, delegate spans, safe
+;; buffer, repairs). The log is the only state: every round-trip re-reads it.
+
+;; ----------------------------------------------------------------------------
+;; Time and IDs.
+;; ----------------------------------------------------------------------------
+
+;; RFC 3339 UTC with milliseconds. `time/format` formats UTC.
+(defn iso-now ()
+  (let* ((now (time/now))
+         (sec (int now))
+         (ms (int (* (- now sec) 1000))))
+    (str (time/format sec "%Y-%m-%dT%H:%M:%S")
+         "." (string/pad-left (str ms) 3 "0") "Z")))
+
+;; ULID: 48-bit millisecond timestamp (10 Crockford chars) + 80 random bits
+;; (16 chars). Sema integers are 64-bit, so the timestamp survives.
+(def ULID-ALPHABET "0123456789ABCDEFGHJKMNPQRSTVWXYZ")
+
+(defn ulid-char (i) (string/slice ULID-ALPHABET i (+ i 1)))
+
+(defn ulid-encode-int (n width acc)
+  (if (= width 0)
+      acc
+      (ulid-encode-int (int (/ n 32)) (- width 1) (str (ulid-char (mod n 32)) acc))))
+
+(defn random-chars (alphabet n)
+  (string/join (map (fn (_) (let ((i (int (* (math/random) (string/length alphabet)))))
+                              (string/slice alphabet i (+ i 1))))
+                    (range n))
+               ""))
+
+(defn ulid ()
+  (str (ulid-encode-int (int (* (time/now) 1000)) 10 "")
+       (random-chars ULID-ALPHABET 16)))
+
+(defn uuid4 ()
+  (let ((h (fn (n) (random-chars "0123456789abcdef" n))))
+    (str (h 8) "-" (h 4) "-4" (h 3) "-" (random-chars "89ab" 1) (h 3) "-" (h 12))))
+
+;; ----------------------------------------------------------------------------
+;; Session identity. Only identity lives in globals; everything else (agent,
+;; usage, tasks) is derived from the files under the session.
+;; ----------------------------------------------------------------------------
+
+(def SESSION-ID nil)
+(def SESSION-PATH nil)
+(def SESSION-CWD (sys/cwd))
+(def ACTIVE-AGENT "coder")
+
+(defn tinyagent-dir () (str (sys/home-dir) "/.tinyagent"))
+(defn sessions-dir () (str (tinyagent-dir) "/sessions"))
+(defn session-dir () (str (sessions-dir) "/" SESSION-ID))
+
+;; Sema has no chmod builtin; `chmod` from PATH sets the modes the spec asks
+;; for (directories 0700, session and task files 0600 — they hold tool output).
+(defn chmod! (mode p)
+  (try (shell "chmod" mode p) (catch e nil)))
+
+(defn ensure-private-dir (dir)
+  (when (not (file/exists? dir))
+    (file/mkdir dir)
+    (chmod! "700" dir)))
+
+(defn ensure-sessions-dir ()
+  (ensure-private-dir (tinyagent-dir))
+  (ensure-private-dir (sessions-dir)))
+
+(def GIT-BRANCH :unknown)
+
+(defn git-branch ()
+  ;; nil outside a git repository.
+  (when (= GIT-BRANCH :unknown)
+    (set! GIT-BRANCH
+          (let ((r (try (shell "git" "rev-parse" "--abbrev-ref" "HEAD" {:cwd SESSION-CWD})
+                        (catch e nil))))
+            (if (and (map? r) (= (get r :exit-code) 0))
+                (string/trim (get r :stdout))
+                nil))))
+  GIT-BRANCH)
+
+(defn append-entry (e)
+  (file/append SESSION-PATH (str (json/encode e) "\n")))
+
+(defn entry (type fields)
+  (assoc (assoc (assoc fields :type type) :id (ulid)) :ts (iso-now)))
+
+(defn open-new-session (agent model)
+  (ensure-sessions-dir)
+  (set! SESSION-ID (ulid))
+  (set! SESSION-PATH (str (sessions-dir) "/" SESSION-ID ".jsonl"))
+  (append-entry (entry "session_start"
+                       {:cwd SESSION-CWD :git_branch (git-branch)
+                        :agent agent :model model}))
+  (chmod! "600" SESSION-PATH))
+
+(defn read-session-entries ()
+  (if (or (= SESSION-PATH nil) (not (file/exists? SESSION-PATH)))
+      (list)
+      (filter map?
+              (map (fn (line)
+                     (if (= (string/trim line) "") nil (try (json/decode line) (catch e nil))))
+                   (file/read-lines SESSION-PATH)))))
+
+(defn find-last-session-id ()
+  ;; ULIDs sort by time, and `file/glob` sorts by name.
+  (let ((files (file/glob (str (sessions-dir) "/*.jsonl"))))
+    (if (empty? files)
+        nil
+        (string/replace (path/basename (last files)) ".jsonl" ""))))
+
+(defn reopen-session (id-or-last)
+  ;; Everything comes from the .jsonl: cwd and agent from `session_start`.
+  ;; → the session's agent.
+  (let ((id (if (= id-or-last "last") (find-last-session-id) id-or-last)))
+    (when (or (= id nil) (not (file/exists? (str (sessions-dir) "/" id ".jsonl"))))
+      (fail 2 (str "no session to resume: " id-or-last)))
+    (set! SESSION-ID id)
+    (set! SESSION-PATH (str (sessions-dir) "/" id ".jsonl"))
+    (let* ((entries (read-session-entries))
+           (start (if (empty? entries) nil (first entries)))
+           (cwd (if (map? start) (get start :cwd) nil)))
+      (cond
+        ((= cwd nil) nil)
+        ((file/is-directory? cwd) (set! SESSION-CWD cwd))
+        (else (print-error (str "session cwd " cwd " is gone; using " SESSION-CWD))))
+      (or (if (map? start) (get start :agent) nil) "coder"))))
+
+(defn log-user-message (text agent)
+  (append-entry (entry "message" {:role "user" :agent agent
+                                  :content (list {:type "text" :text text})})))
+
+(defn log-assistant-turn (turn agent)
+  ;; A cancelled turn keeps its partial text and carries no usage.
+  (let ((fields {:role "assistant" :agent agent
+                 :content (get turn :content)
+                 :stop_reason (get turn :stop-reason)}))
+    (append-entry (entry "message" (if (map? (get turn :usage))
+                                       (assoc fields :usage (get turn :usage))
+                                       fields)))))
+
+(defn log-tool-use (call-id name input agent)
+  (append-entry (entry "tool_use" {:agent agent :call_id call-id :name name :input input})))
+
+(defn log-tool-result (call-id result agent)
+  ;; Stored in full: later requests are rebuilt from the log.
+  (append-entry (entry "tool_result" {:agent agent :call_id call-id
+                                      :is_error (or (get result :is_error) false)
+                                      :content (or (get result :content) "")
+                                      :truncated (or (get result :truncated) false)
+                                      :original_bytes (or (get result :original_bytes) 0)})))
+
+;; ----------------------------------------------------------------------------
+;; Status line: `<cwd> · <agent> · <model> · <used>/<budget>`, where <used> is
+;; the active agent's last assistant message's in+out tokens.
+;; ----------------------------------------------------------------------------
+
+(defn context-window ()
+  (let* ((v (env-set "TINYAGENT_CONTEXT_WINDOW"))
+         (n (if (= v nil) nil (string/to-number v))))
+    (if (and (number? n) (> n 0)) n 1000000)))
+
+(defn tilde-path (p)
+  (let ((home (sys/home-dir)))
+    (if (string/starts-with? p home) (str "~" (string/slice p (string/length home))) p)))
+
+(defn fmt-count (n)
+  ;; 0, 950, 12.3k, 200k, 1M. `/` on integers yields a rational in sema,
+  ;; hence the float divisor.
+  (let ((compact (fn (x unit)
+                   (let ((r (/ (round (* x 10)) 10.0)))
+                     (str (if (= r (int r)) (int r) r) unit)))))
+    (cond ((>= n 1000000) (compact (/ n 1000000.0) "M"))
+          ((>= n 1000) (compact (/ n 1000.0) "k"))
+          (else (str n)))))
+
+(defn context-used (agent)
+  (foldl (fn (acc e)
+           (if (and (= (get e :type) "message") (= (get e :role) "assistant")
+                    (= (get e :agent) agent) (map? (get e :usage)))
+               (+ (or (get (get e :usage) :in) 0) (or (get (get e :usage) :out) 0))
+               acc))
+         0
+         (read-session-entries)))
+
+;; ----------------------------------------------------------------------------
+;; Content blocks.
+;; ----------------------------------------------------------------------------
+
+(defn block-type? (t) (fn (b) (= (get b :type) t)))
+(def text-block? (block-type? "text"))
+(def tool-use-block? (block-type? "tool_use"))
+(def tool-result-block? (block-type? "tool_result"))
+
+(defn clean-blocks (blocks)
+  ;; Providers reject empty text blocks.
+  (filter (fn (b) (not (and (text-block? b) (= (or (get b :text) "") ""))))
+          (or blocks (list))))
+
+(defn blocks-text (blocks)
+  (string/join (map (fn (b) (or (get b :text) "")) (filter text-block? (or blocks (list)))) ""))
+
+;; ----------------------------------------------------------------------------
+;; Rebuilding a request from the log (spec rules 0–5 + safe buffer).
+;;
+;;   select   — the agent's own `message` / `tool_result` entries, skipping
+;;              everything inside a delegation this agent made (rule 1).
+;;              Standalone `tool_use` entries are skipped: calls come from the
+;;              assistant message's content.
+;;   buffer   — newest first while ceil(bytes/4) tokens fit in 30% of the
+;;              context window; stop at the first entry that doesn't fit.
+;;   repair   — synthetic results for unanswered calls (2), orphaned results
+;;              dropped (3), duplicate call_ids keep the first (4), start at a
+;;              user turn (0), merge same-role messages, results first (5).
+;; ----------------------------------------------------------------------------
+
+(def SAFE-BUFFER-RATIO 0.3)
+(def INTERRUPTED "[tool call interrupted: no result recorded]")
+
+(defn entry-tokens (e)
+  (int (ceil (/ (string/byte-length (json/encode e)) 4.0))))
+
+(defn user-text-entry? (e)
+  (and (= (get e :type) "message") (= (get e :role) "user")
+       (any? text-block? (clean-blocks (get e :content)))))
+
+(defn select-entries (entries agent)
+  ;; → list of {:i <jsonl index> :e entry}, oldest first.
+  (reverse
+    (get (foldl (fn (st e)
+                  (let* ((t (get e :type))
+                         (depth (get st :depth))
+                         (st1 (assoc st :i (+ (get st :i) 1))))
+                    (cond
+                      ((and (= t "delegate_start") (= (get e :from) agent)) (assoc st1 :depth (+ depth 1)))
+                      ((and (= t "delegate_end") (= (get e :from) agent)) (assoc st1 :depth (max 0 (- depth 1))))
+                      ((> depth 0) st1)
+                      ((not (or (= t "message") (= t "tool_result"))) st1)
+                      ((not (or (= (get e :agent) nil) (= (get e :agent) agent))) st1)
+                      (else (assoc st1 :out (cons {:i (get st :i) :e e} (get st1 :out)))))))
+                {:i 0 :depth 0 :out (list)}
+                entries)
+         :out)))
+
+(defn safe-buffer (selected budget)
+  (get (foldl (fn (st x)
+                (if (get st :full)
+                    st
+                    (let ((used (+ (get st :used) (entry-tokens (get x :e)))))
+                      (if (> used budget)
+                          (assoc st :full true)
+                          (assoc (assoc st :used used) :kept (cons x (get st :kept)))))))
+              {:used 0 :full false :kept (list)}
+              (reverse selected))
+       :kept))
+
+(defn from-last-user-turn (selected)
+  ;; Fallback when not even the newest user turn fits the budget: send it
+  ;; anyway rather than an empty request.
+  (let ((idx (foldl (fn (acc x) (if (user-text-entry? (get x :e)) (get x :i) acc)) nil selected)))
+    (if (= idx nil) selected (filter (fn (x) (>= (get x :i) idx)) selected))))
+
+(def REBUILD-INITIAL {:msgs (list) :pending (list) :results {} :seen {}})
+
+(defn flush-results (st)
+  ;; Results for one assistant turn, in call order, as one user message.
+  (if (empty? (get st :pending))
+      st
+      (let ((blocks (map (fn (id)
+                           (or (get (get st :results) id)
+                               {:type "tool_result" :tool_use_id id :is_error true :content INTERRUPTED}))
+                         (get st :pending))))
+        (assoc (assoc (assoc st :msgs (cons {:role "user" :content blocks} (get st :msgs)))
+                      :pending (list))
+               :results {}))))
+
+(defn push-msg (st m)
+  (if (empty? (get m :content)) st (assoc st :msgs (cons m (get st :msgs)))))
+
+(defn rebuild-step (st e)
+  (let ((t (get e :type)))
+    (cond
+      ((and (= t "message") (= (get e :role) "assistant"))
+       (let* ((st1 (flush-results st))
+              (blocks (filter (fn (b) (not (and (tool-use-block? b)
+                                                (get (get st1 :seen) (get b :id)))))
+                              (clean-blocks (get e :content))))
+              (ids (map (fn (b) (get b :id)) (filter tool-use-block? blocks)))
+              (seen (foldl (fn (s id) (assoc s id true)) (get st1 :seen) ids)))
+         (assoc (assoc (push-msg st1 {:role "assistant" :content blocks}) :seen seen) :pending ids)))
+      ((= t "message")
+       (push-msg (flush-results st) {:role "user" :content (filter text-block? (clean-blocks (get e :content)))}))
+      ((= t "tool_result")
+       (let ((id (get e :call_id)))
+         (if (and (any? (fn (p) (= p id)) (get st :pending))
+                  (= (get (get st :results) id) nil))
+             (assoc st :results (assoc (get st :results) id
+                                       {:type "tool_result" :tool_use_id id
+                                        :is_error (or (get e :is_error) false)
+                                        :content (or (get e :content) "")}))
+             st)))
+      (else st))))
+
+(defn drop-to-user-turn (msgs)
+  (cond ((empty? msgs) msgs)
+        ((and (= (get (first msgs) :role) "user") (any? text-block? (get (first msgs) :content))) msgs)
+        (else (drop-to-user-turn (rest msgs)))))
+
+(defn merge-same-role (msgs)
+  (reverse
+    (foldl (fn (acc m)
+             (if (and (not (empty? acc)) (= (get (first acc) :role) (get m :role)))
+                 (cons {:role (get m :role)
+                        :content (let ((both (append (get (first acc) :content) (get m :content))))
+                                   ;; Tool results before any text in one user message.
+                                   (append (filter tool-result-block? both)
+                                           (filter (fn (b) (not (tool-result-block? b))) both)))}
+                       (rest acc))
+                 (cons m acc)))
+           (list)
+           msgs)))
+
+(defn build-conversation (agent)
+  ;; → {:msgs <neutral messages> :cutoff <first jsonl index in the buffer> :total N}
+  (let* ((entries (read-session-entries))
+         (selected (select-entries entries agent))
+         (kept0 (safe-buffer selected (int (* SAFE-BUFFER-RATIO (context-window)))))
+         (kept (if (any? (fn (x) (user-text-entry? (get x :e))) kept0) kept0 (from-last-user-turn selected)))
+         (msgs (reverse (get (flush-results (foldl (fn (st x) (rebuild-step st (get x :e))) REBUILD-INITIAL kept))
+                             :msgs))))
+    {:msgs (merge-same-role (drop-to-user-turn msgs))
+     :cutoff (if (empty? kept) (length entries) (get (first kept) :i))
+     :total (length entries)}))
+
+(defn history-manifest (conv)
+  (let ((cutoff (get conv :cutoff)) (total (get conv :total)))
+    (str "# History manifest\n"
+         "The session log has " total " entries (indices 0.." (- total 1) "). "
+         (if (> cutoff 0)
+             (str "Entries 0.." (- cutoff 1) " are not in your context (older turns, the session start, other agents' work). ")
+             "")
+         "Call read_history to fetch any of them: offset/limit page through rendered summaries "
+         "(filter with types, role, query); expand_index returns one entry in full.")))

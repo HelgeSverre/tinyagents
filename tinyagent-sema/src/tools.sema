@@ -1,0 +1,517 @@
+;; tools.sema — the seven tools (bash, grep, read, write, read_history,
+;; task_*, delegate), their schemas, per-agent toolsets and the transcript
+;; summaries. Each tool returns
+;;   {:content "..." :is_error bool :truncated bool :original_bytes N}
+;; Relative paths and commands resolve against the session cwd: sema has no
+;; chdir, and a resumed session keeps the cwd from its `session_start`.
+;; `delegate` runs an agent loop, so it lives in agents.sema.
+
+(def TOOL-OUTPUT-BYTE-CAP 102400)
+(def TOOL-OUTPUT-LINE-CAP 2000)
+(def READ-DEFAULT-LIMIT 2000)
+(def BASH-DEFAULT-TIMEOUT 120)
+(def HISTORY-DEFAULT-LIMIT 20)
+(def HISTORY-PREVIEW 200)
+(def CANCELLED-RESULT "[cancelled by user]")
+
+(defn tool-result (content is-error truncated original-bytes)
+  {:content content :is_error is-error :truncated truncated :original_bytes original-bytes})
+
+(defn tool-ok (content) (tool-result content false false (string/byte-length content)))
+
+(defn tool-error (msg)
+  (tool-result msg true false (string/byte-length msg)))
+
+(defn arg-or (args k default)
+  (let ((v (get args k))) (if (= v nil) default v)))
+
+(defn resolve-path (p)
+  (if (string/starts-with? p "/") p (str SESSION-CWD "/" p)))
+
+(defn take-bytes (s cap)
+  ;; Longest prefix of at most `cap` UTF-8 bytes.
+  (let ((t (string/take s cap)))
+    (if (<= (string/byte-length t) cap)
+        t
+        (take-bytes t (- cap (- (string/byte-length t) cap))))))
+
+(defn cap-output (s)
+  ;; → (text truncated?) after the 2000-line / 100 KB caps.
+  (let* ((lines (string/split s "\n"))
+         (line-cut? (> (length lines) TOOL-OUTPUT-LINE-CAP))
+         (by-lines (if line-cut? (string/join (take TOOL-OUTPUT-LINE-CAP lines) "\n") s))
+         (byte-cut? (> (string/byte-length by-lines) TOOL-OUTPUT-BYTE-CAP)))
+    (list (if byte-cut? (take-bytes by-lines TOOL-OUTPUT-BYTE-CAP) by-lines)
+          (or line-cut? byte-cut?))))
+
+(defn one-line (s) (string/replace (string/replace (or s "") "\r" "") "\n" " "))
+
+(defn clip (s n)
+  (if (> (string/length s) n) (str (string/take s (- n 1)) "…") s))
+
+(defn count-lines (s)
+  (cond ((or (= s nil) (= s "")) 0)
+        ((string/ends-with? s "\n") (length (string/split (string/slice s 0 (- (string/length s) 1)) "\n")))
+        (else (length (string/split s "\n")))))
+
+;; ---- read -------------------------------------------------------------------
+
+(defn tool-read (args)
+  (let ((path (get args :path)))
+    (cond
+      ((not (string? path)) (tool-error "missing required arg \"path\""))
+      ((not (file/exists? (resolve-path path))) (tool-error (str "file not found: " path)))
+      ((file/is-directory? (resolve-path path)) (tool-error (str "is a directory: " path)))
+      (else
+       (let* ((full (resolve-path path))
+              (content (try (file/read full) (catch e nil))))
+         (if (= content nil)
+             (tool-error (str "binary or non-UTF-8 file: " path))
+             (let* ((offset (arg-or args :offset 0))
+                    (limit (arg-or args :limit READ-DEFAULT-LIMIT))
+                    (lines (drop offset (string/split content "\n")))
+                    (truncated (> (length lines) limit)))
+               (tool-result (string/join (take limit lines) "\n") false truncated
+                            (string/byte-length content)))))))))
+
+;; ---- write ------------------------------------------------------------------
+
+(defn tool-write (args)
+  (let ((path (get args :path))
+        (content (get args :content)))
+    (cond
+      ((not (string? path)) (tool-error "missing required arg \"path\""))
+      ((not (string? content)) (tool-error "missing required arg \"content\""))
+      (else
+       (let* ((full (resolve-path path))
+              (parent (path/dirname full)))
+         (when (and (not (= parent "")) (not (file/exists? parent)))
+           (file/mkdir parent))
+         (let ((err (try (begin (file/write full content) nil)
+                         (catch e (or (get e :message) "write failed")))))
+           (if (= err nil)
+               (let ((n (string/byte-length content)))
+                 (tool-result (json/encode {:bytes_written n}) false false n))
+               (tool-error (str "write failed: " err)))))))))
+
+;; ---- bash -------------------------------------------------------------------
+;; `bash -c <command>` with stdin = /dev/null, in its own process group
+;; (`proc/spawn` sets pgid = pid). The wrapper prints its pid — the pgid — on
+;; stderr before exec'ing the real command, because sema exposes no pid for a
+;; handle and `proc/kill` only sends SIGKILL. Timeout or cancel: SIGTERM to
+;; the group, SIGKILL (`proc/kill`, group-wide) after 2 s. stdout and stderr
+;; are drained by sema's reader threads, so neither pipe can fill up.
+
+(def BASH-WRAPPER "printf '%s\\n' \"$$\" >&2; exec bash -c \"$1\" </dev/null")
+
+;; Output streams indented four spaces; this tracks whether the next chunk
+;; starts a line.
+(def OUT-BOL true)
+
+(defn show-tool-output (s)
+  (when (not (= s ""))
+    (let* ((ends? (string/ends-with? s "\n"))
+           (core (if ends? (string/slice s 0 (- (string/length s) 1)) s)))
+      (display (dim (str (if OUT-BOL "    " "") (string/replace core "\n" "\n    ") (if ends? "\n" ""))))
+      (set! OUT-BOL ends?))))
+
+(defn bash-absorb (st out err)
+  ;; The first stderr line is the wrapper's pid; everything else is output.
+  (let* ((pgid (get st :pgid))
+         (errbuf (str (get st :errbuf) err))
+         (nl (if (= pgid nil) (string/index-of errbuf "\n") nil))
+         (st1 (cond
+                ((not (= pgid nil)) (assoc st :errbuf ""))
+                ((= nl nil) (assoc st :errbuf errbuf))
+                (else (assoc (assoc st :pgid (string/slice errbuf 0 nl)) :errbuf ""))))
+         (err-out (cond ((not (= pgid nil)) err)
+                        ((= nl nil) "")
+                        (else (string/slice errbuf (+ nl 1)))))
+         (chunk (str out err-out)))
+    (show-tool-output chunk)
+    (assoc st1 :out (str (get st1 :out) chunk))))
+
+(defn wait-exit (h ms-left)
+  (when (and (> ms-left 0) (proc/running? h))
+    (sleep 50)
+    (wait-exit h (- ms-left 50))))
+
+(defn bash-kill (h st)
+  (let ((pgid (get st :pgid)))
+    (when (and (string? pgid) (> (string/length pgid) 0) (number? (string/to-number pgid)))
+      (try (shell "kill" "-TERM" "--" (str "-" pgid)) (catch e nil))
+      (wait-exit h 2000)))
+  (proc/kill h))
+
+(defn bash-drain (h st n)
+  ;; After the leader exits, collect what is still in flight without
+  ;; `proc/wait`, which would block on a background job holding the pipes.
+  (let* ((o (proc/read-stdout h))
+         (e (proc/read-stderr h))
+         (st2 (bash-absorb st o e)))
+    (if (or (= n 0) (and (= o "") (= e "") (< n 10)))
+        st2
+        (begin (sleep 15) (bash-drain h st2 (- n 1))))))
+
+(defn bash-pump (h st deadline)
+  (let ((code (proc/exit-code h)))
+    (if (not (= code nil))
+        (assoc (bash-drain h st 10) :exit code)
+        (let* ((o (proc/read-stdout h))
+               (e (proc/read-stderr h))
+               (st2 (bash-absorb st o e)))
+          (cond
+            ((cancelled?) (bash-kill h st2) (assoc (bash-drain h st2 3) :cancelled true))
+            ((> (sys/elapsed) deadline) (bash-kill h st2) (assoc (bash-drain h st2 3) :timed-out true))
+            (else
+             (when (and (= o "") (= e "")) (sleep 10))
+             (bash-pump h st2 deadline)))))))
+
+(defn tool-bash (args)
+  (let ((cmd (get args :command))
+        (timeout-s (arg-or args :timeout_s BASH-DEFAULT-TIMEOUT)))
+    (if (not (string? cmd))
+        (tool-error "missing required arg \"command\"")
+        (let ((h (try (proc/spawn (list "bash" "-c" BASH-WRAPPER "tinyagent-bash" cmd)
+                                  {:cwd SESSION-CWD})
+                      (catch e nil))))
+          (if (= h nil)
+              (tool-error "could not start bash")
+              (let* ((_ (proc/close-stdin h))
+                     (_ (set! OUT-BOL true))
+                     (st (bash-pump h {:pgid nil :errbuf "" :out ""}
+                                    (+ (sys/elapsed) (* timeout-s 1000000000))))
+                     (_ (proc/close h))
+                     (out (get st :out))
+                     (capped (cap-output out))
+                     (status (cond
+                               ((get st :timed-out) (str "killed after " timeout-s "s timeout"))
+                               ((get st :cancelled) CANCELLED-RESULT)
+                               (else (str "exit=" (get st :exit)))))
+                     (body (nth capped 0)))
+                (when (not OUT-BOL) (newline))
+                (tool-result (str body (if (or (= body "") (string/ends-with? body "\n")) "" "\n") status)
+                             (not (= status "exit=0"))
+                             (nth capped 1)
+                             (string/byte-length out))))))))
+
+;; ---- grep -------------------------------------------------------------------
+
+(defn grep-argv (pattern path glob ci?)
+  (let ((target (if (or (= path nil) (= path "")) "." path))
+        (has-glob? (and (string? glob) (not (= glob "")))))
+    (if (not (= (sys/which "rg") nil))
+        (append (list "rg" "-n" "--no-heading")
+                (if ci? (list "-i") (list))
+                (if has-glob? (list "--glob" glob) (list))
+                (list "--" pattern target))
+        (append (list "grep" "-R" "-n")
+                (if ci? (list "-i") (list))
+                (if has-glob? (list (str "--include=" glob)) (list))
+                (list "-e" pattern target)))))
+
+(defn tool-grep (args)
+  (let ((pattern (get args :pattern)))
+    (if (not (string? pattern))
+        (tool-error "missing required arg \"pattern\"")
+        (let* ((argv (grep-argv pattern (get args :path) (get args :glob)
+                                (= (get args :case_insensitive) true)))
+               (r (apply shell (append argv (list {:cwd SESSION-CWD}))))
+               (code (get r :exit-code))
+               (combined (str (get r :stdout) (get r :stderr)))
+               (capped (cap-output combined)))
+          ;; exit 1 = no matches, which is an answer, not an error.
+          (tool-result (if (and (= code 1) (= combined "")) "no matches" (nth capped 0))
+                       (not (or (= code 0) (= code 1)))
+                       (nth capped 1)
+                       (string/byte-length combined))))))
+
+;; ---- read_history -----------------------------------------------------------
+;; Random access into the session log by entry index (= JSONL line number,
+;; 0-based). `offset` is an entry index; filters apply from there on.
+
+(defn entry-preview (e)
+  (let ((t (get e :type)))
+    (cond
+      ((= t "message")
+       (let ((calls (map (fn (b) (str "→" (get b :name))) (filter tool-use-block? (or (get e :content) (list))))))
+         (str (get e :role) " "
+              (one-line (string/join (cons (blocks-text (get e :content)) calls) " ")))))
+      ((= t "tool_use") (str (get e :name) " " (json/encode (or (get e :input) {}))))
+      ((= t "tool_result") (str (if (get e :is_error) "error " "") (one-line (get e :content))))
+      ((= t "delegate_start") (str (get e :from) "→" (get e :to) " " (one-line (get e :brief))))
+      ((= t "delegate_end") (str (get e :to) "→" (get e :from) " " (one-line (get e :summary))))
+      ((= t "session_start") (str "cwd=" (get e :cwd) " agent=" (get e :agent) " model=" (get e :model)))
+      (else ""))))
+
+(defn render-history-line (i e)
+  (str "[" i "] " (get e :type)
+       (if (get e :agent) (str " (" (get e :agent) ")") "")
+       " " (string/slice (get e :ts) 11 19) " "
+       (clip (entry-preview e) HISTORY-PREVIEW)))
+
+(defn history-match? (e types role query)
+  (and (or (not (list? types)) (empty? types) (any? (fn (t) (= t (get e :type))) types))
+       (or (not (string? role)) (= role "") (= (get e :role) role))
+       (or (not (string? query)) (= query "")
+           (string/contains? (string/lower (json/encode e)) (string/lower query)))))
+
+(defn tool-read-history (args)
+  (let* ((entries (read-session-entries))
+         (n (length entries))
+         (ei (get args :expand_index)))
+    (if (not (= ei nil))
+        (if (and (number? ei) (>= ei 0) (< ei n))
+            (tool-ok (json/encode-pretty (nth entries (int ei))))
+            (tool-error (str "expand_index " ei " out of range (0.." (- n 1) ")")))
+        (let* ((offset (max 0 (arg-or args :offset 0)))
+               (limit (max 1 (arg-or args :limit HISTORY-DEFAULT-LIMIT)))
+               (hits (filter (fn (ie) (and (>= (first ie) offset)
+                                           (history-match? (nth ie 1) (get args :types) (get args :role) (get args :query))))
+                             (map (fn (i e) (list i e)) (range n) entries)))
+               (page (take limit hits)))
+          (tool-ok (str (string/join (map (fn (ie) (render-history-line (first ie) (nth ie 1))) page) "\n")
+                        (if (empty? page) "(no matching entries)" "")
+                        "\n(" n " entries in this session, indices 0.." (- n 1) "; "
+                        (length page) " of " (length hits) " matches from offset " offset " shown)"))))))
+
+;; ---- task_* -----------------------------------------------------------------
+;; One active `sessions/<ulid>/tasks-<uuid>.json`; task_create moves the
+;; previous one to `sessions/<ulid>/tasks/archive/`.
+
+(def TASK-STATUSES (list "pending" "in_progress" "done" "skipped"))
+
+(defn active-task-path ()
+  (if (= SESSION-ID nil)
+      nil
+      (let ((files (file/glob (str (session-dir) "/tasks-*.json"))))
+        (if (empty? files) nil (last files)))))
+
+(defn active-task ()
+  (let ((p (active-task-path)))
+    (if (= p nil) nil (try (json/decode (file/read p)) (catch e nil)))))
+
+(defn save-task (path task)
+  (file/write path (str (json/encode-pretty task) "\n"))
+  (chmod! "600" path))
+
+(defn task-mark (status)
+  (cond ((= status "done") "[x]") ((= status "in_progress") "[~]") ((= status "skipped") "[-]") (else "[ ]")))
+
+(defn task-markdown (task)
+  (if (not (map? task))
+      "none"
+      (str "**" (get task :title) "**\n"
+           (string/join (map (fn (it) (str "- " (task-mark (get it :status)) " " (get it :id) ": " (get it :text)
+                                           " (" (get it :status) ")"))
+                             (or (get task :items) (list)))
+                        "\n"))))
+
+(defn item-text (it)
+  (cond ((string? it) it)
+        ((map? it) (or (get it :text) (get it :title) ""))
+        (else (str it))))
+
+(defn tool-task-create (args)
+  (let ((title (get args :title))
+        (items (get args :items)))
+    (cond
+      ((= SESSION-ID nil) (tool-error "no session"))
+      ((not (string? title)) (tool-error "missing required arg \"title\""))
+      ((or (not (list? items)) (empty? items)) (tool-error "\"items\" must be a non-empty array of strings"))
+      (else
+       (let ((prior (active-task-path)))
+         (ensure-private-dir (session-dir))
+         (when (not (= prior nil))
+           (ensure-private-dir (str (session-dir) "/tasks"))
+           (ensure-private-dir (str (session-dir) "/tasks/archive"))
+           (file/rename prior (str (session-dir) "/tasks/archive/" (path/basename prior))))
+         (let* ((id (uuid4))
+                (now (iso-now))
+                (task {:id id :session_id SESSION-ID :created_at now :updated_at now :title title
+                       :items (map (fn (i it) {:id (str "t" (+ i 1)) :status "pending" :text (item-text it)})
+                                   (range (length items)) items)}))
+           (save-task (str (session-dir) "/tasks-" id ".json") task)
+           (tool-ok (task-markdown task))))))))
+
+(defn tool-task-update (args)
+  (let ((path (active-task-path))
+        (id (get args :id))
+        (status (get args :status))
+        (text (get args :text)))
+    (cond
+      ((= path nil) (tool-error "no active task list (call task_create first)"))
+      ((not (string? id)) (tool-error "missing required arg \"id\""))
+      ((and (= status nil) (= text nil)) (tool-error "pass status or text"))
+      ((and (not (= status nil)) (not (any? (fn (s) (= s status)) TASK-STATUSES)))
+       (tool-error (str "unknown status \"" status "\" (pending, in_progress, done, skipped)")))
+      (else
+       (let ((task (active-task)))
+         (if (not (any? (fn (it) (= (get it :id) id)) (get task :items)))
+             (tool-error (str "no task item " id))
+             (let ((updated (assoc (assoc task :updated_at (iso-now))
+                                   :items (map (fn (it)
+                                                 (if (= (get it :id) id)
+                                                     (let ((it1 (if (= status nil) it (assoc it :status status))))
+                                                       (if (string? text) (assoc it1 :text text) it1))
+                                                     it))
+                                               (get task :items)))))
+               (save-task path updated)
+               (tool-ok (task-markdown updated)))))))))
+
+(defn tool-task-list (args) (tool-ok (task-markdown (active-task))))
+
+(defn tool-task-get-active (args)
+  (let ((task (active-task)))
+    (tool-ok (if (map? task) (json/encode-pretty task) "none"))))
+
+;; ---- registry ---------------------------------------------------------------
+
+(def TOOL-SCHEMAS
+  (list
+    {:name "bash"
+     :description "Run a shell command with bash -c (stdin is /dev/null). Streams stdout+stderr. Output is capped at 100KB/2000 lines; the result ends with exit=<n>."
+     :input_schema {:type "object"
+                    :properties {:command {:type "string" :description "The shell command to run."}
+                                 :timeout_s {:type "integer"
+                                             :description "Seconds before the process group is killed. Default 120."}}
+                    :required (list "command")}}
+    {:name "grep"
+     :description "Search files for a regex pattern. Uses ripgrep (respects .gitignore) when available, falls back to grep -R."
+     :input_schema {:type "object"
+                    :properties {:pattern {:type "string" :description "Regex pattern to search for."}
+                                 :path {:type "string" :description "Directory or file to search. Defaults to the working directory."}
+                                 :glob {:type "string" :description "Optional glob filter (e.g. \"*.sema\")."}
+                                 :case_insensitive {:type "boolean" :description "Case-insensitive match."}}
+                    :required (list "pattern")}}
+    {:name "read"
+     :description "Read a UTF-8 text file: lines offset..offset+limit. Binary files are rejected."
+     :input_schema {:type "object"
+                    :properties {:path {:type "string" :description "File path, absolute or relative to the working directory."}
+                                 :offset {:type "integer" :description "Zero-based line offset. Default 0."}
+                                 :limit {:type "integer" :description "Max lines to return. Default 2000."}}
+                    :required (list "path")}}
+    {:name "write"
+     :description "Write (overwrite) a file, creating parent directories. Returns {bytes_written}."
+     :input_schema {:type "object"
+                    :properties {:path {:type "string" :description "Target file path."}
+                                 :content {:type "string" :description "Full file contents."}}
+                    :required (list "path" "content")}}
+    {:name "read_history"
+     :description "Read this session's log (the whole conversation, including entries no longer in your context). Returns one ~200-char summary per entry, or one entry in full with expand_index."
+     :input_schema {:type "object"
+                    :properties {:offset {:type "integer" :description "First entry index to consider (0-based JSONL line). Default 0."}
+                                 :limit {:type "integer" :description "Max entries to return. Default 20."}
+                                 :types {:type "array" :items {:type "string"}
+                                         :description "Only these entry types: session_start, message, tool_use, tool_result, delegate_start, delegate_end."}
+                                 :role {:type "string" :description "Only messages with this role: user or assistant."}
+                                 :query {:type "string" :description "Case-insensitive substring the entry must contain."}
+                                 :expand_index {:type "integer" :description "Return this one entry in full instead of summaries."}}}}
+    {:name "task_create"
+     :description "Create the session's task list (replaces and archives the previous one). Items start as pending with ids t1, t2, …"
+     :input_schema {:type "object"
+                    :properties {:title {:type "string" :description "What the task list is for."}
+                                 :items {:type "array" :items {:type "string"}
+                                         :description "One concrete task per item, each with a single verifiable outcome."}}
+                    :required (list "title" "items")}}
+    {:name "task_update"
+     :description "Update one task item's status and/or text."
+     :input_schema {:type "object"
+                    :properties {:id {:type "string" :description "Item id, e.g. t2."}
+                                 :status {:type "string" :enum TASK-STATUSES}
+                                 :text {:type "string" :description "New item text."}}
+                    :required (list "id")}}
+    {:name "task_list"
+     :description "Show the active task list as markdown (or none)."
+     :input_schema {:type "object" :properties {}}}
+    {:name "task_get_active"
+     :description "Return the active task list file as JSON (or none)."
+     :input_schema {:type "object" :properties {}}}
+    {:name "delegate"
+     :description "Run another agent on a brief and return its final text. explorer: fast read-only reconnaissance. planner: designs a plan and task list. Serial; you cannot delegate to yourself."
+     :input_schema {:type "object"
+                    :properties {:agent {:type "string" :enum (list "explorer" "planner")}
+                                 :brief {:type "string" :description "Self-contained instructions: what to find or plan, and what to return."}}
+                    :required (list "agent" "brief")}}))
+
+(def TASK-TOOLS (list "task_create" "task_update" "task_list" "task_get_active"))
+
+(def AGENT-TOOLS
+  {"explorer" (list "bash" "grep" "read" "read_history")
+   "planner" (append (list "grep" "read" "read_history") TASK-TOOLS (list "delegate"))
+   "coder" (append (list "bash" "grep" "read" "write" "read_history") TASK-TOOLS (list "delegate"))})
+
+(defn agent-has-tool? (agent name)
+  (any? (fn (n) (= n name)) (get AGENT-TOOLS agent)))
+
+(defn agent-tool-schemas (agent)
+  (filter (fn (t) (agent-has-tool? agent (get t :name))) TOOL-SCHEMAS))
+
+(defn dispatch-tool (name args ctx)
+  ;; ctx: {:agent <caller> :call-id <id>}, used by delegate.
+  (cond
+    ((= name "read")  (tool-read args))
+    ((= name "write") (tool-write args))
+    ((= name "bash")  (tool-bash args))
+    ((= name "grep")  (tool-grep args))
+    ((= name "read_history") (tool-read-history args))
+    ((= name "task_create") (tool-task-create args))
+    ((= name "task_update") (tool-task-update args))
+    ((= name "task_list") (tool-task-list args))
+    ((= name "task_get_active") (tool-task-get-active args))
+    ((= name "delegate") (tool-delegate args ctx))
+    (else (tool-error (str "unknown tool: " name)))))
+
+;; ---- transcript summaries ---------------------------------------------------
+;; `  ⊙ <tool>(<arg summary>)` and `    → <result summary>`. The result
+;; summary is computed from the logged content alone, so `--resume` replay
+;; renders the same lines.
+
+(defn arg-summary (name input)
+  (clip
+    (one-line
+      (cond
+        ((= name "bash") (or (get input :command) ""))
+        ((or (= name "read") (= name "write")) (or (get input :path) ""))
+        ((= name "grep") (str (or (get input :pattern) "")
+                              (if (and (string? (get input :path)) (not (= (get input :path) "")))
+                                  (str " in " (get input :path)) "")))
+        ((= name "read_history")
+         (if (not (= (get input :expand_index) nil))
+             (str "expand " (get input :expand_index))
+             (str (arg-or input :offset 0) "+" (arg-or input :limit HISTORY-DEFAULT-LIMIT))))
+        ((= name "task_create") (or (get input :title) ""))
+        ((= name "task_update") (str (get input :id) " " (or (get input :status) "text")))
+        ((or (= name "task_list") (= name "task_get_active")) "")
+        (else (json/encode (or input {})))))
+    80))
+
+(defn last-line (s)
+  (let ((ls (string/split (string/trim-right (or s "")) "\n"))) (last ls)))
+
+(defn error-summary (content)
+  (let* ((l (first (string/split (string/trim (or content "")) "\n")))
+         (l1 (if (string/starts-with? l "error: ") (string/slice l 7) l)))
+    (str "error: " (clip l1 80))))
+
+(defn result-summary (name result)
+  (let ((content (or (get result :content) ""))
+        (err? (= (get result :is_error) true)))
+    (cond
+      ((= content CANCELLED-RESULT) "cancelled")
+      ((and (= name "bash") (string/starts-with? (last-line content) "killed after")) (last-line content))
+      ((and (= name "bash") (string/starts-with? (last-line content) "exit="))
+       (str (last-line content) " · " (- (count-lines content) 1) " lines"))
+      (err? (error-summary content))
+      ((= name "read") (str (count-lines content) " lines"))
+      ((= name "write")
+       (let ((r (try (json/decode content) (catch e nil))))
+         (str (if (map? r) (get r :bytes_written) "?") " bytes")))
+      ((= name "grep")
+       (if (= content "no matches") "no matches" (str (count-lines content) " matches")))
+      ((= name "read_history")
+       (str (if (string/starts-with? content "{")
+                1
+                (length (filter (fn (l) (string/starts-with? l "[")) (string/split content "\n"))))
+            " entries"))
+      (else "ok"))))

@@ -472,3 +472,39 @@ Fake local SSE server (always a bash tool call, finish_reason "stop"): 50 reques
 - LOC: 1240 (`src/main.sema`), down from 1413.
 - Build: 0.3 s. Binary: 32.9 MB with 4 bundled files.
 - `--tool-test bash '{"command":"true"}'`: 0.04 s wall (was 0.016 s via `shell`; the wrapper exec and a 15 ms drain after exit cost the difference).
+
+## 2026-11-30 — steps 7–8: explorer, planner, delegate, safe buffer, read_history, tasks
+
+The track is complete: `scripts/smoke.sh ./tinyagent-sema full` passes 23/23 on the first run against real OpenAI and Anthropic (delegate, read_history, mixed providers, self-delegation, transcript lines, commands).
+
+**What changed**
+
+- **Split into five files.** `sema build` follows `(load "x.sema")` relative to the loading file and bundles every loaded file (verified on a two-file probe first, also when run unbuilt from another cwd). Definitions are global and late-bound, so the split is a plain cut along the old section markers: `session`, `tools`, `providers`, `agents`, `main`. The only ordering constraint is a `def` whose value calls another file's function at load time (`text-block?` → `block-type?`), which lives in the same file.
+- **Delegation is a recursive call.** `tool-delegate` logs `delegate_start`, logs the brief as a user message tagged with the target, calls `run-agent` for the target and logs `delegate_end`. The caller's loop is just paused on the stack; the stack the spec sketches is the call stack. The `[agent] ` text prefix is set at the start of every round-trip, so the caller's prefix comes back on its own after the sub-agent returns.
+- **Request building got a selection stage.** `select-entries` (agent filter + skip spans this agent opened) → `safe-buffer` (newest first, `ceil(bytes/4)`, stop at the first misfit) → the existing repair fold → rule 0 (drop to the first user message that has text). Token counts re-encode each decoded entry; since the log was written with the same `json/encode` (sorted keys), the byte count equals the line's. If not even the newest user turn fits, the buffer falls back to "from the last user turn" so a request is never empty.
+- **One summary function for live output and replay.** `result-summary` works from the logged `content` / `is_error` alone (bash's last line is `exit=N` or `killed after…`), so `--resume` replays the same `⊙` / `→` lines the live turn printed.
+- **Cancel follows the spec now.** A cancelled tool logs `[cancelled by user]` (was `…cancelled by user (SIGINT)`), the transcript prints `    → cancelled` and `[cancelled]`, and a stream cancelled after its first token keeps its partial text with `stop_reason: "cancelled"` and no `usage` key. Cancel inside a delegated explorer unwinds both loops: the sub-agent stops, `delegate_end` carries `[cancelled by user]`, the caller logs the same as its delegate result and stops.
+- **Spec re-audit fixes.** `⊙ tool(<arg summary>)` and `    → <result summary>` instead of `∘ tool({json})` with no result line; bash output indented four spaces; no session path in the REPL; `/help` lists the commands and other `/…` prints `unknown command: /…  (try /help)`; `--resume` keeps the session's agent and a different `--agent` exits 2; `git_branch` is `null` outside git and renders as `no git branch`; `~/.tinyagent` and the session directories are 0700 and session/task files 0600; provider errors print `error: <message>` on stdout as part of the transcript.
+- **Found a status-line bug on the way.** `(/ 12345 100)` is the rational `2469/20` in sema, so any `k` value would have printed as a fraction. Only `0/1M` had ever been tested. `fmt-count` now divides by floats and drops a `.0`.
+- Tool error contents lost their `error: ` prefix: OpenAI results are sent as `"Error: " + content`, which read `Error: error: …`.
+
+**Verification beyond the smoke test**
+
+```
+planner  --agent planner --prompt "Plan adding a --version flag to a CLI in 3 tasks using task_create"
+         exit 0; ⊙ read_history(0+2) ⊙ task_create(Add CLI --version flag) → ok; tasks-<uuid>.json with t1..t3 pending
+resume   --resume last --prompt "status of t2 without tools? then task_update t1 done, task_create 'second'"
+         answered "t2 is pending" from {{task}}; old file in tasks/archive/ with [done, pending, pending]
+buffer   TINYAGENT_CONTEXT_WINDOW=2000, 8 piped REPL turns, last asks for the codeword from turn 1
+         ⊙ read_history(0+10) → 8 entries; "[coder] PELICAN-42"; status line 1.6k/2k
+SIGINT   fifo REPL via perl $SIG{INT}=DEFAULT; coder → explorer → bash "sleep 4128 & sleep 4128"; kill -INT <agent>
+         2 sleepers → 0; "→ cancelled", "∘ delegate → 19 chars", "[cancelled]"; next turn "pong"; /exit → 0
+SIGINT   --prompt with bash "sleep 4129": exit 1, no orphan; --resume last replays "⊙ bash(sleep 4129)" / "→ cancelled"
+```
+
+Testing trap: `pgrep -f <binary path>` matched the backgrounded `( … ) &` subshell, whose argv is the whole test script, so the first SIGINT went to the subshell. Anchor the pattern (`^/path/to/bin$`).
+
+**Metrics**
+
+- LOC: 1686 across five files (session 344, tools 517, providers 391, agents 168, main 266), up from 1240.
+- Build: 0.4 s. Binary: 33.0 MB with 8 bundled files (5 sources + 3 prompts).

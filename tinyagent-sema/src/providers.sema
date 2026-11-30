@@ -1,0 +1,391 @@
+;; providers.sema — per-agent provider/model resolution and the two wire
+;; formats. Both SSE folds produce the same provider-neutral turn:
+;;   {:content (<anthropic-shaped blocks>) :stop-reason :usage {:in :out :cache_read}
+;;    :text "<all text>" :error nil|"<message>"}
+;;
+;; Network streaming: sema's `http/post` buffers the whole body and the stdlib
+;; has no streaming HTTP client, so agent turns POST through `curl -N` under
+;; `proc/spawn` and fold SSE frames as `proc/read-stdout` delivers them. The
+;; key and body travel on curl's stdin (`-K -`), never on its command line.
+;; `--debug-prompt` (non-streaming by contract) uses `http/post`.
+
+(def PROVIDERS
+  {"openai"    {:key-var "OPENAI_API_KEY"
+                :base-var "OPENAI_BASE_URL"
+                :base-default "https://api.openai.com/v1"
+                :path "/chat/completions"
+                :models {"explorer" "gpt-6-luna" "planner" "gpt-6-luna" "coder" "gpt-6-luna"}}
+   "anthropic" {:key-var "ANTHROPIC_API_KEY"
+                :base-var "ANTHROPIC_BASE_URL"
+                :base-default "https://api.anthropic.com"
+                :path "/v1/messages"
+                :models {"explorer" "claude-haiku-5-5" "planner" "claude-opus-5-5" "coder" "claude-opus-5-5"}}})
+
+(def AGENT-KINDS (list "explorer" "planner" "coder"))
+(def AGENT-MAX-TOKENS 32000)
+(def DEBUG-MAX-TOKENS 1024)
+(def AGENT-MAX-TURNS 50)
+(def ANTHROPIC-VERSION "2023-06-01")
+
+(defn env-set (name)
+  ;; An empty variable counts as unset.
+  (let ((v (env name)))
+    (if (or (= v nil) (= v "")) nil v)))
+
+(defn resolve-provider (agent)
+  (or (env-set (str "TINYAGENT_" (string/upper agent) "_PROVIDER"))
+      (env-set "TINYAGENT_PROVIDER")
+      "openai"))
+
+(defn resolve-model (agent provider)
+  (or (env-set (str "TINYAGENT_" (string/upper agent) "_MODEL"))
+      (env-set "TINYAGENT_MODEL")
+      (get (get (get PROVIDERS provider) :models) agent)))
+
+(defn agent-spec (agent)
+  (let ((provider (resolve-provider agent)))
+    {:agent agent :provider provider :model (resolve-model agent provider)}))
+
+(defn validate-providers ()
+  (for-each
+    (fn (agent)
+      (let ((p (resolve-provider agent)))
+        (when (= (get PROVIDERS p) nil)
+          (fail 2 (str "unknown provider \"" p "\" in "
+                       (if (env-set (str "TINYAGENT_" (string/upper agent) "_PROVIDER"))
+                           (str "TINYAGENT_" (string/upper agent) "_PROVIDER")
+                           "TINYAGENT_PROVIDER")
+                       " (expected openai or anthropic)")))))
+    AGENT-KINDS))
+
+(defn provider-key (provider)
+  (env-set (get (get PROVIDERS provider) :key-var)))
+
+(defn check-keys (providers)
+  ;; Exit 2 naming the first missing key. Called before anything is written.
+  (for-each
+    (fn (p)
+      (when (= (provider-key p) nil)
+        (fail 2 (str (get (get PROVIDERS p) :key-var) " is not set (needed by provider " p ")"))))
+    providers))
+
+(defn check-all-keys ()
+  ;; Every provider any agent resolves to, so a missing key fails up front.
+  (check-keys (map resolve-provider AGENT-KINDS)))
+
+(defn strip-trailing-slash (s)
+  (if (string/ends-with? s "/") (string/slice s 0 (- (string/length s) 1)) s))
+
+(defn provider-url (provider)
+  (let ((p (get PROVIDERS provider)))
+    (str (strip-trailing-slash (or (env-set (get p :base-var)) (get p :base-default)))
+         (get p :path))))
+
+(defn provider-headers (provider)
+  ;; → list of (name value) pairs.
+  (let ((key (provider-key provider)))
+    (if (= provider "anthropic")
+        (list (list "x-api-key" key)
+              (list "anthropic-version" ANTHROPIC-VERSION)
+              (list "content-type" "application/json"))
+        (list (list "authorization" (str "Bearer " key))
+              (list "content-type" "application/json")))))
+
+;; ----- wire format: anthropic ------------------------------------------------
+
+(defn anthropic-block (b)
+  (cond
+    ((text-block? b) {:type "text" :text (get b :text)})
+    ((tool-use-block? b) {:type "tool_use" :id (get b :id) :name (get b :name) :input (or (get b :input) {})})
+    ((tool-result-block? b) {:type "tool_result" :tool_use_id (get b :tool_use_id)
+                             :is_error (or (get b :is_error) false) :content (get b :content)})
+    (else nil)))
+
+(defn anthropic-body (spec system msgs stream? max-tokens)
+  (json/encode
+    {:model (get spec :model)
+     :max_tokens max-tokens
+     :stream stream?
+     :system system
+     :tools (agent-tool-schemas (get spec :agent))
+     :messages (map (fn (m) {:role (get m :role)
+                             :content (filter (fn (b) (not (= b nil))) (map anthropic-block (get m :content)))})
+                    msgs)}))
+
+;; ----- wire format: openai ---------------------------------------------------
+
+(defn openai-message (m)
+  ;; One neutral message → one or more Chat Completions messages.
+  (let* ((blocks (get m :content))
+         (text (blocks-text blocks)))
+    (if (= (get m :role) "assistant")
+        (let ((calls (map (fn (b) {:id (get b :id) :type "function"
+                                   :function {:name (get b :name)
+                                              :arguments (json/encode (or (get b :input) {}))}})
+                          (filter tool-use-block? blocks))))
+          (list (if (empty? calls)
+                    {:role "assistant" :content text}
+                    {:role "assistant" :content (if (= text "") nil text) :tool_calls calls})))
+        ;; No error flag on the wire: errors are sent as "Error: " + content.
+        (append (map (fn (b) {:role "tool" :tool_call_id (get b :tool_use_id)
+                              :content (str (if (= (get b :is_error) true) "Error: " "")
+                                            (let ((c (get b :content))) (if (string? c) c (json/encode c))))})
+                     (filter tool-result-block? blocks))
+                (if (= text "") (list) (list {:role "user" :content text}))))))
+
+(defn openai-tools (agent)
+  (map (fn (t) {:type "function"
+                :function {:name (get t :name) :description (get t :description)
+                           :parameters (get t :input_schema)}})
+       (agent-tool-schemas agent)))
+
+(defn reasoning-effort ()
+  ;; Unset → "none" (gpt-6-luna needs it for function tools); "" → omit.
+  (let ((v (env "OPENAI_REASONING_EFFORT")))
+    (cond ((= v nil) "none") ((= v "") nil) (else v))))
+
+(defn openai-body (spec system msgs stream? max-tokens)
+  (let* ((base {:model (get spec :model)
+                :stream stream?
+                :max_completion_tokens max-tokens
+                :messages (cons {:role "system" :content system}
+                                (apply append (cons (list) (map openai-message msgs))))
+                :tools (openai-tools (get spec :agent))})
+         (b1 (if stream? (assoc base :stream_options {:include_usage true}) base))
+         (effort (reasoning-effort)))
+    (json/encode (if (= effort nil) b1 (assoc b1 :reasoning_effort effort)))))
+
+(defn request-body (spec system msgs stream? max-tokens)
+  (if (= (get spec :provider) "anthropic")
+      (anthropic-body spec system msgs stream? max-tokens)
+      (openai-body spec system msgs stream? max-tokens)))
+
+(defn http-error-message (status body)
+  ;; Both providers wrap failures as {"error": {"message": …}}.
+  (let* ((parsed (try (json/decode body) (catch e nil)))
+         (err (if (map? parsed) (get parsed :error) nil))
+         (msg (if (map? err) (get err :message) nil)))
+    (str "HTTP " status ": " (or msg (string/trim body)))))
+
+;; ----- streaming transport: curl under proc/spawn ----------------------------
+;; curl reads its whole config — URL, headers (with the key), body and the
+;; write-out format — from stdin (`-K -`), so nothing secret is on argv. The
+;; HTTP status comes back on stderr behind a marker. Non-2xx bodies are JSON,
+;; carry no `data:` lines, and are read whole at the end.
+
+(def STATUS-MARK "@@tinyagent-status ")
+
+(defn curl-quote (s)
+  (str "\"" (string/replace (string/replace s "\\" "\\\\") "\"" "\\\"") "\""))
+
+(defn curl-config (url headers body)
+  (str "url = " (curl-quote url) "\n"
+       (string/join (map (fn (h) (str "header = " (curl-quote (str (first h) ": " (nth h 1))) "\n")) headers) "")
+       "data-binary = " (curl-quote body) "\n"
+       ;; Unquoted by curl-quote on purpose: `\n` here is curl's own escape.
+       "write-out = \"%{stderr}\\n" STATUS-MARK "%{http_code}\\n\"\n"))
+
+(defn frame-payload (frame)
+  ;; A frame's `data:` lines joined; nil when it has none.
+  (let ((data (filter (fn (l) (string/starts-with? l "data:")) (string/split frame "\n"))))
+    (if (empty? data)
+        nil
+        (string/join (map (fn (l) (string/trim (string/slice l 5))) data) "\n"))))
+
+(defn feed-frames (buf state step final?)
+  ;; Fold every complete frame in `buf` into `state`. → (rest state)
+  (let* ((parts (string/split (string/replace buf "\r\n" "\n") "\n\n"))
+         (complete (if final? parts (take (- (length parts) 1) parts)))
+         (rest-buf (if final? "" (nth parts (- (length parts) 1))))
+         (state2 (foldl (fn (s frame)
+                          (let ((p (frame-payload frame))) (if (= p nil) s (step s p))))
+                        state complete)))
+    (list rest-buf state2)))
+
+(defn stream-pump (h buf raw state step)
+  (let ((exited? (not (= (proc/exit-code h) nil))))
+    (when exited? (proc/wait h))
+    (let* ((chunk (proc/read-stdout h))
+           (fed (feed-frames (str buf chunk) state step exited?))
+           (raw2 (if (> (string/length raw) 1000000) raw (str raw chunk))))
+      (cond
+        (exited? {:state (nth fed 1) :raw raw2 :code (proc/exit-code h) :stderr (proc/read-stderr h)})
+        ((cancelled?) (proc/kill h) (proc/wait h) {:cancelled true :state (nth fed 1)})
+        (else
+         (when (= chunk "") (sleep 5))
+         (stream-pump h (nth fed 0) raw2 (nth fed 1) step))))))
+
+(defn stream-post (url headers body init step)
+  ;; → {:state} on 2xx, {:error msg}, or {:cancelled true}.
+  (let ((h (try (proc/spawn (list "curl" "-sS" "-N" "-K" "-")) (catch e nil))))
+    (if (= h nil)
+        {:error "curl is required for streaming and was not found on PATH"}
+        (begin
+          (proc/write-stdin h (curl-config url headers body))
+          (proc/close-stdin h)
+          (let ((r (stream-pump h "" "" init step)))
+            (proc/close h)
+            (if (get r :cancelled)
+                r
+                (let* ((err (or (get r :stderr) ""))
+                       (at (string/last-index-of err STATUS-MARK))
+                       (status (if (= at nil) 0
+                                   (or (string/to-number (string/trim (string/slice err (+ at (string/length STATUS-MARK))))) 0)))
+                       (curl-err (string/trim (if (= at nil) err (string/slice err 0 at)))))
+                  (cond
+                    ((and (>= status 200) (< status 300) (= (get r :code) 0)) r)
+                    ((>= status 300) {:error (http-error-message status (get r :raw))})
+                    (else {:error (str "transport: "
+                                       (if (= curl-err "") (str "curl exit " (get r :code)) curl-err))})))))))))
+
+;; ----- SSE fold: openai ------------------------------------------------------
+
+(def TEXT-PREFIX "")
+(def TEXT-STARTED false)
+
+(defn emit-text (text)
+  (when (not (= text ""))
+    (when (not TEXT-STARTED)
+      (display TEXT-PREFIX)
+      (set! TEXT-STARTED true))
+    (display text)))
+
+(def OPENAI-INITIAL {:text "" :calls {} :order (list) :finish nil :usage nil :error nil})
+
+(defn openai-merge-call (state tc)
+  ;; Keyed by :index; the first chunk carries id + name, later ones carry
+  ;; argument fragments.
+  (let* ((idx (or (get tc :index) 0))
+         (calls (get state :calls))
+         (fresh? (= (get calls idx) nil))
+         (fnc (or (get tc :function) {}))
+         (cur (if fresh? {:id (or (get tc :id) "") :name (or (get fnc :name) "") :args ""} (get calls idx)))
+         (cur2 (assoc cur :args (str (get cur :args) (or (get fnc :arguments) "")))))
+    (assoc (assoc state :calls (assoc calls idx cur2))
+           :order (if fresh? (append (get state :order) (list idx)) (get state :order)))))
+
+(defn openai-usage (u)
+  (let ((details (get u :prompt_tokens_details)))
+    {:in (or (get u :prompt_tokens) 0)
+     :out (or (get u :completion_tokens) 0)
+     :cache_read (or (if (map? details) (get details :cached_tokens) nil) 0)}))
+
+(defn decode-or-nil (s) (try (json/decode s) (catch e nil)))
+
+(defn openai-chunk (state payload)
+  (let ((chunk (if (= payload "[DONE]") nil (decode-or-nil payload))))
+    (cond
+      ((not (map? chunk)) state)
+      ((map? (get chunk :error)) (assoc state :error (or (get (get chunk :error) :message) payload)))
+      (else
+       (let* ((u (get chunk :usage))
+              (s1 (if (map? u) (assoc state :usage (openai-usage u)) state))
+              (choices (or (get chunk :choices) (list)))
+              (choice (if (empty? choices) nil (first choices))))
+         (if (= choice nil)
+             s1
+             (let* ((delta (or (get choice :delta) {}))
+                    (content (get delta :content))
+                    (s2 (if (and (string? content) (not (= content "")))
+                            (begin (emit-text content) (assoc s1 :text (str (get s1 :text) content)))
+                            s1))
+                    (s3 (foldl openai-merge-call s2 (or (get delta :tool_calls) (list))))
+                    (fr (get choice :finish_reason)))
+               (if (= fr nil) s3 (assoc s3 :finish fr)))))))))
+
+(defn openai-stop-reason (finish)
+  (cond ((= finish "stop") "end_turn")
+        ((= finish "tool_calls") "tool_use")
+        ((= finish "length") "max_tokens")
+        (else "end_turn")))
+
+(defn parse-tool-input (s)
+  (let ((v (if (or (= s nil) (= s "")) {} (decode-or-nil s))))
+    (if (map? v) v {})))
+
+(defn openai-finish (s)
+  (let ((text (get s :text)) (calls (get s :calls)))
+    {:content (append (if (= text "") (list) (list {:type "text" :text text}))
+                      (map (fn (idx)
+                             (let ((c (get calls idx)))
+                               {:type "tool_use" :id (get c :id) :name (get c :name)
+                                :input (parse-tool-input (get c :args))}))
+                           (get s :order)))
+     :stop-reason (openai-stop-reason (get s :finish))
+     :usage (or (get s :usage) {:in 0 :out 0 :cache_read 0})
+     :text text
+     :error (get s :error)}))
+
+;; ----- SSE fold: anthropic ---------------------------------------------------
+
+(def ANTHROPIC-INITIAL {:blocks {} :order (list) :in 0 :out 0 :cache_read 0 :stop nil :text "" :error nil})
+
+(defn anthropic-event (state payload)
+  (let* ((evt (decode-or-nil payload))
+         (etype (if (map? evt) (get evt :type) nil))
+         (blocks (get state :blocks)))
+    (cond
+      ((= etype "message_start")
+       (let ((u (or (get (or (get evt :message) {}) :usage) {})))
+         (assoc (assoc state :in (or (get u :input_tokens) 0))
+                :cache_read (or (get u :cache_read_input_tokens) 0))))
+      ((= etype "content_block_start")
+       (let* ((idx (get evt :index))
+              (cb (or (get evt :content_block) {}))
+              (block (if (= (get cb :type) "tool_use")
+                         {:type "tool_use" :id (get cb :id) :name (get cb :name) :json ""}
+                         {:type "text" :text ""})))
+         (assoc (assoc state :blocks (assoc blocks idx block))
+                :order (append (get state :order) (list idx)))))
+      ((= etype "content_block_delta")
+       (let* ((idx (get evt :index))
+              (delta (or (get evt :delta) {}))
+              (block (get blocks idx)))
+         (cond
+           ((= block nil) state)
+           ((= (get delta :type) "text_delta")
+            (let ((t (or (get delta :text) "")))
+              (emit-text t)
+              (assoc (assoc state :blocks (assoc blocks idx (assoc block :text (str (get block :text) t))))
+                     :text (str (get state :text) t))))
+           ((= (get delta :type) "input_json_delta")
+            (assoc state :blocks (assoc blocks idx (assoc block :json (str (get block :json) (or (get delta :partial_json) ""))))))
+           (else state))))
+      ((= etype "message_delta")
+       (let* ((sr (get (or (get evt :delta) {}) :stop_reason))
+              (out (get (or (get evt :usage) {}) :output_tokens))
+              (s1 (if (= sr nil) state (assoc state :stop sr))))
+         (if (= out nil) s1 (assoc s1 :out out))))
+      ((= etype "error")
+       (assoc state :error (or (get (or (get evt :error) {}) :message) payload)))
+      (else state))))
+
+(defn anthropic-finish (s)
+  (let ((blocks (get s :blocks)))
+    {:content (clean-blocks
+                (map (fn (idx)
+                       (let ((b (get blocks idx)))
+                         (if (= (get b :type) "tool_use")
+                             {:type "tool_use" :id (get b :id) :name (get b :name) :input (parse-tool-input (get b :json))}
+                             {:type "text" :text (get b :text)})))
+                     (get s :order)))
+     :stop-reason (or (get s :stop) "end_turn")
+     :usage {:in (get s :in) :out (get s :out) :cache_read (get s :cache_read)}
+     :text (get s :text)
+     :error (get s :error)}))
+
+(defn provider-turn (spec system msgs)
+  ;; One streamed round-trip. → turn | {:error} | {:cancelled true :text <partial>}
+  (let* ((provider (get spec :provider))
+         (anthropic? (= provider "anthropic"))
+         (r (stream-post (provider-url provider)
+                         (provider-headers provider)
+                         (request-body spec system msgs true AGENT-MAX-TOKENS)
+                         (if anthropic? ANTHROPIC-INITIAL OPENAI-INITIAL)
+                         (if anthropic? anthropic-event openai-chunk))))
+    (cond
+      ((get r :cancelled)
+       {:cancelled true :text (get ((if anthropic? anthropic-finish openai-finish) (get r :state)) :text)})
+      ((get r :error) r)
+      (anthropic? (anthropic-finish (get r :state)))
+      (else (openai-finish (get r :state))))))
