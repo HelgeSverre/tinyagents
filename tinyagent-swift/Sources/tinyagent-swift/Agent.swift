@@ -77,27 +77,6 @@ private struct Round {
     var error: String?
 }
 
-/// Indents streamed `bash` output by four spaces, a line at a time.
-private final class OutputIndenter {
-    let style: Style
-    var pending = ""
-
-    init(style: Style) { self.style = style }
-
-    func feed(_ chunk: String) {
-        pending += chunk
-        while let nl = pending.firstIndex(of: "\n") {
-            emit(style.dim("    " + pending[..<nl]) + "\n")
-            pending = String(pending[pending.index(after: nl)...])
-        }
-    }
-
-    func finish() {
-        if !pending.isEmpty { emit(style.dim("    " + pending) + "\n") }
-        pending = ""
-    }
-}
-
 /// Everything the agent loops of one session share.
 final class AgentRunner: Sendable {
     static let roundCap = 50
@@ -143,8 +122,10 @@ final class AgentRunner: Sendable {
     // MARK: Loop
 
     /// Run `agent` until it stops calling tools. The caller has already
-    /// logged the user message (or the delegate brief) for `agent`.
-    func runLoop(_ agent: AgentKind) async -> LoopOutcome {
+    /// logged the user message (or the delegate brief) for `agent`. A
+    /// `nested` loop (a delegate) leaves printing its provider error to the
+    /// caller's `∘ delegate → error:` line.
+    func runLoop(_ agent: AgentKind, nested: Bool = false) async -> LoopOutcome {
         let provider = providers[choices[agent]!.provider]!
         var outcome = LoopOutcome(text: "", end: .endTurn, usage: nil)
 
@@ -152,7 +133,7 @@ final class AgentRunner: Sendable {
             let round = await stream(agent, provider, buildRequest(for: agent))
             if let error = round.error {
                 // A provider error never writes an assistant message.
-                emit("error: \(error)\n")
+                if !nested { emit(style.error("error: \(error)") + "\n") }
                 outcome.end = .error(error)
                 return outcome
             }
@@ -180,15 +161,20 @@ final class AgentRunner: Sendable {
             }
             for call in round.calls {
                 await log.append(.toolUse(agent: agent.rawValue, callId: call.id, name: call.name, inputJson: call.json))
-                let result = Task.isCancelled ? ToolResult.cancelled : await execute(call, by: agent)
+                let (result, abort) = Task.isCancelled ? (ToolResult.cancelled, nil) : await execute(call, by: agent)
                 await log.append(.toolResult(agent: agent.rawValue, callId: call.id, result: result))
+                // A sub-agent's provider error ends this turn too.
+                if let abort {
+                    outcome.end = abort
+                    return outcome
+                }
             }
             if Task.isCancelled {
                 outcome.end = .cancelled
                 return outcome
             }
         }
-        emit("error: stopped after \(Self.roundCap) model round-trips\n")
+        emit(style.error("error: stopped after \(Self.roundCap) model round-trips") + "\n")
         outcome.end = .loopCap
         return outcome
     }
@@ -213,7 +199,7 @@ final class AgentRunner: Sendable {
                 case .text(let chunk):
                     guard !chunk.isEmpty else { continue }
                     if !inText {
-                        emit(style.agent("[\(agent.rawValue)]") + " ")
+                        emit(style.agentPrefix(agent.rawValue) + " ")
                         inText = true
                         parts.append(.text(""))
                     }
@@ -255,40 +241,47 @@ final class AgentRunner: Sendable {
 
     // MARK: Tools
 
-    private func execute(_ call: Call, by agent: AgentKind) async -> ToolResult {
-        func header(_ summary: String) { emit("  ⊙ \(call.name)(\(truncateDisplay(summary, 80)))\n") }
+    private func emitResult(_ result: ToolResult) {
+        emit("    " + style.toolResult("→ \(result.transcriptSummary)") + "\n")
+    }
+
+    private func emitDelegate(_ line: String) { emit("  " + style.delegate(line) + "\n") }
+
+    /// The tool's result, plus how the caller's turn ends when a delegate's
+    /// provider error ends it.
+    private func execute(_ call: Call, by agent: AgentKind) async -> (ToolResult, LoopEnd?) {
+        func header(_ summary: String) { emit("  " + style.toolCall("⊙ \(call.name)(\(truncateDisplay(summary, 80)))") + "\n") }
         func fail(_ message: String) -> ToolResult {
             let result = ToolResult.error(message)
-            emit("    → \(result.transcriptSummary)\n")
+            emitResult(result)
             return result
         }
 
         guard let tool = ToolKind(rawValue: call.name), agent.tools.contains(tool) else {
             header(call.json)
-            return fail("unknown tool for \(agent.rawValue): \(call.name)")
+            return (fail("unknown tool for \(agent.rawValue): \(call.name)"), nil)
         }
         if tool == .delegate { return await delegate(call, from: agent) }
         header(tool.argSummary(call.input))
-        if let parseError = call.parseError { return fail("\(tool.rawValue): \(parseError)") }
+        if let parseError = call.parseError { return (fail("\(tool.rawValue): \(parseError)"), nil) }
 
-        let indenter = OutputIndenter(style: style)
+        // Tool output is not echoed: the call line and the result line only.
         let result = runTool(tool, input: call.input,
-                             context: ToolContext(session: (sessionId, sessionPath), onOutput: indenter.feed))
-        indenter.finish()
-        emit("    → \(result.transcriptSummary)\n")
-        return result
+                             context: ToolContext(session: (sessionId, sessionPath), onOutput: nil))
+        emitResult(result)
+        return (result, nil)
     }
 
     /// `delegate(agent, brief)`: pause this loop, run the target's loop on
     /// the brief (plus its own earlier entries), return its final text.
-    private func delegate(_ call: Call, from caller: AgentKind) async -> ToolResult {
+    private func delegate(_ call: Call, from caller: AgentKind) async -> (ToolResult, LoopEnd?) {
         let target = call.input["agent"] as? String ?? ""
         let brief = (call.input["brief"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        func reject(_ message: String) -> ToolResult {
-            emit("  ∘ delegate(\(ToolKind.delegate.argSummary(call.input)))\n")
+        func reject(_ message: String) -> (ToolResult, LoopEnd?) {
+            emitDelegate("∘ delegate(\(ToolKind.delegate.argSummary(call.input)))")
             let result = ToolResult.error(message)
-            emit("    → \(result.transcriptSummary)\n")
-            return result
+            emitResult(result)
+            return (result, nil)
         }
         if let parseError = call.parseError { return reject("delegate: \(parseError)") }
         guard let kind = AgentKind(rawValue: target), kind != .coder else {
@@ -300,10 +293,10 @@ final class AgentRunner: Sendable {
         guard !brief.isEmpty else { return reject("delegate: 'brief' is empty") }
 
         await log.append(.delegateStart(from: caller.rawValue, to: kind.rawValue, parentCallId: call.id, brief: brief))
-        emit("  ∘ delegate(\(kind.rawValue), \"\(briefDisplay(brief))\")\n")
+        emitDelegate("∘ delegate(\(kind.rawValue), \"\(briefDisplay(brief))\")")
         await log.append(.message(role: .user, agent: kind.rawValue, blocks: [.text(brief)], usage: nil, stopReason: nil))
 
-        let outcome = await runLoop(kind)
+        let outcome = await runLoop(kind, nested: true)
         let result: ToolResult
         let endLine: String
         switch outcome.end {
@@ -325,7 +318,8 @@ final class AgentRunner: Sendable {
         // Always close the range, or the caller's rebuild would skip the rest.
         await log.append(.delegateEnd(from: caller.rawValue, to: kind.rawValue, parentCallId: call.id,
                                       summary: result.content))
-        emit("  ∘ delegate → \(endLine)\n")
-        return result
+        emitDelegate("∘ delegate → \(endLine)")
+        if case .error = outcome.end { return (result, outcome.end) }
+        return (result, nil)
     }
 }

@@ -136,9 +136,10 @@ enum ProviderError: Error, CustomStringConvertible {
         case .badEndpoint(let url):
             return "invalid endpoint URL: \(url)"
         case let .http(status, body):
-            return "HTTP \(status): \(Self.errorMessage(in: body) ?? String(decoding: body, as: UTF8.self))"
+            // The transcript shows the provider's `error.message` only.
+            return Self.errorMessage(in: body) ?? "HTTP \(status): \(String(decoding: body, as: UTF8.self))"
         case .api(let msg):
-            return "provider error: \(msg)"
+            return msg
         case .transport(let msg):
             return "transport error: \(msg)"
         case let .idleTimeout(provider, seconds):

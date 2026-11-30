@@ -271,9 +271,10 @@ func runReadTool(path: String, offset: Int = 0, limit: Int = 2000) -> ToolResult
     let start = min(max(0, offset), lines.count)
     let end = min(lines.count, start + max(0, limit))
     let slice = lines[start..<end]
-    return ToolResult(content: slice.joined(separator: "\n"), isError: false,
+    let content = slice.joined(separator: "\n")
+    return ToolResult(content: content, isError: false,
                       truncated: slice.count < lines.count, originalBytes: data.count,
-                      summary: "\(slice.count) lines")
+                      summary: "\(lineCount(content)) lines")
 }
 
 // MARK: - write

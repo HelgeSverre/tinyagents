@@ -78,23 +78,38 @@ struct CLI {
 struct Style: Sendable {
     let color: Bool
 
-    static let current = Style(color: isatty(STDOUT_FILENO) == 1 && env("NO_COLOR") == nil)
+    static let current = Style(color: isatty(STDOUT_FILENO) == 1 && (env("NO_COLOR") ?? "").isEmpty)
 
+    /// One SGR span, closed before the line ends.
     private func sgr(_ code: String, _ s: String) -> String { color ? "\u{1B}[\(code)m\(s)\u{1B}[0m" : s }
-    func dim(_ s: String) -> String { sgr("2", s) }
+    func status(_ s: String) -> String { sgr("90", s) }
     func bold(_ s: String) -> String { sgr("1", s) }
-    func agent(_ s: String) -> String { sgr("36", s) }
+    func toolCall(_ s: String) -> String { sgr("33", s) }
+    func toolResult(_ s: String) -> String { sgr(s.hasPrefix("→ error:") ? "31" : "90", s) }
+    func delegate(_ s: String) -> String { sgr("35", s) }
+    func error(_ s: String) -> String { sgr("31", s) }
+    func cancelled(_ s: String) -> String { sgr("33", s) }
+
+    /// `[coder]` / `[planner]` / `[explorer]`, the bracketed word only.
+    func agentPrefix(_ agent: String) -> String {
+        let code = switch agent {
+        case "planner": "1;33"
+        case "explorer": "1;35"
+        default: "1;36"
+        }
+        return sgr(code, "[\(agent)]")
+    }
 }
 
-/// `12.3k`, `1M`, `999`.
+/// `0`, `999`, `1k`, `1.2k`, `12.3k`, `1M`, `1.5M` — one decimal, rounded
+/// half up in integer arithmetic, trailing `.0` dropped.
 func compactTokens(_ n: Int) -> String {
-    func trim(_ v: Double, _ suffix: String) -> String {
-        var s = String(format: "%.1f", v)
-        if s.hasSuffix(".0") { s.removeLast(2) }
-        return s + suffix
+    func scaled(_ unit: Int, _ suffix: String) -> String {
+        let tenths = (n * 10 + unit / 2) / unit
+        return (tenths % 10 == 0 ? "\(tenths / 10)" : "\(tenths / 10).\(tenths % 10)") + suffix
     }
-    if n >= 1_000_000 { return trim(Double(n) / 1_000_000, "M") }
-    if n >= 1_000 { return trim(Double(n) / 1_000, "k") }
+    if n >= 1_000_000 { return scaled(1_000_000, "M") }
+    if n >= 1_000 { return scaled(1_000, "k") }
     return String(n)
 }
 
@@ -225,7 +240,7 @@ func runPrompt(_ text: String, cli: CLI, choices: [AgentKind: ModelChoice], wind
 
     await log.append(.message(role: .user, agent: agent.rawValue, blocks: [.text(text)], usage: nil, stopReason: nil))
     let outcome = await inFlight.run { await runner.runLoop(agent) }
-    if outcome.end == .cancelled { emit("[cancelled]\n") }
+    if outcome.end == .cancelled { emit(Style.current.cancelled("[cancelled]") + "\n") }
     exit(outcome.end == .endTurn ? 0 : 1)
 }
 
@@ -267,15 +282,12 @@ func runDebugPrompt(_ prompt: String, choices: [AgentKind: ModelChoice]) async -
 
 // MARK: - REPL
 //
-// Status line, `> `, a blocking `readLine()`, then the turn streams to
-// stdout. No raw mode, no redrawn regions. SIGINT during a turn cancels it
-// and returns to the prompt; at the idle prompt it exits 0 like Ctrl-D.
+// Status line, then `> ` and a line: from the raw-mode `LineEditor` when
+// stdin and stdout are terminals, else a plain `readLine()`. The terminal is
+// back in cooked mode while a turn runs, so SIGINT cancels it. Without a
+// TTY, SIGINT at the idle read exits 0 like Ctrl-D.
 
-let replCommands = """
-    /help   list commands
-    /exit   exit (same as Ctrl-D)
-    /quit   exit (same as Ctrl-D)
-    """
+let replCommands = "/help\n/exit\n/quit"
 
 /// Prior messages, printed into the scrollback on `--resume`.
 func replay(_ entries: [[String: Any]], style: Style) {
@@ -283,8 +295,8 @@ func replay(_ entries: [[String: Any]], style: Style) {
         let text = messageText(from: obj)
         guard !text.isEmpty else { continue }
         switch obj["role"] as? String {
-        case "user": print("> \(text)")
-        case "assistant": print("\(style.agent("[\(obj["agent"] as? String ?? "?")]")) \(text)")
+        case "user": print("\(style.bold("> "))\(text)")
+        case "assistant": print("\(style.agentPrefix(obj["agent"] as? String ?? "?")) \(text)")
         default: continue
         }
     }
@@ -292,41 +304,53 @@ func replay(_ entries: [[String: Any]], style: Style) {
 
 func runRepl(cli: CLI, choices: [AgentKind: ModelChoice], window: Int, ratio: Double) async -> Never {
     let style = Style.current
-    let stdinIsTTY = isatty(STDIN_FILENO) == 1
+    let interactive = Terminal.isInteractive
     let resumed = cli.resume.map { ResumedSession.resolve($0, requestedAgent: cli.agent) }
     let agent = resumed?.agent ?? cli.agent ?? .coder
     let model = choices[agent]!.model
     var contextUsed = resumed.map { lastContextTokens($0.entries, agent: agent.rawValue) } ?? 0
     var runner: AgentRunner?
-    var pendingReplay = resumed?.entries
+    var editor = LineEditor(style: style)
 
-    if sigintInheritedIgnored() && stdinIsTTY {
+    if sigintInheritedIgnored() && isatty(STDIN_FILENO) == 1 {
         fputs("warning: SIGINT was ignored at startup; Ctrl-C is handled anyway\n", stderr)
     }
+    if interactive { Terminal.shared.prepare() }
     let inFlight = InFlight()
     let sigint = installSigint {
         if !inFlight.cancel() {
+            Terminal.shared.restore()
             emit("\n")
             exit(0)
         }
     }
     defer { sigint.cancel() }
 
-    while true {
+    func statusLine() -> String {
         let cwd = displayPath(FileManager.default.currentDirectoryPath)
-        print(style.dim("\(cwd) · \(agent.rawValue) · \(model) · \(compactTokens(contextUsed))/\(compactTokens(window))"))
-        if let entries = pendingReplay {
-            // Once, right after the first status line.
-            replay(entries, style: style)
-            pendingReplay = nil
+        return style.status("\(cwd) · \(agent.rawValue) · \(model) · \(compactTokens(contextUsed))/\(compactTokens(window))")
+    }
+    func readLine() -> String? {
+        if interactive {
+            switch editor.read(statusLine: statusLine) {
+            case .line(let line): return line
+            case .endOfInput: return nil
+            }
         }
         emit(style.bold("> "))
-        guard let raw = readLine() else {
+        guard let raw = Swift.readLine() else {
             emit("\n")
-            break
+            return nil
         }
-        let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !stdinIsTTY { print(line) }
+        let line = raw.trimmingSpaces
+        print(line)
+        return line
+    }
+
+    print(statusLine())
+    if let entries = resumed?.entries { replay(entries, style: style) }
+    while true {
+        guard let line = readLine() else { break }
         if line.isEmpty { continue }
         if line.hasPrefix("/") {
             switch line {
@@ -350,8 +374,9 @@ func runRepl(cli: CLI, choices: [AgentKind: ModelChoice], window: Int, ratio: Do
         await runner.log.append(.message(role: .user, agent: agent.rawValue, blocks: [.text(line)],
                                          usage: nil, stopReason: nil))
         let outcome = await inFlight.run { await runner.runLoop(agent) }
-        if outcome.end == .cancelled { print(style.dim("[cancelled]")) }
+        if outcome.end == .cancelled { emit(style.cancelled("[cancelled]") + "\n") }
         if let u = outcome.usage { contextUsed = u.input + u.output }
+        print(statusLine())
     }
     exit(0)
 }

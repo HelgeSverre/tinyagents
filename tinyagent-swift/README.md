@@ -7,14 +7,14 @@ See `../SPECIFICATION.md` for the shared architecture.
 ## Toolchain
 
 - Swift 6.2+, SwiftPM, zero third-party dependencies.
-- Terminal: a plain line REPL: `readLine()`, `print`, and a `DispatchSource` for SIGINT. No termios, no raw mode, no cursor movement.
+- Terminal: a scrollback transcript plus a one-line prompt editor. `Terminal.swift` does termios (`tcgetattr`/`tcsetattr`), `ioctl(TIOCGWINSZ)`, byte reads with `poll` for the 50 ms lone-Esc timeout, and `DispatchSource` signal sources that restore the terminal on SIGTERM/SIGHUP; `LineEditor.swift` has the `KeyAction` enum, the byte → key decoder and the `LineEditor` struct (buffer, history, horizontal scroll). Raw mode only while a line is being edited; a turn (and a command) runs in the saved settings minus `ECHOCTL`; every exit path (`atexit`, SIGTERM, SIGHUP) puts the saved settings back exactly. Without a TTY on both stdin and stdout, a plain `readLine()`.
 - HTTP/SSE: `URLSession` + `.bytes(for:)` with a ~40 LOC hand-rolled SSE line reader. No provider SDKs.
 - Providers: `Providers.swift` has one `Provider` protocol (`urlRequest` + `decodeStream`, with `stream`/`complete` shared in a protocol extension), two conforming structs (`OpenAIProvider`, `AnthropicProvider`) and one `ProviderDelta` stream type.
 - Prompts: `prompts/*.md` are compiled in. The `EmbedPrompts` build-tool plugin (`Plugins/EmbedPrompts`) runs the `embed-prompts` generator (`Sources/embed-prompts`), which writes `EmbeddedPrompts.swift` (escaped string constants) into the build directory. No resource bundle and no `Bundle.module`, so the release binary is self-contained.
 - JSON: hand-rolled JSONL lines and task files (stable SPEC key order) + `JSONSerialization` for reading; `Encodable` for tool schemas, `Decodable` for task files.
 - Subprocess: `posix_spawn` for `bash` (own process group, stdin `/dev/null`); Foundation `Process` for `rg`/`git`.
 
-Sources (`Sources/tinyagent-swift/`): `main.swift` (CLI, session open/resume, `--prompt`, REPL, SIGINT), `Agent.swift` (agent loop, `delegate`, transcript printing), `Tools.swift` (the seven-tool `ToolKind` enum: schemas, argument summaries, per-agent toolsets; `read`/`write`/`bash`/`grep`), `History.swift` (safe buffer, manifest, `read_history`), `Tasks.swift` (`task_*`, task file + archive), `Providers.swift` (resolution, request rebuild + repairs, both wire formats), `Session.swift` (ULID, timestamps, JSONL), `Config.swift` (env, key check, prompt rendering).
+Sources (`Sources/tinyagent-swift/`): `main.swift` (CLI, session open/resume, `--prompt`, REPL, SIGINT, colors), `LineEditor.swift` (prompt line editor), `Terminal.swift` (raw mode, width, signals), `Agent.swift` (agent loop, `delegate`, transcript printing), `Tools.swift` (the seven-tool `ToolKind` enum: schemas, argument summaries, per-agent toolsets; `read`/`write`/`bash`/`grep`), `History.swift` (safe buffer, manifest, `read_history`), `Tasks.swift` (`task_*`, task file + archive), `Providers.swift` (resolution, request rebuild + repairs, both wire formats), `Session.swift` (ULID, timestamps, JSONL), `Config.swift` (env, key check, prompt rendering).
 
 ## Build
 
@@ -26,13 +26,13 @@ just dev            # build + run
 
 ## Status
 
-Complete (steps 1–8). Both wire formats with per-agent provider/model resolution, the full agent loop (tools, 50-round cap → `loop_cap`), explorer/planner/coder with serial in-process `delegate`, safe buffer + history manifest + `read_history`, `task_*` with per-session task files, `--prompt` / `--resume --prompt`, and the plain line REPL. `scripts/smoke.sh <bin> full` passes 23/23.
+Complete (steps 1–8). Both wire formats with per-agent provider/model resolution, the full agent loop (tools, 50-round cap → `loop_cap`), explorer/planner/coder with serial in-process `delegate`, safe buffer + history manifest + `read_history`, `task_*` with per-session task files, `--prompt` / `--resume --prompt`, and the REPL with the SPEC prompt line editor. `scripts/smoke.sh <bin> full` passes 25/25; `scripts/tui-test` passes 15/15.
 
 ## Usage
 
-`tinyagent-swift` with no flags starts the REPL as the coder (`--agent planner|explorer` picks another agent for the whole session). The first line printed is the status line (`<cwd> · <agent> · <model> · <used>/<budget>`), printed again before every prompt. Input is read with a blocking `readLine()`; when stdin is not a TTY the line is echoed after `> ` so piped transcripts stay line-based. The transcript follows SPEC §Transcript format: `[<agent>] …` text, `  ⊙ tool(args)`, `bash` output indented four spaces (dimmed on a TTY), `    → summary`, `  ∘ delegate(…)` / `  ∘ delegate → <n> chars`, `[cancelled]`, `error: …`. Commands: `/help`, `/exit`, `/quit`; any other `/…` prints `unknown command: /…  (try /help)`.
+`tinyagent-swift` with no flags starts the REPL as the coder (`--agent planner|explorer` picks another agent for the whole session). The first line printed is the status line (`<cwd> · <agent> · <model> · <used>/<budget>`), printed again after every turn that reached a provider. On a terminal the prompt is the SPEC line editor (Backspace/Delete, arrows, Home/End, Ctrl-A/E/B/F/U/K/W, Alt-B/F, Ctrl-arrows, Up/Down history, bracketed paste, Ctrl-L, Ctrl-C clears the line); otherwise input is a blocking `readLine()` and the line is echoed after `> ` so piped transcripts stay line-based. The transcript follows SPEC §Transcript format with SPEC §Colors: `[<agent>] …` text, `  ⊙ tool(args)`, `    → summary`, `  ∘ delegate(…)` / `  ∘ delegate → <n> chars`, `[cancelled]`, `error: …`. Tool output is not echoed. Commands: `/help` (prints `/help`, `/exit`, `/quit`), `/exit`, `/quit`; any other `/…` prints `unknown command: /…  (try /help)`.
 
-Keys are checked on the first submit (exit 2 naming the variable), and the session file is created then, so an idle start-and-quit writes nothing. Ctrl-C during a turn cancels it (stream, sub-agent, and the running `bash` process group) and returns to the prompt. Ctrl-C at the idle prompt, Ctrl-D/EOF, `/exit` or `/quit` exit 0. Color (SGR only) only when stdout is a TTY and `NO_COLOR` is unset or empty.
+Keys are checked on the first submit (exit 2 naming the variable), and the session file is created then, so an idle start-and-quit writes nothing. Ctrl-C during a turn cancels it (stream, sub-agent, and the running `bash` process group) and returns to the prompt. At the editor, Ctrl-C discards the line (`^C`) and never exits; Ctrl-D on an empty line, `/exit` or `/quit` exit 0. Without a TTY, SIGINT at the idle read and EOF exit 0. SIGTERM/SIGHUP restore the terminal, then the process dies by that signal. Color (SGR only) only when stdout is a TTY and `NO_COLOR` is unset or empty.
 
 ## Flags
 
