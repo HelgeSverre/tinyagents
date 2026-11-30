@@ -68,6 +68,12 @@ Seven tools, MCP-shaped by convention (JSON Schema input, structured output), bu
 | `task_*`       | `task_create(title, items[])`, `task_update(id, status\|text)`, `task_list()`, `task_get_active()`    | Statuses: `pending` / `in_progress` / `done` / `skipped`. One active task file per session.    |
 | `delegate`     | `agent: "explorer"\|"planner", brief: string`                                                         | Runs the named sub-agent; returns the sub-agent's final text as the tool result.               |
 
+
+**Tool semantics that tracks must agree on:**
+
+- `read_history`: entries are JSONL lines, 0-based (`session_start` is entry 0). `offset` is the **entry index** where the scan starts (default 0); `types` / `role` / `query` (case-insensitive substring of the rendered entry) filter from there; `limit` caps the number of entries returned. Each returned line is `[<index>] <ts> <type> <agent/role/name>: <preview, 200 chars>`. `expand_index` ignores the other arguments and returns that one entry's full JSON.
+- `task_list` returns the active list as markdown (`- [x] t1 text`, `- [ ] t2 text`, `- [~] t3 text` for in_progress, `- [-] t4 text` for skipped), or `no active task list`. `task_get_active` returns the active task file's JSON verbatim, or `null`.
+- `bash`: a non-zero exit is **not** an error — `is_error: false`, content ends `exit=<n>`. `is_error: true` is reserved for timeout, cancel, and failure to spawn.
 **Tool access is uniform.** `bash` is the same tool for every agent. No denylists, no sandboxes, no tool-level allowlists (YAGNI + YOLO). Agent-specific behavior — e.g. explorer not modifying files, coder being careful with destructive operations — is shaped entirely through the **system prompt**. The model has the judgment; the tool just runs commands.
 
 Tool output streams inline to stdout as it's produced. Collapsing long output to head+tail, or a keybind to re-expand, is optional polish — not required.
@@ -130,7 +136,7 @@ Do not write a `<ulid>.meta.json`. `--resume` must work when only the `.jsonl` e
 
 ### Tasks — `sessions/<ulid>/tasks-<uuid>.json`
 
-One active task file per session. Creating a new one archives the prior to `tasks/archive/`.
+One active task file per session. Creating a new one moves the prior file, unchanged, to `sessions/<ulid>/archive/tasks-<uuid>.json`.
 
 ```json
 {
@@ -157,12 +163,13 @@ No compaction, ever. The message list sent to the provider is:
 [ system_prompt,
   task_list_snapshot,
   ...safe_buffer (newest-first until token budget),
-  history_manifest ("entries 0..N-K exist; call read_history to fetch") ]
+  history_manifest ]
 ```
 
 - `safe_buffer_budget` = 30% of the model's context window (configurable). For a 1M-token model, that's 300k — almost never hit in practice.
 - Token count per entry (no tokenizer dependency): `ceil(utf8_bytes(entry JSON line) / 4)`. Walk from the newest entry backwards, adding entries while the running total stays within the budget; stop at the first entry that doesn't fit (never skip it to fit an older one). The newest user turn is always kept, even if it alone exceeds the budget — an empty request is a 400.
-- When an entry falls out of the buffer, the manifest's range extends. The model knows exactly where to reach.
+- The manifest is one line in the system prompt. Nothing dropped: `History: entries 0..<N> are all in context.` Something dropped: `History: entries 0..<K> are not in context; call read_history to fetch them. Entries <K+1>..<N> follow.` Don't invite a `read_history` call when nothing was dropped — models will make a useless one every turn.
+- The budget counts only the entries that go into the active agent's request (its own tagged entries after repair), not the whole log.
 - `read_history` returns **rendered summaries** of older entries (~200-char previews per entry, metadata included). `expand_index` fetches a single full entry.
 - Indexing is **message-index based**, not token or byte. JSONL line numbers map 1:1 to entry indices, stable across the session.
 
@@ -379,6 +386,8 @@ This is the contract for every interactive and `--prompt` transcript, so tracks 
 | Tool result | four spaces, `→ <result summary>` |
 | Delegate start | two spaces, `∘ delegate(<agent>, "<brief, first 60 chars>")` |
 | Delegate end | two spaces, `∘ delegate → <n> chars` (length of the summary returned to the caller) |
+| Delegate ended by cancel or error | two spaces, `∘ delegate → cancelled` / `∘ delegate → error: <message>` |
+| Loop cap hit | `error: stopped after 50 model round-trips` |
 | Delegate refused (self-delegation, unknown agent) | the start line, then four spaces, `→ error: <message>` — no sub-agent output, no delegate entries |
 | Cancel | `[cancelled]` |
 | Provider error | `error: <message>` |
