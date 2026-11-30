@@ -8,8 +8,8 @@ dump/
 .haxelib/
 
 # Compiled binary
-tinyagent
-tinyagent-haxe
+/tinyagent
+/tinyagent-haxe
 *.exe
 
 # hxcpp intermediates

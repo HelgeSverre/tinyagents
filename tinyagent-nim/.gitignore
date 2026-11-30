@@ -6,8 +6,8 @@ nimblecache/
 nimbledeps/
 
 # Compiled binary
-tinyagent
-tinyagent-nim
+/tinyagent
+/tinyagent-nim
 *.exe
 
 # Platform / debug

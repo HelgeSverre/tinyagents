@@ -8,7 +8,7 @@
 build/
 
 # Installed / compiled binary
-tinyagent-dart
+/tinyagent-dart
 *.aot
 *.aotsnapshot
 *.snapshot

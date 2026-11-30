@@ -4,4 +4,4 @@ target/
 build/
 
 # Compiled binary
-tinyagent-sema
+/tinyagent-sema
