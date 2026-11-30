@@ -23,7 +23,7 @@ just dev             # build + run ./bin/Main
 
 ## Status
 
-**Complete (steps 1–8, v1).** `just build` on Haxe 4.3.7 + hxcpp 4.3.2, macOS 26 SDK. Both wire formats, per-agent provider/model, `delegate` (explorer/planner as in-process sub-agents), the safe buffer + history manifest, `read_history`, the planner and the `task_*` tools. `scripts/smoke.sh bin/Main full` passes 23/23 against the real `openai`/`gpt-6-luna` and `anthropic`/`claude-haiku-5-5` APIs (2026-11-30) — see JOURNAL.
+**Complete (steps 1–8, v1).** `just build` on Haxe 4.3.7 + hxcpp 4.3.2, macOS 26 SDK. Both wire formats, per-agent provider/model, `delegate` (explorer/planner as in-process sub-agents), the safe buffer + history manifest, `read_history`, the planner and the `task_*` tools. `scripts/smoke.sh bin/Main full`: 24/25 against the real `openai`/`gpt-6-luna` and `anthropic`/`claude-haiku-5-5` APIs (2026-11-30). The one failure, T3, is a script bug: T8 reassigns `$d` before T3 reads `head -1 $d/out`, so T3 checks a `--prompt` transcript instead of N6's REPL output. N6's first line does match T3's regex. See JOURNAL.
 
 ## Flags
 
@@ -118,10 +118,8 @@ An empty `TINYAGENT_*` variable counts as unset. OpenAI requests send `max_compl
 ## Notable deviations from SPEC
 
 - **`bash` output is not streamed to stdout while the command runs** (the SPEC makes streamed tool output optional): the transcript shows `  ⊙ bash(…)` and, when it finishes, `    → exit=<n> · <k> lines`. The full output goes to the model and the log.
+- **Stream idle timeout is a watchdog thread, not curl's low-speed abort.** curl's `speed-limit`/`speed-time` averages over a ~5 s window, so with `TINYAGENT_IDLE_TIMEOUT=3` it fired after ~9 s. A thread SIGTERMs curl when no SSE line has arrived for the window (measured: 3.3 s). The curl options stay in the stdin config as a backstop, and exit 28 "too slow" maps to the same `error: no data from <provider> for <n>s` line. Bytes are counted per line, not per byte; SSE servers send whole lines.
 - **No `~/.tinyagent/config.toml`** (optional in the SPEC); everything is environment variables.
-- **Archived task lists go to `sessions/<ulid>/archive/`.** The SPEC says "archives the prior to `tasks/archive/`" without saying what that is relative to; this matches the OCaml and F# tracks.
 - **SIGINT handling ignores an inherited `SIG_IGN`**: the handler is installed with `sigaction` regardless, so a background launch can still be cancelled; no startup warning is needed or printed.
-- **Hitting the 50-round-trip cap** prints `[stopped: 50 model round-trips]` (not a SPEC transcript line) and logs nothing extra; `--prompt` exits 1.
 - **`read`**: binary detection via NUL-byte sniff on the first 8 KiB (same rule `git` uses).
 - **`grep`**: exit 1 from `rg`/`grep` (no match) is an empty result, not an error; ≥2 is an error. On the `grep -R` fallback, `glob` maps to `--include=<glob>`.
-- **`bash`**: a non-zero exit is an ordinary result (the model reads `exit=<n>`); only a timeout or a cancel sets `is_error`.

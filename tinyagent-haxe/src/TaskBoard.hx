@@ -52,23 +52,25 @@ class TaskBoard {
         if (fresh) Posix.setMode(p, 384); // 0600
     }
 
-    // `{{task}}` and `task_list`: markdown, or "none".
-    public static function markdown(t:Null<TaskFile>):String {
-        if (t == null) return "none";
-        var lines = ["**" + t.title + "**"];
-        for (it in t.items) {
+    // `{{task}}` and `task_list`: one `- [x] t1 text` line per item
+    // (`[ ]` pending, `[~]` in_progress, `[-]` skipped), or null.
+    public static function markdown(t:Null<TaskFile>):Null<String> {
+        if (t == null) return null;
+        return [for (it in t.items) {
             var box = switch (it.status) {
                 case "done": "[x]";
                 case "in_progress": "[~]";
                 case "skipped": "[-]";
                 default: "[ ]";
             };
-            lines.push('- $box ${it.id} (${it.status}): ${it.text}');
-        }
-        return lines.join("\n");
+            '- $box ${it.id} ${it.text}';
+        }].join("\n");
     }
 
-    public static function render(log:Null<SessionLog>):String return log == null ? "none" : markdown(load(log));
+    public static function render(log:Null<SessionLog>):String {
+        var md = log == null ? null : markdown(load(log));
+        return md == null ? "none" : md;
+    }
 
     // ---- tools -------------------------------------------------------------
 
@@ -142,11 +144,15 @@ class TaskBoard {
         return ok(markdown(t));
     }
 
-    static function taskList(log:SessionLog, _:Dynamic):ToolResult return ok(markdown(load(log)));
+    static function taskList(log:SessionLog, _:Dynamic):ToolResult {
+        var md = markdown(load(log));
+        return ok(md == null ? "no active task list" : md);
+    }
 
+    // The active file's JSON verbatim, or `null`.
     static function taskGetActive(log:SessionLog, _:Dynamic):ToolResult {
-        var t = load(log);
-        return ok(t == null ? "none" : Json.stringify(t, null, "  "));
+        var p = activePath(log.taskDir());
+        return ok(p == null ? "null" : File.getContent(p));
     }
 
     // RFC 4122 version 4.

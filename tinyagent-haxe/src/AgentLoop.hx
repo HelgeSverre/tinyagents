@@ -182,8 +182,9 @@ class AgentLoop {
             else if (StringTools.trim(brief) == "") "delegate: brief is empty"
             else null;
         if (refusal != null) {
+            // Transcript: the start line, then `    → error: <msg>`.
             var tr = fail(refusal);
-            sink.onDelegateEnd(tr);
+            sink.onToolResult("delegate", tr);
             return tr;
         }
 
@@ -290,12 +291,23 @@ class History {
 
         // Safe buffer: newest first while the estimate fits the budget; stop
         // at the first entry that does not (never skip one to fit an older).
-        // The newest entry is always kept.
+        // The newest user turn (and everything after it) is always kept, even
+        // past the budget — an empty request is a 400. The budget counts only
+        // this agent's entries.
+        var keep = mine.length - 1;
+        var k = mine.length;
+        while (--k >= 0) {
+            var e:Dynamic = log.entries[mine[k]];
+            if (e.type == "message" && e.role == "user") {
+                keep = k;
+                break;
+            }
+        }
         var start = mine.length;
         var used = 0;
         while (start > 0) {
             var t = Recall.tokens(log.bytes[mine[start - 1]]);
-            if (used + t > budget && start < mine.length) break;
+            if (used + t > budget && start <= keep) break;
             used += t;
             start--;
         }

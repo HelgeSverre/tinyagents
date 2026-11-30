@@ -131,6 +131,14 @@ class Providers {
         return v == "" ? null : v;
     }
 
+    // SPEC §Timeouts: the stream idle timeout, `TINYAGENT_IDLE_TIMEOUT`
+    // seconds (a positive integer) or 120.
+    public static function idleTimeout():Int {
+        var v = env("TINYAGENT_IDLE_TIMEOUT");
+        var n = v == null ? null : Std.parseInt(v);
+        return (n == null || n <= 0) ? 120 : n;
+    }
+
     public static function contextWindow():Int {
         var v = env("TINYAGENT_CONTEXT_WINDOW");
         var n = v == null ? null : Std.parseInt(v);
@@ -244,10 +252,12 @@ class Provider {
         var dataBuf = new StringBuf();
         var other = new StringBuf();
         var finished = false;
+        var idle = new IdleWatch(p, Providers.idleTimeout());
         try {
             while (!finished && !stopFlag.get()) {
                 var line = try p.stdout.readLine() catch (_:haxe.io.Eof) null;
                 if (line == null) break;
+                idle.touch();
                 if (StringTools.endsWith(line, "\r")) line = line.substr(0, line.length - 1);
                 if (line.length == 0) {
                     var data = dataBuf.toString();
@@ -266,8 +276,9 @@ class Provider {
             // A final event without its trailing blank line.
             if (!finished && !stopFlag.get() && dataBuf.length > 0) finished = !decoder.feed(dataBuf.toString());
         } catch (e:Dynamic) {
-            if (!stopFlag.get()) cb.onError("stream read: " + Std.string(e));
+            if (!stopFlag.get() && !idle.fired()) cb.onError("stream read: " + Std.string(e));
         }
+        idle.stop();
 
         var cancelled = stopFlag.get();
         if (cancelled) Interrupt.terminate(p);
@@ -276,7 +287,11 @@ class Provider {
         try p.close() catch (_:Dynamic) {}
         if (cancelled || decoder.failed) return;
 
-        if (code != 0) {
+        if (idle.fired() || (code == 28 && err.indexOf("too slow") >= 0)) {
+            // No bytes for the idle window (our watchdog, or curl's
+            // low-speed backstop). Partial text is never logged.
+            cb.onError('no data from ${spec.provider} for ${Providers.idleTimeout()}s');
+        } else if (code != 0) {
             cb.onError(errorMessage(other.toString(), "curl exit " + code + (err.length > 0 ? ": " + StringTools.trim(err) : "")));
         } else if (!finished) {
             // Clean EOF without a terminal event: a non-SSE 200 body, or a
@@ -314,6 +329,14 @@ class Provider {
         }
         if (streaming) opt("header", "accept: text/event-stream");
         opt("data-binary", body);
+        // SPEC §Timeouts. Connect 30 s; no overall request timeout. The
+        // stream idle timeout is IdleWatch; curl's low-speed abort (< 1
+        // byte/s for <idle> s, exit 28 "Operation too slow") is a backstop.
+        opt("connect-timeout", "30");
+        if (streaming) {
+            opt("speed-limit", "1");
+            opt("speed-time", Std.string(Providers.idleTimeout()));
+        }
 
         var args = ["-sS", "--fail-with-body", "-K", "-"];
         if (streaming) args.unshift("-N");
@@ -338,6 +361,51 @@ class Provider {
             }
         }
         return b.toString();
+    }
+}
+
+// SPEC §Timeouts: SIGTERMs curl when no SSE line has arrived for `seconds`.
+// curl's own speed-limit/speed-time averages over a ~5 s window, so it fires
+// several seconds late; this tracks the last line itself.
+private class IdleWatch {
+    var m = new sys.thread.Mutex();
+    var last:Float;
+    var done = false;
+    var hit = false;
+
+    public function new(p:Process, seconds:Int) {
+        last = Sys.time();
+        sys.thread.Thread.create(function() {
+            while (true) {
+                Sys.sleep(0.1);
+                m.acquire();
+                var expired = !done && Sys.time() - last >= seconds;
+                if (expired) hit = true;
+                var stop = done || expired;
+                m.release();
+                if (expired) Interrupt.terminate(p);
+                if (stop) return;
+            }
+        });
+    }
+
+    public function touch():Void {
+        m.acquire();
+        last = Sys.time();
+        m.release();
+    }
+
+    public function stop():Void {
+        m.acquire();
+        done = true;
+        m.release();
+    }
+
+    public function fired():Bool {
+        m.acquire();
+        var h = hit;
+        m.release();
+        return h;
     }
 }
 

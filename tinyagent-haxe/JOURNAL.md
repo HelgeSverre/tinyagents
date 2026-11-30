@@ -552,3 +552,13 @@ The track is now v1-complete. `scripts/smoke.sh bin/Main full` passes 23/23 on t
 
 **Class names.** The new modules are `Recall` (read_history, budget, manifest) and `TaskBoard`. Both were checked against the SDK's top-level headers, since hxcpp writes `include/Recall.h` and `include/TaskBoard.h` on a case-insensitive filesystem.
 
+## 2026-11-30 — Spec conformance: timeouts, tool semantics, manifest, transcript
+
+Applied the SPEC changes since `0f07b62`.
+
+- **Timeouts.** curl gets `connect-timeout = 30` in its stdin config. The idle timeout (`TINYAGENT_IDLE_TIMEOUT`, default 120 s) is an `IdleWatch` thread that SIGTERMs curl when no SSE line has arrived for the window. I tried curl's `speed-limit = 1` / `speed-time = <n>` first; it averages speed over a ~5 s window and fired after 9.5 s with a 3 s setting. It stays as a backstop, and exit 28 "too slow" maps to the same line. Stall fixture (200 + SSE headers + one chunk, then silence), `TINYAGENT_IDLE_TIMEOUT=3`: `error: no data from openai for 3s`, exit 1 after 3.3 s, no assistant entry in the log.
+- **`read_history`.** `offset` is now the entry index where the scan starts (it used to skip that many matches). `query` matches the rendered line, the header line is gone, `who` is the entry's `agent/role/name` joined by `/`, and the preview is 200 chars including the `…`. `expand_index` returns the raw JSONL line; `LogLines` now carries `lines`.
+- **Tasks.** `task_list` prints `- [x] t1 text` lines (no title or status words) or `no active task list`. `task_get_active` returns the file verbatim or `null`. The archive path was already `sessions/<ulid>/archive/`.
+- **Manifest.** One line in the SPEC's wording. The safe buffer always keeps the agent's newest user message and everything after it; before, it only kept the newest entry.
+- **Transcript.** A refused delegate prints `    → error: <msg>` under its start line. The loop cap prints `error: stopped after 50 model round-trips`. Cancelled and errored delegate end lines and the 79 + `…` clip already matched.
+- **Smoke.** `scripts/smoke.sh bin/Main full`: 24 passed, 1 failed. T3 fails because of the script, not this binary. T8 was inserted between N6 and T3 and reassigns `$d`, so T3's `head -1 "$d/out"` reads T8's `--prompt` transcript, which has no status line. N6's actual first line, `…/N6 · coder · gpt-6-luna · 0/1M`, matches T3's regex. Every track will hit this until T3 moves back above T8 or saves N6's dir.

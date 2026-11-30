@@ -30,24 +30,22 @@ class Recall {
         return Std.int(Provider.Providers.contextWindow() * r);
     }
 
-    // The manifest appended to the system prompt. `dropped` entries (indices
-    // 0..dropped-1) are outside the safe buffer; `total` is the log length.
+    // SPEC §Safe buffer: one line in the system prompt. `dropped` entries
+    // (indices 0..dropped-1) are outside the safe buffer; `total` is the log
+    // length.
     public static function manifest(dropped:Int, total:Int):String {
-        var head = "# History manifest\n";
-        var how = "Call `read_history` (offset, limit, types, role, query; or expand_index for one full entry) to fetch older entries.";
-        if (total == 0) return head + "The session log is empty.";
-        if (dropped <= 0)
-            return head + 'The session log has $total entries (indices 0..${total - 1}); all of your part of it is in the messages above. $how';
-        return head + 'The session log has $total entries (indices 0..${total - 1}). Entries 0..${dropped - 1} exist but are outside the safe buffer and not shown above. $how';
+        var n = total - 1;
+        if (dropped <= 0) return 'History: entries 0..$n are all in context.';
+        return 'History: entries 0..${dropped - 1} are not in context; call read_history to fetch them. Entries $dropped..$n follow.';
     }
 
     public static function spec():Tool {
         var props = new DynamicAccess<Dynamic>();
-        props.set("offset", Schema.prop("integer", "Skip this many matching entries (default 0, oldest first)."));
+        props.set("offset", Schema.prop("integer", "Entry index to start scanning from (default 0; entries are 0-based JSONL lines)."));
         props.set("limit", Schema.propWithDefault("integer", "Max entries to return.", DEFAULT_LIMIT));
         props.set("types", Schema.stringArray("Only these entry types: session_start, message, tool_use, tool_result, delegate_start, delegate_end."));
         props.set("role", Schema.prop("string", "Only messages with this role (user or assistant)."));
-        props.set("query", Schema.prop("string", "Case-insensitive substring the entry's JSON must contain."));
+        props.set("query", Schema.prop("string", "Case-insensitive substring the rendered entry must contain."));
         props.set("expand_index", Schema.prop("integer", "Return this one entry in full instead of summaries."));
         return {
             name: "read_history",
@@ -73,13 +71,14 @@ class Recall {
         } catch (e:Dynamic) {
             return Results.error("read_history: " + Std.string(e));
         }
-        var entries = log.entries();
+        var all = log.load();
+        var entries = all.entries;
         var total = entries.length;
 
         if (input != null && Reflect.field(input, "expand_index") != null) {
             if (expand < 0 || expand >= total) return Results.error('read_history: expand_index $expand out of range 0..${total - 1}');
-            var full = Json.stringify(entries[expand], null, "  ");
-            return { content: '[$expand] ' + full, isError: false, truncated: false, originalBytes: full.length, summary: "1 entries" };
+            var full = all.lines[expand];
+            return { content: full, isError: false, truncated: false, originalBytes: full.length, summary: "1 entries" };
         }
         if (offset < 0) offset = 0;
         if (limit <= 0) limit = DEFAULT_LIMIT;
@@ -87,33 +86,36 @@ class Recall {
         if (role == "") role = null;
         var needle = query == null || query == "" ? null : query.toLowerCase();
 
+        // `offset` is the entry index the scan starts at; filters apply from
+        // there; `limit` caps the entries returned.
         var lines:Array<String> = [];
-        var matched = 0;
-        for (i in 0...total) {
+        var i = offset;
+        while (i < total && lines.length < limit) {
             var e:Dynamic = entries[i];
-            if (types != null && types.indexOf(e.type) < 0) continue;
-            if (role != null && e.role != role) continue;
-            if (needle != null && Json.stringify(e).toLowerCase().indexOf(needle) < 0) continue;
-            if (matched++ < offset || lines.length >= limit) continue;
-            lines.push(render(i, e));
+            var ok = (types == null || types.indexOf(e.type) >= 0) && (role == null || e.role == role);
+            if (ok) {
+                var line = render(i, e);
+                if (needle == null || line.toLowerCase().indexOf(needle) >= 0) lines.push(line);
+            }
+            i++;
         }
-        var header = 'session log: $total entries (indices 0..${total - 1}); $matched match'
-            + (lines.length > 0 ? ', showing ${offset}..${offset + lines.length - 1} of them' : ', none in range');
-        var content = header + "\n" + lines.join("\n");
+        var content = lines.length > 0 ? lines.join("\n") : 'no matching entries (log has $total entries, 0..${total - 1})';
         return { content: content, isError: false, truncated: false, originalBytes: content.length, summary: lines.length + " entries" };
     }
 
-    // `[<i>] <ts> <type> <who>: <preview>`
+    // `[<i>] <ts> <type> <agent/role/name>: <preview>` — `who` is whichever
+    // of agent, role and name the entry carries, joined by `/`.
     static function render(i:Int, e:Dynamic):String {
         var type:String = e.type;
-        var who = "";
+        var who = [for (f in ["agent", "role", "name"]) {
+            var v:Dynamic = Reflect.field(e, f);
+            if (v != null && v != "") Std.string(v);
+        }].join("/");
         var body = "";
         switch (type) {
             case "session_start":
-                who = e.agent;
                 body = 'cwd=${e.cwd} git_branch=${e.git_branch} model=${e.model}';
             case "message":
-                who = e.role + "/" + e.agent;
                 var blocks:Array<Dynamic> = Std.isOfType(e.content, Array) ? e.content : [];
                 var parts = [];
                 for (b in blocks) switch ((b.type : String)) {
@@ -124,16 +126,14 @@ class Recall {
                 body = parts.join(" ");
                 if (e.stop_reason != null) body += " (stop=" + e.stop_reason + ")";
             case "tool_use":
-                who = e.agent;
-                body = e.name + " " + Json.stringify(e.input);
+                body = Json.stringify(e.input);
             case "tool_result":
-                who = e.agent;
                 body = (e.is_error == true ? "error: " : "") + Std.string(e.content);
             case "delegate_start":
-                who = e.from + "→" + e.to;
+                if (who == "") who = e.from + "→" + e.to;
                 body = e.brief;
             case "delegate_end":
-                who = e.from + "←" + e.to;
+                if (who == "") who = e.from + "←" + e.to;
                 body = e.summary;
             default:
         }
@@ -142,6 +142,6 @@ class Recall {
 
     static function preview(s:String):String {
         s = StringTools.trim(~/\s+/g.replace(s == null ? "" : s, " "));
-        return s.length > PREVIEW ? s.substr(0, PREVIEW) + "…" : s;
+        return s.length > PREVIEW ? s.substr(0, PREVIEW - 1) + "…" : s;
     }
 }

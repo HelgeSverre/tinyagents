@@ -244,7 +244,7 @@ class Output {
     public function endTurn(stopReason:String):Void {
         newline();
         if (stopReason == "cancelled") write(paint("33", "[cancelled]") + "\n");
-        else if (stopReason == "loop_cap") write(paint("33", "[stopped: 50 model round-trips]") + "\n");
+        else if (stopReason == "loop_cap") error("stopped after " + AgentLoop.MAX_ROUND_TRIPS + " model round-trips");
     }
 
     public function newline():Void {

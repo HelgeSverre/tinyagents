@@ -101,13 +101,14 @@ class SessionLog {
     // `bytes` is each line's UTF-8 length, for the safe-buffer token estimate.
     public static function readLog(id:String):LogLines {
         var path = SessionPaths.file(id);
-        var log:LogLines = { entries: [], bytes: [] };
+        var log:LogLines = { entries: [], bytes: [], lines: [] };
         if (!FileSystem.exists(path)) return log;
         for (line in File.getContent(path).split("\n")) {
             if (StringTools.endsWith(line, "\r")) line = line.substr(0, line.length - 1);
             if (line.length == 0) continue;
             log.entries.push(try Json.parse(line) catch (_:Dynamic) { type: "unreadable" });
             log.bytes.push(haxe.io.Bytes.ofString(line).length);
+            log.lines.push(line);
         }
         return log;
     }
@@ -145,7 +146,7 @@ class SessionLog {
     }
 }
 
-typedef LogLines = { entries:Array<Dynamic>, bytes:Array<Int> };
+typedef LogLines = { entries:Array<Dynamic>, bytes:Array<Int>, lines:Array<String> };
 
 class Entries {
     public static function userMessage(agent:String, text:String):Dynamic {
