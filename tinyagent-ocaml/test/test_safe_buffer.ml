@@ -128,7 +128,15 @@ let test_delegate_entries () =
     Session.request_entries ~agent s |> Session.to_messages ~agent
     |> List.concat_map (fun (m : Types.message) ->
          List.filter_map (function Types.Text t -> Some t | _ -> None) m.content) in
+  (* legacy log: no explorer user message, the delegate_start stands in *)
   assert (texts Explorer = [ "look"; "found" ]);
+  assert (texts Coder = [ "hi" ]);
+  (* current log: the brief is also the explorer's user message, used once *)
+  Session.append s (Delegate_start { from_ = "coder"; to_ = "explorer"; parent_call_id = "c2"; brief = "again" });
+  say "explorer" "user" "again";
+  say "explorer" "assistant" "done";
+  Session.append s (Delegate_end { from_ = "coder"; to_ = "explorer"; parent_call_id = "c2"; summary = "done" });
+  assert (texts Explorer = [ "look"; "found"; "again"; "done" ]);
   assert (texts Coder = [ "hi" ])
 
 let test_summaries () =

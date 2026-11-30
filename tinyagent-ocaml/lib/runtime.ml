@@ -197,8 +197,13 @@ let rec run_agent (session : Session.t) (spec : Agent.spec) (cb : callbacks)
   let run_delegate ~parent_call_id (target : Config.agent_kind) (brief : string)
       : Types.tool_result =
     let to_ = Config.agent_kind_to_string target in
-    (* the sub-agent's request: this brief plus its own earlier entries *)
+    (* SPEC → Data model: the brief is logged twice, the second time as the
+       sub-agent's own user message, which is what its request is built from *)
     Session.append session (Delegate_start { from_; to_; parent_call_id; brief });
+    Session.append session (Msg {
+      role = "user"; agent = to_;
+      content = `List [ Types.content_block_to_yojson (Types.Text brief) ];
+      usage = None; stop_reason = None });
     cb.on_delegate_start ();
     let close summary = Session.append session (Delegate_end { from_; to_; parent_call_id; summary }) in
     match run_agent session (Agent.spec_for target) cb with

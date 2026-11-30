@@ -399,5 +399,6 @@ Source LOC (lib + bin) 2534 → 2608.
 - **Harness.** The first run had 13/15: pyte names SGR 33 "brown", which the
   harness didn't map to `y`. That was fixed upstream (b1497bd).
   `scripts/tui-test`: 15 passed, 0 failed. smoke.sh full: 25 passed, 0 failed.
+- **Brief as the sub-agent's user message** (spec fd782c5): `delegate` now logs `{role:"user", agent:<sub-agent>}` right after `delegate_start` and requests use that; `delegate_start` stands in only for old logs without it, and replay skips it. smoke 25/25, tui-test 15/15.
 
 Source LOC (lib + bin, incl. the C stub) 2608 → 3048.

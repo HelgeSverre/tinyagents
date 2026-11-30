@@ -123,18 +123,25 @@ type request_entry = { index : int; tokens : int; json : Yojson.Safe.t }
 (* [agent]'s entries, oldest first (SPEC → Rebuilding a request).
 
    - Messages and tool results tagged with [agent].
-   - A `delegate_start` addressed to [agent]: its brief is the sub-agent's
-     user turn, so a sub-agent remembers earlier delegations to it.
+   - The sub-agent's user turn is the tagged user message logged right after
+     its `delegate_start`. Sessions written before that message existed
+     have none: then the `delegate_start` addressed to [agent] stands in.
    - Untagged legacy entries count only outside delegate spans (rule 1).
    - Standalone `tool_use` entries are skipped: the assistant message
      already carries its calls. *)
 let request_entries ~(agent : Config.agent_kind) (s : t) : request_entry list =
   let me = Config.agent_kind_to_string agent in
   let depth = ref 0 in
-  List.mapi (fun index (line, json) -> (index, line, json)) (load_raw s)
+  let raw = Array.of_list (load_raw s) in
+  let user_msg_follows index =
+    index + 1 < Array.length raw
+    && (let j = snd raw.(index + 1) in
+        str "type" j = "message" && str "role" j = "user" && str "agent" j = me) in
+  Array.to_list raw
+  |> List.mapi (fun index (line, json) -> (index, line, json))
   |> List.filter_map (fun (index, line, json) ->
        let keep = match str "type" json with
-         | "delegate_start" -> incr depth; str "to" json = me
+         | "delegate_start" -> incr depth; str "to" json = me && not (user_msg_follows index)
          | "delegate_end" -> depth := max 0 (!depth - 1); false
          | "message" | "tool_result" ->
              (match str "agent" json with "" -> !depth = 0 | a -> a = me)
@@ -154,7 +161,8 @@ let to_messages ~(agent : Config.agent_kind) (entries : request_entry list) : Ty
   let open Yojson.Safe.Util in
   let step acc { json = j; _ } =
     match str "type" j with
-    | "delegate_start" -> { Types.role = User; agent; content = [ Text (str "brief" j) ] } :: acc
+    | "delegate_start" -> (* legacy sessions only, see [request_entries] *)
+        { Types.role = User; agent; content = [ Text (str "brief" j) ] } :: acc
     | "message" ->
         let role = Types.role_of_string (str "role" j) in
         let content = member "content" j |> to_list |> List.map Types.content_block_of_yojson in

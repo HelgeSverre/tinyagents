@@ -206,8 +206,11 @@ let replay (s : Session.t) =
           if str "type" b = "text" then Some (str "text" b) else None)
           (try to_list (member "content" j) with _ -> []) in
         let text = String.concat "" texts in
+        (* a sub-agent's user message is its brief, already shown as delegate(…) *)
         if str "role" j = "user" then begin
-          fresh_line (); emit (prompt () ^ one_line text ^ "\n")
+          if str "agent" j = s.agent then begin
+            fresh_line (); emit (prompt () ^ one_line text ^ "\n")
+          end
         end else begin
           cb.on_round_start agent;
           on_text text;
