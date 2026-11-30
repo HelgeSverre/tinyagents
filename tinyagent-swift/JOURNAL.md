@@ -358,6 +358,57 @@ Session JSONL file still gets created per `--stream-prompt` invocation (verified
 
 ### Step 6: Agent loop (tool_use → execute → continue)
 
-### Step 7: Second agent (Groq explorer) + delegate
+### Step 7: Second wire format + delegate
 
 ### Step 8: read_history + safe buffer + planner
+
+### 2026-11-30: Provider layer realigned with the new spec (openai + anthropic)
+
+**What changed in the spec.** Two wire formats instead of Anthropic + Groq: `openai` (Chat Completions SSE, now the default, `gpt-6-luna` for every agent) and `anthropic` (Messages SSE, `claude-haiku-5-5` explorer / `claude-opus-5-5` planner+coder). Per-agent resolution `TINYAGENT_<AGENT>_PROVIDER` → `TINYAGENT_PROVIDER` → `openai` (same chain for `_MODEL`), base URLs from env, keys read only at the first request. Steps 6–8 stay out of scope for this change.
+
+**Shape.** The provider code moved out of `main.swift` into `Providers.swift` (683 lines). The old header claimed SourceKit can't see cross-file declarations; that's an editor problem, `swift build` never cared, and the split builds with zero warnings under Swift 6 strict concurrency.
+
+- `enum AgentKind`, `enum ProviderKind` (key variable, base-URL variable, default base, path, `defaultModel(for:)` as one exhaustive `switch (self, agent)`), `struct ModelChoice` with `resolve(_:env:) throws(ConfigError)`. Typed throws earns its keep here: the caller knows the only failure is an unknown provider value.
+- `protocol Provider: Sendable` has two requirements: `urlRequest(for:stream:)` and `decodeStream(_:into:)`. `stream(_:)` and `complete(_:)` live in a protocol extension, so the HTTP, status-check and error-drain code exists once. `OpenAIProvider` and `AnthropicProvider` are plain structs. `makeProvider(_:env:) throws(ProviderError) -> any Provider` is the only place a key is read.
+- `ContentBlock` (`text | toolUse | toolResult`) replaces the old `Msg.contentJson` raw-string carrier and the `AssistantBlock` enum. Its `anthropicJSON` is both the on-disk JSONL block and the Anthropic wire block; `OpenAIProvider.wireMessages` converts the same values to Chat Completions (`tool_result` blocks → one `role:"tool"` message each, emitted before any text in that user turn; `tool_use` → `tool_calls` with `arguments` re-quoted as a JSON string).
+- `ProviderDelta.usage` now carries a `TokenUsage` (in / out / cache_read), which also replaced `EntryUsage`. `cache_read` was hardcoded to 0 before.
+
+**Resume across providers.** `conversation(from:agent:)` rebuilds `[Message]` from the parsed JSONL: it keeps only `message` entries for the agent, attaches `tool_result` entries to the open tool_use ids of the last assistant message, drops empty text blocks (a failed stream logs `""`, which Anthropic rejects), merges consecutive same-role messages, and gives any tool_use left without a result a synthetic error result. Both APIs 400 on an unanswered tool call. The TUI submit and `--stream-prompt --resume` both rebuild the request from the file every turn, so the JSONL really is the source of truth. Tool schemas go along only when the history contains tool blocks: Anthropic rejects `tool_use` history without `tools`, and the tool-less paths shouldn't invite calls nothing will run.
+
+**OpenAI stream parsing.** Tool calls are keyed by `index`; only the first fragment carries `id` + `name`. `finish_reason` arrives one chunk *before* the usage-only chunk (empty `choices`), so the decoder runs until `data: [DONE]` and emits `toolUseStop` for each call in index order, then `stop`. A call without an `id` (some compatible servers) gets `call_<index>`. `reasoning_content` / `reasoning` deltas map to `.thinking` for compatible servers; OpenAI itself sends neither.
+
+**Non-TTY resume replay.** `--resume` used to replay only after entering raw mode, so it couldn't be smoke-tested headless. Now `--resume … --smoke`, or a non-TTY stdin, prints the replay plainly and exits without touching the session file or needing a key.
+
+**Smoke (real APIs, `HOME` pointed at a scratch dir so `--resume last` is deterministic).**
+
+```
+$ tinyagent-swift --debug-prompt "hello"            # exit 0
+{ "id": "chatcmpl-…", "object": "chat.completion", "model": "gpt-6-luna", …
+  "usage": { "prompt_tokens": 401, "completion_tokens": 12, … } }    # 401 = 4 tool schemas
+$ OPENAI_BASE_URL=https://api.openai.com/v1/ tinyagent-swift --debug-prompt hi   # exit 0, same shape
+$ env -u OPENAI_API_KEY tinyagent-swift --debug-prompt hi
+error: OPENAI_API_KEY not set                       # exit 2
+$ tinyagent-swift --stream-prompt "count to five"
+[ttfb] 668ms
+1, 2, 3, 4, 5.
+[usage] input=9 output=17 cache_read=0
+$ TINYAGENT_PROVIDER=anthropic TINYAGENT_MODEL=claude-haiku-5-5 tinyagent-swift --stream-prompt "count to five"
+[ttfb] 466ms
+1, 2, 3, 4, 5
+[usage] input=11 output=15 cache_read=0
+$ tinyagent-swift --resume last --smoke </dev/null
+> count to five
+[coder] 1, 2, 3, 4, 5
+--- resumed session 01M8NXGEDE7NAZDE2H46FXD8SP ---
+```
+
+Cross-provider: the anthropic session resumed on openai and the openai one on anthropic ("now just the number after that" → `6` both ways). A hand-written session with a `toolu_…` tool_use + tool_result resumed on openai, and the same file with `call_…` ids on anthropic; both answered `` `echo hi` ``. The existing `--agent-prompt` harness on openai made a real streamed `bash` call (`call_iDSF…` logged as an Anthropic-shaped `tool_use` block) and finished in 2 turns. `TINYAGENT_CODER_PROVIDER=groq` → `error: TINYAGENT_CODER_PROVIDER=groq: unknown provider (expected openai | anthropic)`, exit 2. A bad model → `error: HTTP 404: The model \`no-such-model\` does not exist…`, exit 1. `OPENAI_REASONING_EFFORT=` (field omitted) reproduces the documented 400 ("Function tools with reasoning_effort are not supported for gpt-6-luna…").
+
+**LOC.** `main.swift` 2649 → 2288; `Providers.swift` +683. Net **+322**.
+
+**Spec ambiguities noted.**
+
+1. Exit code for an unknown provider isn't specified; I used 2 (configuration error, same as a missing key).
+2. Whether `--debug-prompt` should include the coder system prompt: the spec says "with tools" only, so it sends user text + tool schemas.
+3. The spec doesn't say whether an empty `TINYAGENT_*` / `*_BASE_URL` counts as set. Empty is treated as unset there; only `OPENAI_REASONING_EFFORT` treats empty as meaningful ("omit"), as the spec says.
+4. Chat Completions has no `is_error` on tool messages, so the flag is dropped when converting to openai (the error text is still in `content`).

@@ -1,10 +1,10 @@
 // tinyagent-swift — Steps 1 (Hello TUI) + 2 (Provider client) + 3 (SSE streaming)
-//                   + 4 (JSONL session log + --resume).
+//                   + 4 (JSONL session log + --resume) + 5 (tools).
 //
-// Single-file executable on purpose: SwiftPM + SourceKit in this workspace
-// can't see cross-file declarations in the same module, and splitting out
-// main from an @main struct triggered a persistent analyzer bug. One file
-// keeps things honest; the target is tiny enough that it reads fine.
+// Everything except the provider layer lives here; `Providers.swift` holds
+// resolution, the neutral conversation shape and both wire formats. (Editor
+// SourceKit in this workspace may not see cross-file declarations;
+// `swift build` does.)
 
 import Darwin
 import Foundation
@@ -40,7 +40,7 @@ enum Event: Sendable {
 
 struct Status: Sendable {
     var agent: String = "coder"
-    var model: String = "claude-opus-4-5"
+    var model: String
     var tokensUsed: Int = 0
     var tokensBudget: Int = 1_000_000
     var activity: String = "idle"
@@ -59,7 +59,7 @@ actor Terminal {
 
     private var originalTermios: termios?
     private var rawActive = false
-    private var status = Status()
+    private var status: Status
     private var buffer = ""
     /// Column offset within the current scrollback line being written by the
     /// stream. Reset on newline or when an explicit scrollback line is emitted.
@@ -68,8 +68,13 @@ actor Terminal {
     /// scrollback. Affects where newly appended chunks land and whether the
     /// footer redraw needs to move the cursor back up.
     private var streaming = false
-    private let welcome = "[coder] tinyagent-swift · claude-opus-4-5 · step 4 session log"
+    private let welcome: String
     private let hint = "Esc cancel · Ctrl-D exit · / commands"
+
+    init(model: String) {
+        status = Status(model: model)
+        welcome = "[coder] tinyagent-swift · \(model) · step 5 tools"
+    }
 
     func start() {
         print(welcome)
@@ -341,335 +346,6 @@ func installSigwinch() {
     }
 }
 
-// MARK: - Provider errors
-
-enum ProviderError: Error, CustomStringConvertible {
-    case missingApiKey
-    case http(status: Int, body: Data)
-    case transport(String)
-    case parse(String)
-
-    var description: String {
-        switch self {
-        case .missingApiKey:
-            return "ANTHROPIC_API_KEY not set"
-        case .http(let status, let body):
-            let text = String(data: body, encoding: .utf8) ?? "<non-utf8 body>"
-            return "HTTP \(status): \(text)"
-        case .transport(let msg):
-            return "transport error: \(msg)"
-        case .parse(let msg):
-            return "parse error: \(msg)"
-        }
-    }
-}
-
-// MARK: - Provider delta type (streaming)
-
-enum ProviderDelta: Sendable {
-    case text(String)
-    case thinking(String)
-    case usage(input: Int, output: Int)
-    case stop(reason: String)
-    // Step 6: tool_use content blocks stream as start → N * delta → stop.
-    // `start` carries the immutable id+name; deltas accumulate a partial JSON
-    // string that becomes the `input` object on `stop`.
-    case toolUseStart(id: String, name: String)
-    case toolUseDelta(id: String, partialJson: String)
-    case toolUseStop(id: String)
-}
-
-// MARK: - Conversation messages (for multi-turn + tool_result)
-//
-// Each `Msg` is `role` + an array of content-block objects. The block array is
-// carried as raw `Data` (already-encoded JSON) so we can mix provider-shaped
-// tool_use / tool_result blocks with plain text blocks without modeling the
-// full content-block sum type. The agent loop builds blocks as encoded JSON
-// strings and hands them to `streamPromptMessages` for re-POST.
-struct Msg: Sendable {
-    let role: String        // "user" or "assistant"
-    /// JSON array body of content blocks (e.g. `[{"type":"text","text":"hi"}]`).
-    let contentJson: String
-}
-
-// MARK: - Anthropic SSE parsing
-//
-// Anthropic's stream is plain text/event-stream. We only need:
-//   `data: <json>` lines — parse the JSON, switch on its `type` field.
-//   Empty lines → event boundary (we don't need to buffer, each event's data
-//   is a single line for Anthropic).
-//   `event: <name>` lines — informational; the JSON `type` is authoritative.
-//
-// We read bytes off `URLSession.AsyncBytes`, accumulate until `\n`, then
-// classify. CR is stripped. Comment lines (leading ':') ignored.
-
-/// Minimal SSE decode result: the JSON payload extracted from a `data:` line.
-/// Empty payload ("") is returned after blank-line-as-boundary; callers skip.
-func sseDataLinesFrom(
-    _ bytes: URLSession.AsyncBytes
-) -> AsyncThrowingStream<String, Error> {
-    AsyncThrowingStream { continuation in
-        let task = Task {
-            var buf: [UInt8] = []
-            buf.reserveCapacity(4096)
-            do {
-                for try await byte in bytes {
-                    if byte == 0x0A { // LF
-                        // strip optional trailing CR (already stripped on collect)
-                        let line = String(decoding: buf, as: UTF8.self)
-                        buf.removeAll(keepingCapacity: true)
-                        if line.isEmpty {
-                            continue  // event boundary; we don't multi-line buffer
-                        }
-                        if line.hasPrefix(":") {
-                            continue  // SSE comment
-                        }
-                        if line.hasPrefix("data:") {
-                            var payload = Substring(line.dropFirst(5))
-                            if payload.first == " " { payload = payload.dropFirst() }
-                            continuation.yield(String(payload))
-                        }
-                        // `event:` lines ignored — JSON `type` is authoritative.
-                    } else if byte == 0x0D { // CR — drop
-                        continue
-                    } else {
-                        buf.append(byte)
-                    }
-                    if Task.isCancelled { break }
-                }
-                continuation.finish()
-            } catch {
-                continuation.finish(throwing: error)
-            }
-        }
-        continuation.onTermination = { _ in task.cancel() }
-    }
-}
-
-// MARK: - Anthropic client
-
-struct AnthropicClient {
-    static let endpoint = URL(string: "https://api.anthropic.com/v1/messages")!
-    static let apiVersion = "2023-06-01"
-
-    let apiKey: String
-
-    init() throws {
-        guard let key = ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"], !key.isEmpty else {
-            throw ProviderError.missingApiKey
-        }
-        self.apiKey = key
-    }
-
-    // Step 2: non-streaming debug.
-    func debugPrompt(_ prompt: String, model: String = "claude-opus-4-5", maxTokens: Int = 256) async throws -> Data {
-        struct Body: Encodable {
-            let model: String
-            let max_tokens: Int
-            let messages: [Msg]
-        }
-        struct Msg: Encodable {
-            let role: String
-            let content: String
-        }
-        let body = Body(model: model, max_tokens: maxTokens, messages: [Msg(role: "user", content: prompt)])
-        let payload = try JSONEncoder().encode(body)
-
-        var req = URLRequest(url: Self.endpoint)
-        req.httpMethod = "POST"
-        req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
-        req.setValue(Self.apiVersion, forHTTPHeaderField: "anthropic-version")
-        req.setValue("application/json", forHTTPHeaderField: "content-type")
-        req.httpBody = payload
-
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await URLSession.shared.data(for: req)
-        } catch {
-            throw ProviderError.transport(error.localizedDescription)
-        }
-
-        guard let http = response as? HTTPURLResponse else {
-            throw ProviderError.transport("non-HTTP response")
-        }
-        guard (200..<300).contains(http.statusCode) else {
-            throw ProviderError.http(status: http.statusCode, body: data)
-        }
-        return data
-    }
-
-    // Step 3: streaming (string prompt — convenience for --stream-prompt).
-    // Returns an AsyncThrowingStream of provider deltas. The stream ends when
-    // `message_stop` arrives, the HTTP body closes, or the surrounding task
-    // is cancelled (URLSession.AsyncBytes cooperates with cancellation).
-    func streamPrompt(
-        _ prompt: String,
-        model: String = "claude-opus-4-5",
-        maxTokens: Int = 1024
-    ) -> AsyncThrowingStream<ProviderDelta, Error> {
-        let textMsg = Msg(role: "user",
-                          contentJson: "[{\"type\":\"text\",\"text\":\(jsonQuote(prompt))}]")
-        return streamPromptMessages(
-            messages: [textMsg], tools: [], system: nil,
-            model: model, maxTokens: maxTokens)
-    }
-
-    // Step 6: streaming with full message history + tools + optional system prompt.
-    //
-    // Request body is assembled by hand so we can inline pre-encoded content-block
-    // arrays (kept as `String` in `Msg.contentJson`) without round-tripping through
-    // JSONEncoder (which has no clean way to embed raw JSON). Tools are encoded
-    // via JSONEncoder since they are a stable Encodable shape (ToolSchema).
-    func streamPromptMessages(
-        messages: [Msg],
-        tools: [ToolSchema],
-        system: String? = nil,
-        model: String = "claude-opus-4-5",
-        maxTokens: Int = 4096
-    ) -> AsyncThrowingStream<ProviderDelta, Error> {
-        let apiKey = self.apiKey  // capture before entering closure
-
-        return AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    // Build the request body manually — we need to splice in
-                    // pre-encoded content-block JSON per message.
-                    var body = "{"
-                    body += "\"model\":\(jsonQuote(model)),"
-                    body += "\"max_tokens\":\(maxTokens),"
-                    body += "\"stream\":true"
-                    if let sys = system, !sys.isEmpty {
-                        body += ",\"system\":\(jsonQuote(sys))"
-                    }
-                    if !tools.isEmpty {
-                        let toolsData = try JSONEncoder().encode(tools)
-                        let toolsJson = String(decoding: toolsData, as: UTF8.self)
-                        body += ",\"tools\":\(toolsJson)"
-                    }
-                    body += ",\"messages\":["
-                    for (i, m) in messages.enumerated() {
-                        if i > 0 { body += "," }
-                        body += "{\"role\":\(jsonQuote(m.role)),\"content\":\(m.contentJson)}"
-                    }
-                    body += "]}"
-                    let payload = Data(body.utf8)
-
-                    var req = URLRequest(url: Self.endpoint)
-                    req.httpMethod = "POST"
-                    req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
-                    req.setValue(Self.apiVersion, forHTTPHeaderField: "anthropic-version")
-                    req.setValue("application/json", forHTTPHeaderField: "content-type")
-                    req.setValue("text/event-stream", forHTTPHeaderField: "accept")
-                    req.httpBody = payload
-
-                    let (bytes, response) = try await URLSession.shared.bytes(for: req)
-                    guard let http = response as? HTTPURLResponse else {
-                        throw ProviderError.transport("non-HTTP response")
-                    }
-                    guard (200..<300).contains(http.statusCode) else {
-                        // Drain body for the error message.
-                        var errBuf: [UInt8] = []
-                        for try await b in bytes { errBuf.append(b); if errBuf.count > 65536 { break } }
-                        throw ProviderError.http(status: http.statusCode, body: Data(errBuf))
-                    }
-
-                    // Parse SSE. Track per-content-block-index → tool_use id so
-                    // `input_json_delta` and `content_block_stop` (both keyed
-                    // by `index`, not id) can route to the right tool.
-                    var indexToToolId: [Int: String] = [:]
-                    for try await data in sseDataLinesFrom(bytes) {
-                        try Task.checkCancellation()
-                        guard let jsonData = data.data(using: .utf8) else { continue }
-                        // Extract top-level `type`.
-                        guard let obj = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
-                              let kind = obj["type"] as? String else {
-                            continue
-                        }
-                        switch kind {
-                        case "message_start":
-                            if let msg = obj["message"] as? [String: Any],
-                               let usage = msg["usage"] as? [String: Any] {
-                                let inTok = (usage["input_tokens"] as? Int) ?? 0
-                                let outTok = (usage["output_tokens"] as? Int) ?? 0
-                                continuation.yield(.usage(input: inTok, output: outTok))
-                            }
-                        case "content_block_start":
-                            // A new content block (text | tool_use | thinking)
-                            // is beginning. Only tool_use needs out-of-band
-                            // tracking; text deltas arrive self-describing.
-                            let idx = (obj["index"] as? Int) ?? -1
-                            if let block = obj["content_block"] as? [String: Any],
-                               let btype = block["type"] as? String, btype == "tool_use",
-                               let id = block["id"] as? String,
-                               let name = block["name"] as? String {
-                                indexToToolId[idx] = id
-                                continuation.yield(.toolUseStart(id: id, name: name))
-                            }
-                        case "content_block_delta":
-                            let idx = (obj["index"] as? Int) ?? -1
-                            if let delta = obj["delta"] as? [String: Any],
-                               let dtype = delta["type"] as? String {
-                                switch dtype {
-                                case "text_delta":
-                                    if let t = delta["text"] as? String {
-                                        continuation.yield(.text(t))
-                                    }
-                                case "thinking_delta":
-                                    if let t = delta["thinking"] as? String {
-                                        continuation.yield(.thinking(t))
-                                    }
-                                case "input_json_delta":
-                                    if let partial = delta["partial_json"] as? String,
-                                       let id = indexToToolId[idx] {
-                                        continuation.yield(.toolUseDelta(id: id, partialJson: partial))
-                                    }
-                                default:
-                                    break
-                                }
-                            }
-                        case "content_block_stop":
-                            let idx = (obj["index"] as? Int) ?? -1
-                            if let id = indexToToolId[idx] {
-                                continuation.yield(.toolUseStop(id: id))
-                                indexToToolId.removeValue(forKey: idx)
-                            }
-                        case "message_delta":
-                            if let usage = obj["usage"] as? [String: Any] {
-                                let inTok = (usage["input_tokens"] as? Int) ?? 0
-                                let outTok = (usage["output_tokens"] as? Int) ?? 0
-                                continuation.yield(.usage(input: inTok, output: outTok))
-                            }
-                            if let delta = obj["delta"] as? [String: Any],
-                               let reason = delta["stop_reason"] as? String {
-                                continuation.yield(.stop(reason: reason))
-                            }
-                        case "message_stop":
-                            continuation.finish()
-                            return
-                        case "error":
-                            let msg: String
-                            if let e = obj["error"] as? [String: Any], let m = e["message"] as? String {
-                                msg = m
-                            } else {
-                                msg = data
-                            }
-                            throw ProviderError.transport(msg)
-                        default:
-                            // ping — nothing to do.
-                            break
-                        }
-                    }
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
-                }
-            }
-            continuation.onTermination = { _ in task.cancel() }
-        }
-    }
-}
-
 // MARK: - ULID
 //
 // Crockford base32, 48-bit millisecond timestamp + 80 random bits = 128-bit
@@ -726,12 +402,6 @@ enum Role: String {
     case system
 }
 
-struct EntryUsage {
-    var input: Int
-    var output: Int
-    var cacheRead: Int
-}
-
 /// A single tool_use content block (captured from an assistant streaming turn).
 /// `inputJson` is the raw JSON string we accumulated from `input_json_delta`
 /// chunks — it's embedded verbatim into the `input` field on disk, so we avoid
@@ -745,25 +415,18 @@ struct ToolUseBlock {
 enum Entry {
     case sessionStart(id: String, ts: String, cwd: String, agent: String, model: String)
     case message(id: String, ts: String, role: Role, agent: String, text: String,
-                 usage: EntryUsage?, stopReason: String?)
+                 usage: TokenUsage?, stopReason: String?)
     /// Assistant message with a mixed content array (text blocks + tool_use
     /// blocks, in order). Used by the step-6 agent loop so the JSONL preserves
     /// the exact block shape the provider emitted.
     case assistantMessage(id: String, ts: String, agent: String,
-                          blocks: [AssistantBlock],
-                          usage: EntryUsage?, stopReason: String?)
+                          blocks: [ContentBlock],
+                          usage: TokenUsage?, stopReason: String?)
     /// Tool-result session entry (SPEC §Data model). Distinct from the
     /// `tool_result` content block that goes back into the next user message.
     case toolResult(id: String, ts: String, callId: String, isError: Bool,
                     content: String, truncated: Bool, originalBytes: Int)
     // delegate_* land in step 7.
-}
-
-/// A single content block from an assistant message. We model the two shapes
-/// that matter for step 6: text and tool_use.
-enum AssistantBlock {
-    case text(String)
-    case toolUse(id: String, name: String, inputJson: String)
 }
 
 /// Encode a String as a JSON string literal — handles the minimum set of
@@ -828,24 +491,9 @@ extension Entry {
             s += "\"ts\":\(jsonQuote(ts)),"
             s += "\"role\":\"assistant\","
             s += "\"agent\":\(jsonQuote(agent)),"
-            s += "\"content\":["
-            for (i, b) in blocks.enumerated() {
-                if i > 0 { s += "," }
-                switch b {
-                case .text(let t):
-                    s += "{\"type\":\"text\",\"text\":\(jsonQuote(t))}"
-                case .toolUse(let tid, let name, let inputJson):
-                    // `inputJson` is the verbatim JSON object (or "{}" if empty);
-                    // inline as-is so on-disk shape matches provider output.
-                    let inputRendered = inputJson.isEmpty ? "{}" : inputJson
-                    s += "{\"type\":\"tool_use\""
-                    s += ",\"id\":\(jsonQuote(tid))"
-                    s += ",\"name\":\(jsonQuote(name))"
-                    s += ",\"input\":\(inputRendered)"
-                    s += "}"
-                }
-            }
-            s += "]"
+            // tool_use `input` is inlined verbatim so the on-disk shape
+            // matches what the provider emitted.
+            s += "\"content\":\(encodeBlocksAsJsonArray(blocks))"
             if let u = usage {
                 s += ",\"usage\":{\"in\":\(u.input),\"out\":\(u.output),\"cache_read\":\(u.cacheRead)}"
             }
@@ -1680,15 +1328,14 @@ struct AgentLoopHooks: Sendable {
 
 /// Outcome of a single agent turn (one provider round-trip).
 struct TurnOutcome {
-    let blocks: [AssistantBlock]
+    let blocks: [ContentBlock]
     let stopReason: String
-    let usageIn: Int
-    let usageOut: Int
+    let usage: TokenUsage
     let toolUses: [ToolUseBlock]
 }
 
 actor AgentLoop {
-    private let client: AnthropicClient
+    private let provider: any Provider
     private let log: SessionLog
     private let agent: String
     private let model: String
@@ -1700,7 +1347,7 @@ actor AgentLoop {
     /// Conversation history passed to the provider each turn. We build it once
     /// and mutate in place — no re-read from disk — because the loop is the
     /// sole writer inside a single `runUserTurn` invocation.
-    private var history: [Msg] = []
+    private var history: [Message] = []
 
     /// In-flight provider stream task; captured so `cancel()` can interrupt.
     private var current: Task<Void, Never>?
@@ -1713,10 +1360,10 @@ actor AgentLoop {
     private(set) var totalTurns: Int = 0
     private(set) var totalToolCalls: Int = 0
 
-    init(client: AnthropicClient, log: SessionLog, agent: String, model: String,
+    init(provider: any Provider, log: SessionLog, agent: String, model: String,
          systemPrompt: String?, tools: [ToolSchema], maxTurns: Int = 10,
          hooks: AgentLoopHooks) {
-        self.client = client
+        self.provider = provider
         self.log = log
         self.agent = agent
         self.model = model
@@ -1728,7 +1375,7 @@ actor AgentLoop {
 
     /// Seed the conversation history from prior session entries (e.g. on resume).
     /// For fresh sessions this is a no-op.
-    func seedHistory(_ msgs: [Msg]) { history = msgs }
+    func seedHistory(_ msgs: [Message]) { history = msgs }
 
     /// Cancel the in-flight provider stream and flag the outer loop to stop.
     func cancel() {
@@ -1759,8 +1406,7 @@ actor AgentLoop {
         totalToolCalls = 0
 
         // Append user message to history + persist JSONL.
-        let userBlocks = "[{\"type\":\"text\",\"text\":\(jsonQuote(userText))}]"
-        history.append(Msg(role: "user", contentJson: userBlocks))
+        history.append(Message(role: .user, blocks: [.text(userText)]))
         await log.append(.message(
             id: ULID.generate(), ts: ISOTime.now(),
             role: .user, agent: agent, text: userText,
@@ -1777,15 +1423,15 @@ actor AgentLoop {
             hooks.onTurnStart(turn)
 
             let outcome = try await runOneTurn()
-            totalUsageIn += outcome.usageIn
-            totalUsageOut += outcome.usageOut
+            totalUsageIn += outcome.usage.input
+            totalUsageOut += outcome.usage.output
 
             // Persist the assistant message (text + tool_use blocks, in order).
             if !outcome.blocks.isEmpty {
                 await log.append(.assistantMessage(
                     id: ULID.generate(), ts: ISOTime.now(),
                     agent: agent, blocks: outcome.blocks,
-                    usage: EntryUsage(input: outcome.usageIn, output: outcome.usageOut, cacheRead: 0),
+                    usage: outcome.usage,
                     stopReason: outcome.stopReason))
             }
 
@@ -1799,8 +1445,7 @@ actor AgentLoop {
             // Append assistant message to history regardless (needed for the
             // next request when we have tool_use).
             if !outcome.blocks.isEmpty {
-                history.append(Msg(role: "assistant",
-                                   contentJson: encodeBlocksAsJsonArray(outcome.blocks)))
+                history.append(Message(role: .assistant, blocks: outcome.blocks))
             }
 
             hooks.onTurnEnd(outcome.stopReason)
@@ -1813,7 +1458,7 @@ actor AgentLoop {
 
             // Dispatch each tool, build tool_result content blocks for the
             // next user message, and persist session entries.
-            var resultBlocks: [String] = []
+            var resultBlocks: [ContentBlock] = []
             for tu in outcome.toolUses {
                 if cancelRequested { break }
                 totalToolCalls += 1
@@ -1847,22 +1492,14 @@ actor AgentLoop {
                     truncated: result.truncated,
                     originalBytes: result.originalBytes))
 
-                // Build the content block that goes into the next user message.
-                var block = "{\"type\":\"tool_result\""
-                block += ",\"tool_use_id\":\(jsonQuote(tu.id))"
-                block += ",\"content\":\(jsonQuote(result.content))"
-                if result.isError {
-                    block += ",\"is_error\":true"
-                }
-                block += "}"
-                resultBlocks.append(block)
+                resultBlocks.append(.toolResult(
+                    toolUseId: tu.id, content: result.content, isError: result.isError))
             }
 
             if cancelRequested { break }
 
             // Build + append the tool_result user message for the next turn.
-            let userContent = "[" + resultBlocks.joined(separator: ",") + "]"
-            history.append(Msg(role: "user", contentJson: userContent))
+            history.append(Message(role: .user, blocks: resultBlocks))
 
             // Loop continues. If stop_reason wasn't tool_use we still loop once
             // so the model can react to the result — but in practice Anthropic
@@ -1888,14 +1525,13 @@ actor AgentLoop {
     /// cancellation by throwing CancellationError (we catch in runUserTurn).
     private func runOneTurn() async throws -> TurnOutcome {
         // Per-turn accumulation.
-        var blocks: [AssistantBlock] = []
+        var blocks: [ContentBlock] = []
         var textBuf = ""
         // Tool blocks in progress, keyed by id. `order` maintains the emit
         // sequence so the final `blocks` array reflects the stream order.
         var toolBufs: [String: (name: String, input: String)] = [:]
         var toolOrder: [String] = []
-        var usageIn = 0
-        var usageOut = 0
+        var usage = TokenUsage()
         var stopReason = "end_turn"
 
         func flushText() {
@@ -1905,9 +1541,8 @@ actor AgentLoop {
             }
         }
 
-        let stream = client.streamPromptMessages(
-            messages: history, tools: tools, system: systemPrompt,
-            model: model)
+        let stream = provider.stream(ChatRequest(
+            model: model, system: systemPrompt, messages: history, tools: tools))
         // Drive the stream inside an iterator so we can plumb cancellation
         // through `current`.
         do {
@@ -1919,9 +1554,8 @@ actor AgentLoop {
                     hooks.onText(t)
                 case .thinking:
                     break
-                case .usage(let i, let o):
-                    if i > 0 { usageIn = i }
-                    if o > 0 { usageOut = o }
+                case .usage(let u):
+                    usage.merge(u)
                 case .stop(let r):
                     stopReason = r
                 case .toolUseStart(let id, let name):
@@ -1959,26 +1593,8 @@ actor AgentLoop {
 
         return TurnOutcome(
             blocks: blocks, stopReason: stopReason,
-            usageIn: usageIn, usageOut: usageOut, toolUses: toolUses)
+            usage: usage, toolUses: toolUses)
     }
-}
-
-/// Render an in-memory `[AssistantBlock]` back to the content-block JSON array
-/// we'll ship to Anthropic on the next turn. Keeps `input` embedded verbatim.
-func encodeBlocksAsJsonArray(_ blocks: [AssistantBlock]) -> String {
-    var s = "["
-    for (i, b) in blocks.enumerated() {
-        if i > 0 { s += "," }
-        switch b {
-        case .text(let t):
-            s += "{\"type\":\"text\",\"text\":\(jsonQuote(t))}"
-        case .toolUse(let id, let name, let inputJson):
-            let input = inputJson.isEmpty ? "{}" : inputJson
-            s += "{\"type\":\"tool_use\",\"id\":\(jsonQuote(id)),\"name\":\(jsonQuote(name)),\"input\":\(input)}"
-        }
-    }
-    s += "]"
-    return s
 }
 
 // MARK: - System prompt rendering (lightweight for step 6)
@@ -2052,21 +1668,12 @@ func loadCoderSystemPrompt(pwd: String, gitBranch: String?) -> String {
 //   - Prints [usage] input=N output=M turns=K tool_calls=T on end_turn.
 //   - Max 10 turns; if exceeded, exit 1.
 
-func runAgentPrompt(_ prompt: String) async {
-    let client: AnthropicClient
-    do {
-        client = try AnthropicClient()
-    } catch ProviderError.missingApiKey {
-        fputs("error: ANTHROPIC_API_KEY not set\n", stderr)
-        exit(2)
-    } catch {
-        fputs("error: \(error)\n", stderr)
-        exit(2)
-    }
+func runAgentPrompt(_ prompt: String, choice: ModelChoice) async {
+    let provider = providerOrExit(choice)
 
     let pwd = FileManager.default.currentDirectoryPath
-    let agent = "coder"
-    let model = "claude-opus-4-5"
+    let agent = AgentKind.coder.rawValue
+    let model = choice.model
     let sessionId = ULID.generate()
     let now = ISOTime.now()
     let meta = SessionMeta(
@@ -2117,7 +1724,7 @@ func runAgentPrompt(_ prompt: String) async {
     )
 
     let loop = AgentLoop(
-        client: client, log: log, agent: agent, model: model,
+        provider: provider, log: log, agent: agent, model: model,
         systemPrompt: systemPrompt, tools: ToolCatalog.all,
         maxTurns: 10, hooks: hooks)
 
@@ -2219,6 +1826,70 @@ func valueForFlag(_ args: [String], _ flag: String) -> String? {
     return nil
 }
 
+// MARK: - Shared runner helpers
+
+/// Build the provider for `choice`, or exit 2 naming the missing key variable.
+func providerOrExit(_ choice: ModelChoice) -> any Provider {
+    do {
+        return try makeProvider(choice.provider)
+    } catch {
+        fputs("error: \(error)\n", stderr)
+        exit(2)
+    }
+}
+
+/// `--resume <id>` / `--resume last` (or a bare `--resume`) → session id.
+/// Exits 1 when nothing matches.
+func resolveSessionId(_ raw: String) -> String {
+    let id: String
+    if raw.isEmpty || raw == "last" {
+        guard let last = SessionPaths.findLastSessionId() else {
+            fputs("error: --resume last: no sessions found in \(SessionPaths.sessionsDir())\n", stderr)
+            exit(1)
+        }
+        id = last
+    } else {
+        id = raw
+    }
+    guard FileManager.default.fileExists(atPath: SessionPaths.jsonlPath(id)) else {
+        fputs("error: --resume: session file not found: \(SessionPaths.jsonlPath(id))\n", stderr)
+        exit(1)
+    }
+    return id
+}
+
+/// Meta for a resumed session. The sibling `.meta.json` is a cache: token
+/// totals and created_at come from it when present; the active agent/model
+/// are always the freshly resolved ones (the provider may have changed).
+func restoredMeta(id: String, entryCount: Int, pwd: String, agent: String, model: String) -> SessionMeta {
+    let now = ISOTime.now()
+    var meta = SessionMeta(
+        id: id, createdAt: now, updatedAt: now,
+        pwd: pwd, gitBranch: gitCurrentBranch(pwd: pwd),
+        lastAgent: agent, lastModel: model,
+        entryCount: entryCount, tokensIn: 0, tokensOut: 0, cacheRead: 0)
+    if let data = try? Data(contentsOf: URL(fileURLWithPath: SessionPaths.metaPath(id))),
+       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        meta.createdAt = (obj["created_at"] as? String) ?? meta.createdAt
+        if let tokens = obj["tokens"] as? [String: Any] {
+            meta.tokensIn = (tokens["in"] as? Int) ?? 0
+            meta.tokensOut = (tokens["out"] as? Int) ?? 0
+            meta.cacheRead = (tokens["cache_read"] as? Int) ?? 0
+        }
+    }
+    return meta
+}
+
+/// The request for the next turn, rebuilt from the session file (the JSONL is
+/// the source of truth). Tool schemas ride along only when the history holds
+/// tool blocks — Anthropic rejects tool_use/tool_result without `tools`, and
+/// the tool-less one-shot paths shouldn't invite calls nothing will execute.
+func chatRequestFromLog(sessionId: String, agent: String, model: String) -> ChatRequest {
+    let messages = conversation(from: readSessionEntries(path: SessionPaths.jsonlPath(sessionId)), agent: agent)
+    let tools = messages.contains(where: \.hasToolBlocks) ? ToolCatalog.all : []
+    return ChatRequest(model: model, system: nil, messages: messages, tools: tools)
+}
+
 // MARK: - --debug-prompt runner (step 2)
 //
 // Step 4 decision: `--debug-prompt` is a one-shot whose whole purpose is to
@@ -2227,20 +1898,14 @@ func valueForFlag(_ args: [String], _ flag: String) -> String? {
 // file per shell debug call. `--stream-prompt` is the opposite: it's how we
 // smoke-test the real path, so it does write a session.
 
-func runDebugPrompt(_ prompt: String) async {
-    let client: AnthropicClient
+func runDebugPrompt(_ prompt: String, choice: ModelChoice) async {
+    let provider = providerOrExit(choice)
+    let request = ChatRequest(
+        model: choice.model, system: nil,
+        messages: [Message(role: .user, blocks: [.text(prompt)])],
+        tools: ToolCatalog.all, maxTokens: 1024)
     do {
-        client = try AnthropicClient()
-    } catch ProviderError.missingApiKey {
-        fputs("error: ANTHROPIC_API_KEY not set\n", stderr)
-        exit(2)
-    } catch {
-        fputs("error: \(error)\n", stderr)
-        exit(2)
-    }
-
-    do {
-        let data = try await client.debugPrompt(prompt)
+        let data = try await provider.complete(request)
         FileHandle.standardError.write(data)
         FileHandle.standardError.write(Data([0x0A]))
         exit(0)
@@ -2251,58 +1916,59 @@ func runDebugPrompt(_ prompt: String) async {
 }
 
 // MARK: - --stream-prompt runner (step 3)
+//
+// With `--resume <id|last>` the turn appends to that session and the whole
+// prior conversation is sent, converted to the active provider's wire format.
 
-func runStreamPrompt(_ prompt: String) async {
-    let client: AnthropicClient
-    do {
-        client = try AnthropicClient()
-    } catch ProviderError.missingApiKey {
-        fputs("error: ANTHROPIC_API_KEY not set\n", stderr)
-        exit(2)
-    } catch {
-        fputs("error: \(error)\n", stderr)
-        exit(2)
-    }
+func runStreamPrompt(_ prompt: String, choice: ModelChoice, resume: String?) async {
+    let provider = providerOrExit(choice)
 
-    // Start a session so the one-shot is visible to `jq` and `--resume last`.
     let pwd = FileManager.default.currentDirectoryPath
-    let agent = "coder"
-    let model = "claude-opus-4-5"
-    let sessionId = ULID.generate()
-    let now = ISOTime.now()
-    let meta = SessionMeta(
-        id: sessionId, createdAt: now, updatedAt: now, pwd: pwd,
-        gitBranch: gitCurrentBranch(pwd: pwd),
-        lastAgent: agent, lastModel: model,
-        entryCount: 0, tokensIn: 0, tokensOut: 0, cacheRead: 0)
-
+    let agent = AgentKind.coder.rawValue
+    let model = choice.model
+    let sessionId: String
     let log: SessionLog
     do {
-        log = try SessionLog.open(id: sessionId, meta: meta)
+        if let resume {
+            sessionId = resolveSessionId(resume)
+            let count = readSessionEntries(path: SessionPaths.jsonlPath(sessionId)).count
+            log = try SessionLog.open(
+                id: sessionId,
+                meta: restoredMeta(id: sessionId, entryCount: count, pwd: pwd, agent: agent, model: model))
+        } else {
+            sessionId = ULID.generate()
+            let now = ISOTime.now()
+            log = try SessionLog.open(id: sessionId, meta: SessionMeta(
+                id: sessionId, createdAt: now, updatedAt: now, pwd: pwd,
+                gitBranch: gitCurrentBranch(pwd: pwd),
+                lastAgent: agent, lastModel: model,
+                entryCount: 0, tokensIn: 0, tokensOut: 0, cacheRead: 0))
+            await log.append(.sessionStart(id: ULID.generate(), ts: ISOTime.now(),
+                                           cwd: pwd, agent: agent, model: model))
+        }
     } catch {
         fputs("error: session log open failed: \(error)\n", stderr)
         exit(1)
     }
+    fputs("session: \(SessionPaths.jsonlPath(sessionId))\n", stderr)
 
-    await log.append(.sessionStart(id: ULID.generate(), ts: ISOTime.now(),
-                                   cwd: pwd, agent: agent, model: model))
     await log.append(.message(id: ULID.generate(), ts: ISOTime.now(),
                               role: .user, agent: agent, text: prompt,
                               usage: nil, stopReason: nil))
+    let request = chatRequestFromLog(sessionId: sessionId, agent: agent, model: model)
 
     // Header echo so a transcript is self-describing.
     print("[user] \(prompt)")
     fflush(stdout)
 
-    var usageIn = 0
-    var usageOut = 0
+    var usage = TokenUsage()
     var firstByteLogged = false
     var accumulated = ""
     var stopReason = "end_turn"
     let t0 = Date()
 
     do {
-        for try await delta in client.streamPrompt(prompt) {
+        for try await delta in provider.stream(request) {
             switch delta {
             case .text(let chunk):
                 if !firstByteLogged {
@@ -2316,24 +1982,21 @@ func runStreamPrompt(_ prompt: String) async {
             case .thinking:
                 break  // ignored in step 3
             case .toolUseStart, .toolUseDelta, .toolUseStop:
-                break  // step 3 doesn't send tools; ignore if model emits unprompted
-            case .usage(let i, let o):
-                // message_start gives input tokens; message_delta gives final output.
-                if i > 0 { usageIn = i }
-                if o > 0 { usageOut = o }
+                break  // step 3 doesn't execute tools; ignore if the model emits one
+            case .usage(let u):
+                usage.merge(u)
             case .stop(let reason):
                 stopReason = reason
             }
         }
         fputs("\n", stdout)
         fflush(stdout)
-        fputs("[usage] input=\(usageIn) output=\(usageOut)\n", stderr)
+        fputs("[usage] input=\(usage.input) output=\(usage.output) cache_read=\(usage.cacheRead)\n", stderr)
 
         await log.append(.message(
             id: ULID.generate(), ts: ISOTime.now(),
             role: .assistant, agent: agent, text: accumulated,
-            usage: EntryUsage(input: usageIn, output: usageOut, cacheRead: 0),
-            stopReason: stopReason))
+            usage: usage, stopReason: stopReason))
         await log.close()
         exit(0)
     } catch {
@@ -2341,8 +2004,7 @@ func runStreamPrompt(_ prompt: String) async {
         await log.append(.message(
             id: ULID.generate(), ts: ISOTime.now(),
             role: .assistant, agent: agent, text: accumulated,
-            usage: EntryUsage(input: usageIn, output: usageOut, cacheRead: 0),
-            stopReason: "error"))
+            usage: usage, stopReason: "error"))
         await log.close()
         exit(1)
     }
@@ -2365,24 +2027,36 @@ if let idx = args.firstIndex(of: "--tool-test") {
     // runToolTest calls exit() directly.
 }
 
+// Resolve every agent's provider/model now: an unknown provider is a startup
+// error. Keys are read later, at the first request.
+let modelChoices: [AgentKind: ModelChoice]
+do {
+    modelChoices = try ModelChoice.resolveAll()
+} catch {
+    fputs("error: \(error)\n", stderr)
+    exit(2)
+}
+let coderChoice = modelChoices[.coder]!
+
 if let prompt = valueForFlag(args, "--debug-prompt") {
-    await runDebugPrompt(prompt)
+    await runDebugPrompt(prompt, choice: coderChoice)
     exit(0)
 }
 
 if let prompt = valueForFlag(args, "--stream-prompt") {
-    await runStreamPrompt(prompt)
+    await runStreamPrompt(prompt, choice: coderChoice, resume: valueForFlag(args, "--resume"))
     exit(0)
 }
 
 if let prompt = valueForFlag(args, "--agent-prompt") {
-    await runAgentPrompt(prompt)
+    await runAgentPrompt(prompt, choice: coderChoice)
     exit(0)
 }
 
-let terminal = Terminal()
+let terminal = Terminal(model: coderChoice.model)
+let resumeArg = valueForFlag(args, "--resume")
 
-if args.contains("--smoke") {
+if args.contains("--smoke") && resumeArg == nil {
     let data = FileHandle.standardInput.availableData
     let text = String(data: data, encoding: .utf8) ?? ""
     await terminal.smoke(input: text)
@@ -2390,7 +2064,7 @@ if args.contains("--smoke") {
 }
 
 if args.contains("--no-tui") {
-    print("[coder] tinyagent-swift · claude-opus-4-5 · step 4 session log")
+    print("[coder] tinyagent-swift · \(coderChoice.model) · step 5 tools")
     exit(0)
 }
 
@@ -2402,62 +2076,36 @@ if args.contains("--no-tui") {
 // append.
 
 let pwdForSession = FileManager.default.currentDirectoryPath
-let defaultAgent = "coder"
-let defaultModel = "claude-opus-4-5"
+let defaultAgent = AgentKind.coder.rawValue
+let defaultModel = coderChoice.model
 
-var resumedReplay: [(role: Role, text: String)] = []
+var resumedReplay: [String] = []
 var sessionId: String
 var sessionMeta: SessionMeta
 
-if let rawResume = valueForFlag(args, "--resume") {
-    let resolved: String?
-    if rawResume.isEmpty || rawResume == "last" {
-        resolved = SessionPaths.findLastSessionId()
-        if resolved == nil {
-            fputs("error: --resume last: no sessions found in \(SessionPaths.sessionsDir())\n", stderr)
-            exit(1)
-        }
-    } else {
-        resolved = rawResume
-    }
-    let rid = resolved!
-    let jsonlPath = SessionPaths.jsonlPath(rid)
-    guard FileManager.default.fileExists(atPath: jsonlPath) else {
-        fputs("error: --resume: session file not found: \(jsonlPath)\n", stderr)
-        exit(1)
-    }
-
-    sessionId = rid
-    let entries = readSessionEntries(path: jsonlPath)
-
-    // Rebuild meta. Prefer sibling .meta.json for token totals; fall back to
-    // defaults if it's missing or unparseable.
-    let metaPath = SessionPaths.metaPath(rid)
-    let nowIso = ISOTime.now()
-    var restored = SessionMeta(
-        id: rid, createdAt: nowIso, updatedAt: nowIso,
-        pwd: pwdForSession, gitBranch: gitCurrentBranch(pwd: pwdForSession),
-        lastAgent: defaultAgent, lastModel: defaultModel,
-        entryCount: entries.count, tokensIn: 0, tokensOut: 0, cacheRead: 0)
-
-    if let data = try? Data(contentsOf: URL(fileURLWithPath: metaPath)),
-       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-        restored.createdAt = (obj["created_at"] as? String) ?? restored.createdAt
-        restored.lastAgent = (obj["last_agent"] as? String) ?? restored.lastAgent
-        restored.lastModel = (obj["last_model"] as? String) ?? restored.lastModel
-        if let tokens = obj["tokens"] as? [String: Any] {
-            restored.tokensIn = (tokens["in"] as? Int) ?? 0
-            restored.tokensOut = (tokens["out"] as? Int) ?? 0
-            restored.cacheRead = (tokens["cache_read"] as? Int) ?? 0
-        }
-    }
-    sessionMeta = restored
+if let rawResume = resumeArg {
+    sessionId = resolveSessionId(rawResume)
+    let entries = readSessionEntries(path: SessionPaths.jsonlPath(sessionId))
+    sessionMeta = restoredMeta(id: sessionId, entryCount: entries.count, pwd: pwdForSession,
+                               agent: defaultAgent, model: defaultModel)
 
     for obj in entries {
-        guard let t = obj["type"] as? String, t == "message" else { continue }
-        guard let roleStr = obj["role"] as? String,
-              let role = Role(rawValue: roleStr) else { continue }
-        resumedReplay.append((role, messageText(from: obj)))
+        guard obj["type"] as? String == "message",
+              let role = (obj["role"] as? String).flatMap(Role.init(rawValue:)) else { continue }
+        let text = messageText(from: obj)
+        switch role {
+        case .user: resumedReplay.append("> \(text)")
+        case .assistant: resumedReplay.append("[\((obj["agent"] as? String) ?? defaultAgent)] \(text)")
+        case .system: continue
+        }
+    }
+    resumedReplay.append("--- resumed session \(sessionId) ---")
+
+    // Non-TTY replay (`--smoke`, pipes): print the transcript plainly and
+    // exit without touching the session file.
+    if args.contains("--smoke") || isatty(STDIN_FILENO) == 0 {
+        for line in resumedReplay { print(line) }
+        exit(0)
     }
 } else {
     sessionId = ULID.generate()
@@ -2478,7 +2126,7 @@ do {
 }
 
 // Fresh session → emit session_start. Resume → no new session_start.
-if valueForFlag(args, "--resume") == nil {
+if resumeArg == nil {
     await sessionLog.append(.sessionStart(
         id: ULID.generate(), ts: ISOTime.now(),
         cwd: pwdForSession, agent: defaultAgent, model: defaultModel))
@@ -2501,18 +2149,8 @@ do {
 await terminal.start()
 
 // Replay prior messages into scrollback after the footer is drawn.
-for entry in resumedReplay {
-    switch entry.role {
-    case .user:
-        await terminal.replayLine("> \(entry.text)")
-    case .assistant:
-        await terminal.replayLine("[\(defaultAgent)] \(entry.text)")
-    case .system:
-        continue
-    }
-}
-if !resumedReplay.isEmpty {
-    await terminal.replayLine("--- resumed session \(sessionId) ---")
+for line in resumedReplay {
+    await terminal.replayLine(line)
 }
 
 let (stream, continuation) = AsyncStream<Event>.makeStream()
@@ -2572,23 +2210,25 @@ for await event in stream {
             role: .user, agent: defaultAgent, text: text,
             usage: nil, stopReason: nil))
 
-        let client: AnthropicClient
+        let provider: any Provider
         do {
-            client = try AnthropicClient()
+            provider = try makeProvider(coderChoice.provider)
         } catch {
             await terminal.appendChunk("error: \(error)\n")
             continue
         }
+        // Whole conversation (resumed turns included), converted to the
+        // active provider's wire format by the provider itself.
+        let request = chatRequestFromLog(sessionId: sessionId, agent: defaultAgent, model: defaultModel)
 
         let t = Task {
             await terminal.beginStream()
-            var usageIn = 0
-            var usageOut = 0
+            var usage = TokenUsage()
             var accumulated = ""
             var stopReason = "end_turn"
             var cancelled = false
             do {
-                for try await delta in client.streamPrompt(text) {
+                for try await delta in provider.stream(request) {
                     if Task.isCancelled {
                         cancelled = true
                         break
@@ -2601,9 +2241,8 @@ for await event in stream {
                         break
                     case .toolUseStart, .toolUseDelta, .toolUseStop:
                         break  // TUI stream-prompt path doesn't send tools
-                    case .usage(let i, let o):
-                        if i > 0 { usageIn = i }
-                        if o > 0 { usageOut = o }
+                    case .usage(let u):
+                        usage.merge(u)
                     case .stop(let reason):
                         stopReason = reason
                     }
@@ -2614,12 +2253,12 @@ for await event in stream {
                 await terminal.appendChunk("\n[error: \(error)]\n")
                 stopReason = "error"
             }
-            await terminal.endStream(usageIn: usageIn, usageOut: usageOut, cancelled: cancelled)
+            await terminal.endStream(usageIn: usage.input, usageOut: usage.output, cancelled: cancelled)
 
             await sessionLog.append(.message(
                 id: ULID.generate(), ts: ISOTime.now(),
                 role: .assistant, agent: defaultAgent, text: accumulated,
-                usage: EntryUsage(input: usageIn, output: usageOut, cacheRead: 0),
+                usage: usage,
                 stopReason: cancelled ? "cancelled" : stopReason))
         }
         await streamHolder.set(t)
