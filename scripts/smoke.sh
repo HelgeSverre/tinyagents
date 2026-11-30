@@ -116,6 +116,14 @@ if pgrep -f "$marker" >/dev/null; then bad N5 "orphaned '$marker' survived the t
 d=$(case_dir N6)
 (cd "$d" && printf 'Reply with the single word pong.\n' | timeout 120 "$bin" >out 2>err); code=$?
 if [[ $code == 0 ]] && grep -qi pong "$d/out" && ! grep -q $'\x1b' "$d/out"; then ok "N6 piped REPL turn + clean EOF exit"; else bad N6 "exit=$code $(tail -c 200 "$d/out")"; fi
+# T8 — bash non-zero exit is not an error
+d=$(case_dir T8)
+run "$d" --prompt 'Call the bash tool exactly once with command "echo x; exit 3". Then reply done.'
+s=$(session_of "$d/err")
+if [[ -n $s ]] && jq -e -s 'any(.[]; .type=="tool_result" and .is_error==false and (.content|test("exit=3")))' "$s" >/dev/null \
+   && grep -qxE '    → exit=3 · [0-9]+ lines?' "$d/out"; then
+  ok "T8 bash exit=3 is not is_error; summary line"; else bad T8 "session=[$s] $(grep '→' "$d/out" | head -2 | tr '\n' '|')"; fi
+
 # T3 — first line is the status line (no banner)
 if head -1 "$d/out" | grep -qE '^.+ · coder · gpt-6-luna · 0/1M$'; then ok "T3 first line is the status line"; else bad T3 "first line: $(head -1 "$d/out")"; fi
 
@@ -144,6 +152,18 @@ if [[ $level == full ]]; then
   s=$(session_of "$d/err")
   if [[ -n $s ]] && jq -e -s 'any(.[]; .type=="tool_result" and .is_error==true) and (any(.[]; .type=="delegate_start") | not)' "$s" >/dev/null; then
     ok "T6 self-delegation rejected"; else bad T6 "session=[$s]"; fi
+
+  # T7 — task archive path and task_list markdown (SPECIFICATION.md → Tool semantics)
+  d=$(case_dir T7)
+  run "$d" --agent planner --prompt 'Call task_create with title "A" and items ["one","two"]. Then call task_create with title "B" and items ["three"]. Then call task_list once. Then reply done.'
+  s=$(session_of "$d/err")
+  if [[ -n $s ]]; then
+    sdir="${s%.jsonl}"
+    archived=$(find "$sdir/archive" -name 'tasks-*.json' 2>/dev/null | wc -l | tr -d ' ')
+    listing=$(jq -r -s '[.[] | select(.type=="tool_use" and .name=="task_list") | .call_id] as $ids | .[] | select(.type=="tool_result" and (.call_id as $c | $ids | index($c))) | .content' "$s")
+    if [[ $archived == 1 ]] && grep -qE '^- \[ \] t[0-9]+ three$' <<<"$listing"; then
+      ok "T7 task archive path + task_list markdown"; else bad T7 "archived=$archived listing=[$(head -c 120 <<<"$listing")]"; fi
+  else bad T7 "no session"; fi
 
   # D — read_history
   d=$(case_dir D)
