@@ -243,8 +243,8 @@ let run (args: ParsedArgs) (resolved: Resolved) : int =
             | Some ((Explorer | Planner) as sub) ->
                 let w = writer.Force()
                 w.Append (Log.DelegateStart(Ulid.create(), Time.nowIso(), kindStr caller, target, callId, brief))
-                // The brief is the sub-agent's user turn via delegate_start.
-                let outcome = try Ok (Loop.runAgent specs.[sub] (makeCtx sub) None ct) with ex -> Error ex
+                // runAgent logs the brief as the sub-agent's user message, right after delegate_start.
+                let outcome = try Ok (Loop.runAgent specs.[sub] (makeCtx sub) brief ct) with ex -> Error ex
                 let summary =
                     match outcome with
                     | Ok (text, _) -> text
@@ -273,7 +273,7 @@ let run (args: ParsedArgs) (resolved: Resolved) : int =
         Volatile.Write(&inFlight, Some cts)
         let outcome =
             try
-                let _, stop = Loop.runAgent specs.[active] (makeCtx active) (Some text) cts.Token
+                let _, stop = Loop.runAgent specs.[active] (makeCtx active) text cts.Token
                 Finished stop
             with
             | _ when cts.IsCancellationRequested -> Cancelled

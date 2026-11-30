@@ -55,17 +55,24 @@ let private agentOf = function
     | Log.SessionStart _ | Log.DelegateStart _ | Log.DelegateEnd _ -> None
 
 // The entries tagged with `agent`, minus everything inside a delegate that
-// `agent` itself started (rule 1). A `delegate_start` addressed to `agent` is
-// its user turn: the brief lives only there, so a sub-agent remembers earlier
-// delegations to it without a duplicate user message in the log. Untagged legacy tool results are kept here;
+// `agent` itself started (rule 1). A sub-agent's user turn is the user
+// `message` tagged with it that follows its `delegate_start`. Sessions written
+// before that message existed have only the `delegate_start`; for those (and
+// only when no such message follows) the `delegate_start` stands in as the
+// user turn, so old sessions still resume. Untagged legacy tool results are kept here;
 // pairing drops them unless their call belongs to this agent (rule 3).
 // Each kept entry comes with its index in the log (its JSONL line number).
 let private entriesFor (agent: string) (entries: Log.Entry[]) : (int * Log.Entry)[] =
     let callers = Stack<string>()
+    let briefMessageFollows i =
+        i + 1 < entries.Length
+        && (match entries.[i + 1] with
+            | Log.Message (_, _, Log.UserRole, a, _, _, _) -> a = agent
+            | _ -> false)
     [| for i, e in Array.indexed entries do
         match e with
         | Log.DelegateStart (_, _, from, toA, _, _) ->
-            if toA = agent && not (callers.Contains agent) then yield i, e
+            if toA = agent && not (callers.Contains agent) && not (briefMessageFollows i) then yield i, e
             callers.Push from
         | Log.DelegateEnd _ -> if callers.Count > 0 then callers.Pop() |> ignore
         | _ when callers.Contains agent -> ()
@@ -85,7 +92,7 @@ let private toTurns (entries: Log.Entry[]) : Wire.Turn[] =
         | Log.Message (_, _, Log.UserRole, _, content, _, _) -> Some (Wire.User content)
         | Log.Message (_, _, Log.AssistantRole, _, content, _, _) -> Some (Wire.Assistant content)
         | Log.ToolResult (_, _, callId, isError, content, _, _, _) -> Some (Wire.ToolOutput(callId, content, isError))
-        | Log.DelegateStart (_, _, _, _, _, brief) -> Some (Wire.User [| textBlock brief |])
+        | Log.DelegateStart (_, _, _, _, _, brief) -> Some (Wire.User [| textBlock brief |])   // legacy logs only
         | Log.Message (_, _, Log.SystemRole, _, _, _, _)
         | Log.SessionStart _ | Log.ToolUse _ | Log.DelegateEnd _ -> None)
 
@@ -395,10 +402,11 @@ let private runTool (spec: AgentSpec) (ctx: LoopCtx) (callId: string) (name: str
 let replay (entries: Log.Entry[]) =
     let calls = Dictionary<string, string * JsonElement>()
     let started = HashSet<string>()   // delegates that ran (not refused)
+    let mutable depth = 0             // inside a delegate: its user message is the brief, not a prompt
     for e in entries do
         match e with
         | Log.Message (_, _, Log.UserRole, _, content, _, _) ->
-            Term.line (Term.bold "> " + Wire.textOf content "")
+            if depth = 0 then Term.line (Term.bold "> " + Wire.textOf content "")
         | Log.Message (_, _, Log.AssistantRole, agent, content, _, stop) ->
             match Wire.textOf content "" with
             | "" -> ()
@@ -428,25 +436,27 @@ let replay (entries: Log.Entry[]) =
                 let summary = resultSummary name input r
                 resultLine (summary.StartsWith "error: ") summary
             | _ -> ()
-        | Log.DelegateStart (_, _, _, _, parentCallId, _) -> started.Add parentCallId |> ignore
-        | Log.SessionStart _ | Log.Message _ | Log.DelegateEnd _ -> ()
+        | Log.DelegateStart (_, _, _, _, parentCallId, _) ->
+            started.Add parentCallId |> ignore
+            depth <- depth + 1
+        | Log.DelegateEnd _ -> depth <- max 0 (depth - 1)
+        | Log.SessionStart _ | Log.Message _ -> ()
 
 // ---------------------------------------------------------------------------
 // The agent step
 
 // One agent loop for `spec`: stream, run every tool call in the reply
 // (whatever the stop_reason says), loop until a reply has no tool calls.
-// `prompt` is the user text to log first; None for a delegated sub-agent,
-// whose brief is already in the log as its `delegate_start`. Returns the
+// `prompt` is the user text to log first: the user's input, or, for a
+// delegated sub-agent, the brief (logged right after its `delegate_start`). Returns the
 // final assistant text and the provider's stop_reason, or "loop_cap" (50
 // round-trips; a delegated sub-agent gets its own 50). A provider error raises
 // ProviderError; a cancel logs what it interrupted, then raises
 // OperationCanceledException.
-let runAgent (spec: AgentSpec) (ctx: LoopCtx) (prompt: string option) (cancel: CancellationToken) : string * string =
+let runAgent (spec: AgentSpec) (ctx: LoopCtx) (prompt: string) (cancel: CancellationToken) : string * string =
     let agent = kindStr spec.Kind
     let append e = ctx.Writer.Append e
-    prompt |> Option.iter (fun text ->
-        append (Log.Message(Ulid.create(), Time.nowIso(), Log.UserRole, agent, [| textBlock text |], None, None)))
+    append (Log.Message(Ulid.create(), Time.nowIso(), Log.UserRole, agent, [| textBlock prompt |], None, None))
 
     let rec step round lastText =
         if round >= maxRoundTrips then
