@@ -13,15 +13,15 @@ fun promptTemplate(agent: AgentKind): String = when (agent) {
 fun toolsMarkdown(tools: List<Tool>): String =
     tools.joinToString("\n") { "- `${it.toolName}` — ${it.description}" }
 
-/** Render the agent's system prompt. `{{task}}` is "none" until the task tools land (step 8). */
-fun renderSystemPrompt(config: AgentConfig, cwd: String): String {
+/** Render the agent's system prompt. `task` is the active task list as markdown, or "none". */
+fun renderSystemPrompt(config: AgentConfig, cwd: String, task: String = "none"): String {
     val vars = mapOf(
         "pwd" to cwd,
-        "git_branch" to currentGitBranch(cwd).ifEmpty { "no git branch" },
+        "git_branch" to (currentGitBranch(cwd) ?: "no git branch"),
         "date" to LocalDate.now().toString(),
         "model" to config.model,
         "tools" to toolsMarkdown(Tool.forAgent(config.agent)),
-        "task" to "none",
+        "task" to task,
         "observations" to "",
     )
     return vars.entries.fold(promptTemplate(config.agent)) { acc, (k, v) -> acc.replace("{{$k}}", v) }

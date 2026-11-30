@@ -37,14 +37,76 @@ fun interface ToolOutput {
     fun chunk(text: String)
 }
 
-suspend fun runTool(name: String, args: JsonObject, cwd: Path, out: ToolOutput = ToolOutput {}): ToolResult {
-    val tool = Tool.byName(name) ?: return ToolResult("unknown tool: $name", isError = true)
+/**
+ * What a tool may touch: the calling agent, the session's working directory,
+ * the session log (null for `--tool-test`) and the way back into the agent
+ * loop for `delegate`.
+ */
+class ToolContext(
+    val agent: AgentKind,
+    val cwd: Path,
+    val log: SessionLog? = null,
+    val delegate: suspend (target: AgentKind, brief: String) -> ToolResult =
+        { _, _ -> ToolResult.error("delegate needs a session") },
+)
+
+suspend fun runTool(name: String, args: JsonObject, ctx: ToolContext, out: ToolOutput = ToolOutput {}): ToolResult {
+    val tool = Tool.byName(name) ?: return ToolResult.error("unknown tool: $name")
+    if (tool !in Tool.forAgent(ctx.agent)) return ToolResult.error("tool '$name' is not available to the ${ctx.agent.id} agent")
     return when (tool) {
-        Tool.Read -> runRead(args, cwd)
-        Tool.Write -> runWrite(args, cwd)
-        Tool.Bash -> runBash(args, cwd, out)
-        Tool.Grep -> runGrep(args, cwd)
+        Tool.Read -> runRead(args, ctx.cwd)
+        Tool.Write -> runWrite(args, ctx.cwd)
+        Tool.Bash -> runBash(args, ctx.cwd, out)
+        Tool.Grep -> runGrep(args, ctx.cwd)
+        Tool.ReadHistory -> ctx.log?.let { readHistory(it.indexed(), args) } ?: ToolResult.error("read_history needs a session")
+        Tool.TaskCreate, Tool.TaskUpdate, Tool.TaskList, Tool.TaskGetActive ->
+            ctx.log?.let { runTask(tool, args, TaskStore(it.id)) } ?: ToolResult.error("${tool.toolName} needs a session")
+        Tool.Delegate -> runDelegate(args, ctx)
     }
+}
+
+// ---------- delegate ----------
+
+/** Validate, then hand back to the agent loop. Self-delegation is an error result naming the agent. */
+private suspend fun runDelegate(args: JsonObject, ctx: ToolContext): ToolResult {
+    val name = args.str("agent") ?: return ToolResult.error("delegate: missing required arg 'agent'")
+    val brief = args.str("brief")?.takeIf { it.isNotBlank() } ?: return ToolResult.error("delegate: missing required arg 'brief'")
+    val target = AgentKind.parse(name)?.takeIf { it in DELEGATE_TARGETS }
+        ?: return ToolResult.error("delegate: unknown agent '$name' (expected ${DELEGATE_TARGETS.joinToString(" | ") { it.id }})")
+    if (target == ctx.agent) return ToolResult.error("delegate: the ${target.id} agent cannot delegate to itself")
+    return ctx.delegate(target, brief)
+}
+
+// ---------- task_* ----------
+
+private fun runTask(tool: Tool, args: JsonObject, store: TaskStore): ToolResult = when (tool) {
+    Tool.TaskCreate -> {
+        val title = args.str("title")
+        val items = (args["items"] as? kotlinx.serialization.json.JsonArray)
+            ?.mapNotNull { it.jsonPrimitive.contentOrNull?.takeIf(String::isNotBlank) }
+        when {
+            title.isNullOrBlank() -> ToolResult.error("task_create: missing required arg 'title'")
+            items.isNullOrEmpty() -> ToolResult.error("task_create: 'items' must be a non-empty array of strings")
+            else -> ToolResult(store.create(title, items).markdown(), summary = "ok")
+        }
+    }
+    Tool.TaskUpdate -> {
+        val id = args.str("id")
+        val status = args.str("status")?.let { s -> TaskStatus.parse(s) ?: return ToolResult.error(
+            "task_update: unknown status '$s' (expected ${TaskStatus.entries.joinToString(" | ") { it.id }})") }
+        val text = args.str("text")
+        when {
+            id == null -> ToolResult.error("task_update: missing required arg 'id'")
+            status == null && text == null -> ToolResult.error("task_update: give a status or a text")
+            else -> store.update(id) { it.copy(status = status ?: it.status, text = text ?: it.text) }.fold(
+                { ToolResult(it.markdown(), summary = "ok") },
+                { ToolResult.error("task_update: ${it.message}") },
+            )
+        }
+    }
+    Tool.TaskList -> ToolResult(store.active()?.markdown() ?: "no active task list", summary = "ok")
+    Tool.TaskGetActive -> ToolResult(store.active()?.let(TaskStore::json) ?: "no active task list", summary = "ok")
+    else -> ToolResult.error("not a task tool: ${tool.toolName}")
 }
 
 private fun JsonObject.str(k: String) = this[k]?.jsonPrimitive?.contentOrNull
@@ -62,10 +124,12 @@ private suspend fun runRead(args: JsonObject, cwd: Path): ToolResult = withConte
         val lines = full.split("\n")
         val start = offset.coerceAtMost(lines.size)
         val end = (start + limit).coerceAtMost(lines.size)
+        val shown = lines.subList(start, end)
         ToolResult(
-            content = lines.subList(start, end).joinToString("\n"),
+            content = shown.joinToString("\n"),
             truncated = start > 0 || end < lines.size,
             originalBytes = Files.size(p),
+            summary = "${shown.size - if (shown.lastOrNull() == "") 1 else 0} lines",
         )
     } catch (_: NoSuchFileException) {
         ToolResult("read: file not found: $path", isError = true)
@@ -84,7 +148,7 @@ private suspend fun runWrite(args: JsonObject, cwd: Path): ToolResult = withCont
         p.parent?.let { Files.createDirectories(it) }
         val bytes = content.toByteArray(StandardCharsets.UTF_8)
         Files.write(p, bytes)
-        ToolResult("""{"bytes_written":${bytes.size}}""", originalBytes = bytes.size.toLong())
+        ToolResult("""{"bytes_written":${bytes.size}}""", originalBytes = bytes.size.toLong(), summary = "${bytes.size} bytes")
     } catch (e: Exception) {
         ToolResult("write: ${e.message ?: e.javaClass.simpleName}", isError = true)
     }
@@ -114,6 +178,10 @@ private class Capture {
         }
         return text
     }
+
+    /** Lines of kept output (a final line without `\n` counts). */
+    @Synchronized
+    fun lineCount(): Int = lines + if (sb.isNotEmpty() && sb.last() != '\n') 1 else 0
 
     @Synchronized
     fun text(): String = sb.toString() + if (truncated) "\n[truncated at 100KB/2000 lines]" else ""
@@ -170,13 +238,14 @@ private suspend fun runBash(args: JsonObject, cwd: Path, out: ToolOutput): ToolR
         val exited = withTimeoutOrNull(timeoutS * 1000L) { process.onExit().await() }
         if (exited == null) {
             withContext(NonCancellable + Dispatchers.IO) { killTree(process); pumper.join(1000) }
-            return ToolResult(capture.withTrailer("killed after ${timeoutS}s timeout"), isError = true,
-                truncated = capture.truncated, originalBytes = capture.bytes)
+            val killed = "killed after ${timeoutS}s timeout"
+            return ToolResult(capture.withTrailer(killed), isError = true,
+                truncated = capture.truncated, originalBytes = capture.bytes, summary = killed)
         }
         withContext(Dispatchers.IO) { pumper.join(2000) }
         val exit = process.exitValue()
         return ToolResult(capture.withTrailer("exit=$exit"), isError = exit != 0,
-            truncated = capture.truncated, originalBytes = capture.bytes)
+            truncated = capture.truncated, originalBytes = capture.bytes, summary = "exit=$exit · ${capture.lineCount()} lines")
     } finally {
         // Cancellation (SIGINT) lands here with the process still running.
         if (process.isAlive) withContext(NonCancellable + Dispatchers.IO) { killTree(process) }
@@ -232,5 +301,7 @@ private fun search(cmd: List<String>, cwd: Path): ToolResult? {
     pump(process.inputStream, capture) {}.join()
     val exit = process.waitFor()
     val body = capture.text().ifEmpty { if (exit == 1) "no matches" else "" }
-    return ToolResult(body, isError = exit > 1, truncated = capture.truncated, originalBytes = capture.bytes)
+    val n = if (exit == 0) capture.lineCount() else 0
+    return ToolResult(body, isError = exit > 1, truncated = capture.truncated, originalBytes = capture.bytes,
+        summary = if (exit > 1) null else if (n == 0) "no matches" else "$n matches")
 }

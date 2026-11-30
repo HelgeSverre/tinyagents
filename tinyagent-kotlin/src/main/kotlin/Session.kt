@@ -40,7 +40,7 @@ sealed class Entry {
         override val id: String,
         override val ts: String,
         val cwd: String,
-        val gitBranch: String,
+        val gitBranch: String?,
         val agent: String,
         val model: String,
     ) : Entry()
@@ -118,7 +118,7 @@ fun encodeEntry(entry: Entry): String {
             is Entry.SessionStart -> {
                 head("session_start")
                 put("cwd", entry.cwd)
-                put("git_branch", entry.gitBranch)
+                put("git_branch", entry.gitBranch)   // JSON null outside a repo
                 put("agent", entry.agent)
                 put("model", entry.model)
             }
@@ -174,7 +174,7 @@ fun parseEntry(line: String): Entry? {
     val id = s("id")
     val ts = s("ts")
     return when (s("type")) {
-        "session_start" -> Entry.SessionStart(id, ts, s("cwd"), s("git_branch"), s("agent"), s("model"))
+        "session_start" -> Entry.SessionStart(id, ts, s("cwd"), o["git_branch"]?.jsonPrimitive?.contentOrNull, s("agent"), s("model"))
         "message" -> Entry.Message(
             id, ts, s("role"), s("agent"),
             content = (o["content"] as? JsonArray)?.toList().orEmpty(),
@@ -212,34 +212,54 @@ fun extractText(content: List<JsonElement>): String = content
 val homeDir: String = System.getenv("HOME")?.takeIf { it.isNotEmpty() } ?: System.getProperty("user.home")
 
 object SessionPaths {
-    val dir: Path = Paths.get(homeDir, ".tinyagent", "sessions")
+    val root: Path = Paths.get(homeDir, ".tinyagent")
+    val dir: Path = root.resolve("sessions")
 
-    /** Create the sessions directory with mode 0700 — sessions contain tool output. */
+    /** `~/.tinyagent/` and `~/.tinyagent/sessions/`, mode 0700 — sessions contain tool output. */
     fun ensure() {
-        Files.createDirectories(dir)
-        runCatching { Files.setPosixFilePermissions(dir, PosixFilePermissions.fromString("rwx------")) }
+        ensureDir(root)
+        ensureDir(dir)
+    }
+
+    fun ensureDir(d: Path) {
+        Files.createDirectories(d)
+        runCatching { Files.setPosixFilePermissions(d, PosixFilePermissions.fromString("rwx------")) }
+    }
+
+    /** Mode 0600 for session and task files. */
+    fun restrict(file: Path) {
+        runCatching { Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-------")) }
     }
 
     fun jsonl(id: String): Path = dir.resolve("$id.jsonl")
 }
 
-/** `git rev-parse --abbrev-ref HEAD` at `cwd`; empty string outside a repo. */
-fun currentGitBranch(cwd: String): String = runCatching {
+/** `git rev-parse --abbrev-ref HEAD` at `cwd`; null outside a repo. */
+fun currentGitBranch(cwd: String): String? = runCatching {
     val p = ProcessBuilder("git", "rev-parse", "--abbrev-ref", "HEAD")
         .directory(java.io.File(cwd))
         .redirectInput(ProcessBuilder.Redirect.from(java.io.File("/dev/null")))
         .redirectError(ProcessBuilder.Redirect.DISCARD)
         .start()
     val out = p.inputStream.bufferedReader().readText().trim()
-    if (p.waitFor() == 0) out else ""
-}.getOrDefault("")
+    out.takeIf { p.waitFor() == 0 && it.isNotEmpty() }
+}.getOrNull()
 
 // ---------- the log ----------
 
 /** Append-only writer. Every line is flushed so `tail -f` / `jq` see it at once. */
-class SessionLog private constructor(val id: String, val path: Path, val cwd: String) : AutoCloseable {
-    private val writer: BufferedWriter =
+class SessionLog private constructor(
+    val id: String,
+    val path: Path,
+    val cwd: String,
+    /** The agent the session runs for its whole life (from `session_start`). */
+    val agent: String,
+) : AutoCloseable {
+    private val writer: BufferedWriter = run {
+        val fresh = !Files.exists(path)
         Files.newBufferedWriter(path, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.APPEND)
+            .also { if (fresh) SessionPaths.restrict(path) }
+    }
 
     @Synchronized
     fun append(entry: Entry) {
@@ -250,24 +270,42 @@ class SessionLog private constructor(val id: String, val path: Path, val cwd: St
 
     fun entries(): List<Entry> = readAllEntries(path)
 
+    /** Every line with its index (= JSONL line number) and token estimate; unparseable lines keep their index. */
+    fun indexed(): List<IndexedEntry> = readIndexed(path)
+
     override fun close() = writer.close()
 
     companion object {
         fun start(cwd: String, config: AgentConfig): SessionLog {
             SessionPaths.ensure()
             val id = Ulid.generate()
-            return SessionLog(id, SessionPaths.jsonl(id), cwd).also {
+            return SessionLog(id, SessionPaths.jsonl(id), cwd, config.agent.id).also {
                 it.append(Entry.SessionStart(id, timestamp(), cwd, currentGitBranch(cwd), config.agent.id, config.model))
             }
         }
 
-        /** Reopen `<id>.jsonl`; `cwd` comes from its `session_start` line. */
-        fun resume(id: String): SessionLog {
+        /** The `session_start` line of `<id>.jsonl`. */
+        fun startOf(id: String): Entry.SessionStart {
             val path = SessionPaths.jsonl(id)
             if (!Files.isRegularFile(path)) throw ConfigError("no session to resume: $path")
-            val start = Files.newBufferedReader(path).use { r -> r.readLine()?.let(::parseEntry) } as? Entry.SessionStart
-            val cwd = start?.cwd?.takeIf { it.isNotEmpty() } ?: System.getProperty("user.dir")
-            return SessionLog(id, path, cwd)
+            return Files.newBufferedReader(path).use { r -> r.readLine()?.let(::parseEntry) } as? Entry.SessionStart
+                ?: throw ConfigError("not a session log (no session_start): $path")
+        }
+
+        /**
+         * Reopen `<id>.jsonl`. Tools run in the recorded `cwd` when it still
+         * exists (the JVM cannot chdir, so the cwd travels with the log);
+         * otherwise warn and stay in the current directory.
+         */
+        fun resume(id: String): SessionLog {
+            val start = startOf(id)
+            val here = System.getProperty("user.dir")
+            val cwd = when {
+                start.cwd.isEmpty() -> here
+                Files.isDirectory(Paths.get(start.cwd)) -> start.cwd
+                else -> here.also { System.err.println("warning: session cwd ${start.cwd} no longer exists; staying in $here") }
+            }
+            return SessionLog(id, SessionPaths.jsonl(id), cwd, start.agent)
         }
 
         /** `--resume` argument → session id. `last` is the most recently modified log. */
@@ -285,9 +323,21 @@ class SessionLog private constructor(val id: String, val path: Path, val cwd: St
     }
 }
 
-fun readAllEntries(path: Path): List<Entry> =
+fun readAllEntries(path: Path): List<Entry> = readIndexed(path).mapNotNull { it.entry }
+
+/** One JSONL line: its index, parsed entry (null if unparseable), raw text and token estimate. */
+class IndexedEntry(val index: Int, val entry: Entry?, val raw: String) {
+    /** SPEC §Safe buffer: `ceil(utf8_bytes(line) / 4)`. */
+    val tokens: Int get() = (raw.toByteArray(StandardCharsets.UTF_8).size + 3) / 4
+}
+
+fun readIndexed(path: Path): List<IndexedEntry> =
     if (!Files.exists(path)) emptyList()
-    else Files.readAllLines(path, StandardCharsets.UTF_8).mapNotNull(::parseEntry)
+    else Files.readAllLines(path, StandardCharsets.UTF_8).let { lines ->
+        // A trailing newline is not an entry; a blank line in the middle still holds its index.
+        val n = if (lines.lastOrNull()?.isEmpty() == true) lines.size - 1 else lines.size
+        List(n) { i -> IndexedEntry(i, parseEntry(lines[i]), lines[i]) }
+    }
 
 /** Context-window usage for the status line: the active agent's latest assistant usage. */
 fun contextUsed(entries: List<Entry>, agent: String): Int =

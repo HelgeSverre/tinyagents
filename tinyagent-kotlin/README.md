@@ -32,24 +32,26 @@ printf 'say hi\n' | build/install/tinyagent-kotlin/bin/tinyagent-kotlin
 
 | Flag                              | Purpose                                                                                                                                                             |
 | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| (none)                            | Interactive line REPL: status line, `> ` prompt, streamed reply, tool calls inline. Ctrl-D, `/exit` or Ctrl-C at the prompt exits; Ctrl-C during a turn cancels it. |
-| `--prompt "<text>"`               | One headless turn through the full agent loop. Reply and tool lines on stdout, `session: <path>` and `[usage]` on stderr. Exit 0 on `end_turn`, 1 otherwise, 2 on config errors. |
-| `--resume <id>` / `--resume last` | Reopen `~/.tinyagent/sessions/<ulid>.jsonl` (the working directory comes from its `session_start`). Alone: replay into the scrollback, then the REPL. With `--prompt`: append one turn. |
-| `--agent <kind>`                  | `explorer` / `planner` / `coder` (default). Picks the agent's provider, model, prompt and toolset.                                                                  |
+| (none)                            | Interactive line REPL: status line, `> ` prompt, streamed reply, tool calls inline. Commands `/help`, `/exit`, `/quit`. Ctrl-D, `/exit` or Ctrl-C at the prompt exits 0; Ctrl-C during a turn cancels it. |
+| `--prompt "<text>"`               | One headless turn through the full agent loop (tools, `delegate`, `read_history`). Reply and tool lines on stdout, `session: <path>` and `[usage]` on stderr. Exit 0 on `end_turn`, 1 otherwise (SIGINT included), 2 on config errors. |
+| `--resume <id>` / `--resume last` | Reopen `~/.tinyagent/sessions/<ulid>.jsonl` with the session's own agent. Tools run in its `session_start` cwd when that still exists (else a warning and the current directory). Alone: status line, replay, then the REPL. With `--prompt`: append one turn. |
+| `--agent <kind>`                  | `explorer` / `planner` / `coder` (default) for the whole session. With `--resume`, naming a different agent than the session's exits 2.                           |
 | `--debug-prompt "<text>"`         | One non-streaming request (coder system prompt + coder tools, 1024-token budget) to the coder's provider. Raw JSON to stderr, no session file. Exit 0 / 1 / 2.     |
-| `--tool-test <name> <json-args>`  | Debug aid: run one of `read`/`write`/`bash`/`grep` in the current directory and print the `ToolResult` as JSON. No provider, no session.                            |
+| `--tool-test <name> <json-args>`  | Debug aid: run one coder tool in the current directory and print the `ToolResult` as JSON. No provider, no session (so `read_history`, `task_*` and `delegate` report an error). |
 | `-h`, `--help`                    | Usage. Any other argument exits 2.                                                                                                                                  |
 
 ## Status
 
-Steps 1–6 done, on both wire formats. Steps 7–8 pending, except the provider half of step 7 (the `anthropic` wire format + per-agent resolution), which landed early with the 2026-11-30 spec change.
+Complete: steps 1–8 on both wire formats. `scripts/smoke.sh <bin> full` passes 23/23 (2026-11-30).
 
-- Step 1: plain line REPL (`Repl.kt`). One status line per turn (`~/dir · agent · model · used/budget`), `readLine()` for input, color only when stdout is a terminal and `NO_COLOR` is unset.
+- Step 1: plain line REPL (`Repl.kt`). One status line per turn (`~/dir · agent · model · used/budget`, `used` = the active agent's latest `in + out`), `readLine()` for input, color only when stdout is a terminal and `NO_COLOR` is unset.
 - Step 2: `Provider` is a sealed class with `Provider.OpenAi` (default, `POST {OPENAI_BASE_URL}/chat/completions`) and `Provider.Anthropic` (`POST {ANTHROPIC_BASE_URL}/v1/messages`). `--debug-prompt` sends the coder's rendered system prompt and tools.
 - Step 3: SSE over Ktor CIO, turned into a cold `Flow<Delta>`. OpenAI stops at `[DONE]`, Anthropic at `message_stop`, so usage is never lost. Cancelling the collecting Job closes the socket.
-- Step 4: append-only JSONL at `~/.tinyagent/sessions/<ulid>.jsonl` (directory mode 0700). Sealed `Entry` class; `message`, `tool_use` and `tool_result` all carry `agent`. No sidecar metadata: `--resume` reads `cwd` from `session_start` and the status line's usage from the last assistant message.
-- Step 5: `read`/`write`/`bash`/`grep` as `suspend` functions taking the session's working directory. `bash` runs `bash -c` with stdin `/dev/null`, merges stdout+stderr, streams output to the terminal, caps at 100 KB / 2000 lines, reports `exit=<n>`, and kills the process tree (SIGTERM, SIGKILL after 2 s) on timeout or cancel.
-- Step 6: `runTurn` rebuilds the request from the log on every round trip (`buildHistory`, applying the spec's repair rules), streams, logs the assistant message, runs every tool call it contained whatever the stop reason, and loops. 50 round trips per turn, then `loop_cap`.
+- Step 4: append-only JSONL at `~/.tinyagent/sessions/<ulid>.jsonl` (directories 0700, files 0600). Sealed `Entry` class; `message`, `tool_use` and `tool_result` all carry `agent`; `git_branch` is `null` outside a repo. No sidecar metadata.
+- Step 5: `read`/`write`/`bash`/`grep` as `suspend` functions taking the session's working directory. `bash` runs `bash -c` with stdin `/dev/null`, merges stdout+stderr, streams output, caps at 100 KB / 2000 lines, reports `exit=<n>`, and kills the process tree (SIGTERM, SIGKILL after 2 s) on timeout or cancel.
+- Step 6: `AgentRuntime.runAgent` rebuilds the request from the log on every round trip, streams, logs the assistant message, runs every tool call whatever the stop reason, and loops. 50 round trips per agent loop, then `loop_cap`.
+- Step 7: per-agent provider/model, one shared client per provider kind (`Providers`). `delegate` re-enters `runAgent` for the sub-agent in-process, so the coroutine stack is the agent stack; `delegate_start` / `delegate_end` carry the caller's `call_id`, and the span is closed in a `finally` even on cancel or sub-agent failure. Self-delegation and `coder` as a target are error results.
+- Step 8: the safe buffer (`History.kt`) keeps the agent's newest entries within 30% of `TINYAGENT_CONTEXT_WINDOW` (`ceil(utf8 bytes / 4)` per JSONL line, stops at the first entry that doesn't fit), then applies repair rules 0–4; a `# History` manifest after the system prompt names the dropped range. `read_history` renders `[index] ts type meta: <200-char preview>` lines or one raw entry. `task_*` keep one `tasks-<uuid>.json` per session (`Tasks.kt`, kotlinx.serialization data classes); `{{task}}` renders it as a markdown checklist.
 
 ## Env
 
@@ -63,7 +65,7 @@ All read from the environment (`just` loads the repo-root `.env`). An empty valu
 | `OPENAI_BASE_URL`                                   | `https://api.openai.com/v1` | One trailing `/` is stripped.                                                                 |
 | `ANTHROPIC_BASE_URL`                                | `https://api.anthropic.com` | One trailing `/` is stripped.                                                                 |
 | `OPENAI_REASONING_EFFORT`                           | `none`                      | Set to empty to omit the field (non-OpenAI servers).                                          |
-| `TINYAGENT_CONTEXT_WINDOW`                          | `1000000`                   | Status-line budget (and the safe buffer, once step 8 lands). Non-numeric exits 2.             |
+| `TINYAGENT_CONTEXT_WINDOW`                          | `1000000`                   | Status-line budget; the safe buffer is 30% of it. Non-numeric exits 2.                        |
 | `NO_COLOR`                                          | unset                       | Any non-empty value disables color.                                                           |
 | `TINYAGENT_DEBUG_REQUEST`                           | unset                       | Debug aid: print every request body (never headers) to stderr as `[request] <url> <json>`.    |
 
@@ -72,10 +74,17 @@ All read from the environment (`just` loads the repo-root `.env`). An empty valu
 ## Notable deviations from SPEC
 
 - No single native binary yet: GraalVM `nativeCompile` is not wired, so the artifact is the Gradle `installDist` launcher script plus jars, and `just install` is a no-op.
-- `~/.tinyagent/config.toml` is not read.
+- `~/.tinyagent/config.toml` is not read, so the safe-buffer ratio is fixed at 0.30.
 - The JVM cannot `setpgid`, so `bash` children share the agent's process group. Tree kills snapshot `ProcessHandle.descendants()` before signalling (the route the spec names for the JVM); a process that daemonizes out of the tree before the snapshot survives.
+- The JVM cannot `chdir` either: on `--resume` the session's cwd is passed to every tool instead of becoming the process cwd. Observable behaviour is the same.
 - Color needs a terminal on stdin as well as stdout: `System.console()` / `Console.isTerminal()` only report a terminal when both are one. This is stricter than the spec, never looser.
-- If the parent process started the agent with SIGINT ignored (a `cmd &` job of a non-interactive shell), HotSpot refuses the SIGINT handler: the REPL prints a warning and Ctrl-C cannot cancel a turn.
+- If the parent process started the agent with SIGINT ignored (a `cmd &` job of a non-interactive shell), HotSpot refuses the SIGINT handler: Ctrl-C cannot cancel a turn, and the REPL warns when it is on a terminal.
+
+Interpretations where the spec is open:
+
+- `read_history.offset` is an entry index (the manifest's numbering), not a count of skipped matches; `limit` caps the matches returned (1–200).
+- A replaced task list moves to `sessions/<ulid>/archive/` (the spec says `tasks/archive/` without a base).
+- A failing `bash` command shows `→ exit=<n> · <k> lines` rather than the generic `→ error: …`, which would print the first line of output and hide the exit code.
 
 ## Known traps
 

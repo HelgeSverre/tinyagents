@@ -19,6 +19,7 @@ _tbd_
 | 5    | 2216       | 54               |
 | 6    | 2883       | 54               |
 | 6 (2026-11-30 spec tightening) | 1901 | 76 |
+| 8 (2026-11-30, complete) | 2428 | 76 |
 
 ## Startup
 
@@ -519,3 +520,35 @@ Rep hand-written log: unanswered call, duplicate result, orphan result, delegate
 **Startup.** `printf '' | tinyagent-kotlin` (JVM, status line + EOF): ~110 ms.
 
 **LOC.** Kotlin sources 2883 → 1901 (−982): `Main.kt` 677 → 133, `Session.kt` 517 → 296, the TUI files (−231) deleted. `build.gradle.kts` 54 → 76 for the prompt generator.
+
+## 2026-11-30 — Steps 7 and 8: delegate, safe buffer, read_history, planner + tasks
+
+**Delegation is a recursive suspend call.** `AgentRuntime.runAgent(kind, text)` is the whole agent loop; the `delegate` tool gets a callback in its `ToolContext` that logs `delegate_start`, calls `runAgent(target, brief)`, and logs `delegate_end` in a `finally` under `NonCancellable`. The spec's "push the agent, run, pop" is just the coroutine stack. Cancellation needed nothing new: SIGINT cancels the turn Job, the explorer's `bash` kills its tree in its own `finally`, the explorer logs `[cancelled by user]`, the span closes, and the coder logs `[cancelled by user]` for its `delegate` call, in that order. Providers are opened lazily per kind (`Providers`, an `EnumMap`), so an explorer on Anthropic under an OpenAI coder shares nothing but the log.
+
+**The request is a pure function of the log.** `buildRequest(indexedLog, agent, budget)` filters to the agent's entries with a stack of open delegate spans (rule 1: inside a span only the span's target counts, so nested coder → planner → explorer works), walks back from the newest entry summing `ceil(bytes/4)` of the raw JSONL line, applies rule 0, then the old repair pass. `IndexedEntry` keeps the raw line, so token estimates and `read_history`'s `query` and `expand_index` use the bytes on disk, not a re-encoding. The system prompt is re-rendered every round trip, so a `task_create` mid-turn shows up in `{{task}}` on the next request.
+
+**Tasks.** `TaskFile` / `TaskItem` / `TaskStatus` are `@Serializable` data classes. This is the one place kotlinx.serialization's derived codecs pay off: the shape is fixed and has no tagged unions. The active list is the only `tasks-*.json` in `sessions/<ulid>/`, so no pointer file is needed. Saves go to a temp file and an atomic move.
+
+**Transcript audit.** Result lines were `  → <last line>` (two spaces, raw output) and failures `  ✗ …`. They are now the spec's four-space `→ <summary>`, built from a `summary` field each tool fills in (`exit=0 · 7 lines`, `2 bytes`, `3 matches`, `4 entries`, `ok`), with `error: <first line>` as the fallback. Also new: `/help` and `/quit`, `unknown command: …  (try /help)`, `--resume` with a different `--agent` → exit 2, a resumed session takes its own agent, status line first on replay, `git_branch: null`, session files 0600, and a SIGINT handler in `--prompt` mode (exit 1, tree killed). Before this change, Ctrl-C in `--prompt` hit the JVM default and left the `bash` child running.
+
+**Prompt nudge.** The first manifest said "call read_history to read any entry" even when nothing had been dropped, and gpt-6-luna started every planner turn with a pointless `read_history(0+20)`. The no-drop manifest now only states the range.
+
+**Smoke (`scripts/smoke.sh … full`, real OpenAI + Anthropic):** 23 passed, 0 failed on the first run.
+
+**Manual checks:**
+
+```
+planner  --agent planner --prompt "Plan adding a --version flag … 3 tasks using task_create"
+         exit 0; sessions/<ulid>/tasks-<uuid>.json with t1..t3 pending, files 0600 / dirs 0700
+         --resume last (no --agent → planner) "mark t1 in_progress, replace with a 2-item list"
+         old list moved to sessions/<ulid>/archive/, new list active; --resume last --agent coder → exit 2
+buffer   TINYAGENT_CONTEXT_WINDOW=3000 --resume last "first task list title? not in your context"
+         manifest "entries 0..19 are not in this conversation"; model called read_history(0+20) → correct title
+SIGINT   fifo REPL via perl wrapper; coder → explorer → bash -c 'sleep N & sleep N'; kill -INT
+         both sleeps gone, "→ cancelled" ×2, "[cancelled]", REPL alive, /exit → 0;
+         log: explorer tool_result [cancelled by user] → delegate_end → coder tool_result [cancelled by user]
+SIGINT   --prompt "run sleep N"; kill -INT → exit 1, sleep gone
+mixed    TINYAGENT_PROVIDER=anthropic (haiku) coder → explorer delegate, exit 0
+```
+
+**LOC.** Kotlin sources 1901 → 2428 (+527): new `History.kt` (182) and `Tasks.kt` (118); `Tool.kt` stayed at ~180 lines despite six more tools because the schemas now come from a small `Props` builder instead of hand-nested `putJsonObject` calls.
