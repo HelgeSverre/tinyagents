@@ -189,6 +189,10 @@ class Term:
         env.update(cfg["env"])
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
+            # A harness started as a background job inherits SIGINT/SIGQUIT as ignored;
+            # an interactive terminal session never has that, so reset them.
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            signal.signal(signal.SIGQUIT, signal.SIG_DFL)
             os.chdir(work)
             try:
                 os.execve(binary, [binary], env)
