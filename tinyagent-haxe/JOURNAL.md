@@ -562,3 +562,34 @@ Applied the SPEC changes since `0f07b62`.
 - **Manifest.** One line in the SPEC's wording. The safe buffer always keeps the agent's newest user message and everything after it; before, it only kept the newest entry.
 - **Transcript.** A refused delegate prints `    → error: <msg>` under its start line. The loop cap prints `error: stopped after 50 model round-trips`. Cancelled and errored delegate end lines and the 79 + `…` clip already matched.
 - **Smoke.** `scripts/smoke.sh bin/Main full`: 24 passed, 1 failed. T3 fails because of the script, not this binary. T8 was inserted between N6 and T3 and reassigns `$d`, so T3's `head -1 "$d/out"` reads T8's `--prompt` transcript, which has no status line. N6's actual first line, `…/N6 · coder · gpt-6-luna · 0/1M`, matches T3's regex. Every track will hit this until T3 moves back above T8 or saves N6's dir.
+
+## 2026-11-30 — Terminal UI contract: prompt line editor, cell-exact rendering
+
+The old REPL read the prompt in the kernel's cooked mode. Backspace over `ø` left half a character, arrows arrived as `^[[D`, and one escape sequence in the line broke the reads after it. The SPEC now requires a line editor and a transcript that matches `tests/tui/*.screen` cell for cell.
+
+**Shim.** `Posix.hx` gained `tcgetattr`/`tcsetattr` (save, raw, turn mode, restore), `ioctl(TIOCGWINSZ)` and a one-byte `read(2)` with an optional `poll(2)` timeout, all as inline C++. Saving the settings also registers `atexit` and a SIGTERM/SIGHUP handler. The handler restores termios, writes `ESC[?2004l` with `write(2)`, resets the disposition and re-raises, so the exit status still says "killed by signal". Checked in a pty: raw while editing; after SIGTERM and after SIGHUP, ICANON, ECHO, ISIG and ICRNL are back and bracketed paste is off.
+
+**Editor.** `LineEditor.hx` splits into `KeyReader` (bytes → `EditKey` enum: UTF-8 decoding that blocks for continuation bytes, CSI/SS3 parsing that consumes unknown sequences whole, 50 ms lone-ESC timeout, bracketed paste up to `ESC[201~`) and `LineEditor.read`, one `switch` over `EditKey` with guards (`case EndOfInput if (buf.length == 0)`, `case HistoryPrev if (histIndex > 0)`). The buffer is an `Array<Int>` of codepoints. The horizontal-scroll loop and the display-width table are transcribed from the SPEC. The width is re-read on every redraw.
+
+**Traps.**
+- hxcpp's `Sys.stdin()` is stdio-buffered, so it cannot be mixed with `poll`. The editor reads fd 0 with `read(2)` directly.
+- A blocking native call has to sit inside `hx::EnterGCFreeZone()`, or a GC started by another thread deadlocks against the main thread.
+- Ctrl-C during a stream kills curl too, because it shares the terminal's process group. The stream then ended cleanly before the 50 ms watcher noticed the flag, so the turn printed nothing and the *idle* handler exited the REPL. `Interrupt.get()` now takes the pending flag itself.
+- The cooked-mode kernel echoes `^C` at the cursor, which the golden for 13-cancel-stream does not show. The turn runs with the saved settings minus `ECHOCTL`; the SPEC adopted this in b1497bd.
+
+**Rendering.** Status line SGR 90 after every turn that reached the provider, and only then. Agent prefixes 1;36/1;33/1;35. The tool call line is yellow from `⊙`, the result line bright black (red for `→ error:`), all delegate lines magenta, with the indentation outside the span. `/help` prints the three bare command names. Token counts are rounded with float math on tenths (`floor((n*10 + unit/2) / unit)`), so 1150 → `1.2k` instead of the `1.1k` that `Math.round(1.15 * 10)` gave. Provider errors now go through `AgentRunResult.error` and are printed once by `Output.endTurn`. A sub-agent's provider error ends the caller's turn as a `DelegateOutcome.Failed` and is printed only in `∘ delegate → error: <message>`. Resume replays the earlier turns in the transcript format instead of the old dimmed `~` lines.
+
+**Delegate brief.** The brief is no longer logged as a second user message. `History.build` turns a `delegate_start` addressed to the agent into that agent's user turn, and skips an identical user message right after it in older logs.
+
+**Results.**
+
+| Check | Result |
+| --- | --- |
+| `scripts/tui-test bin/Main` (before b1497bd) | 13 passed, 2 failed (10, 13: harness color map, see below) |
+| `scripts/tui-test bin/Main` (after b1497bd) | 15 passed |
+| SIGTERM / SIGHUP while editing | terminal restored, `ESC[?2004l` written |
+| `scripts/smoke.sh bin/Main full` | 25 passed, 0 failed (real `openai` + `anthropic`) |
+
+**Harness problem.** pyte 0.8.2 names SGR 33 `brown`, not `yellow` (`FG_ANSI[33] == "brown"`). The harness's style map only has `("yellow", False)` → `y`, so the SPEC's `33` for the tool call line and `[cancelled]` always renders as `?`, and 10-tool-render and 13-cancel-stream fail on color for any SPEC-conforming track. Fixed in `scripts/tui-test` in b1497bd, which also counts only coder-tagged user messages; logging the brief only in `delegate_start` is kept anyway, since it avoids storing it twice.
+
+**LOC** (`wc -l src/*.hx`): 3082 → 3639. `LineEditor.hx` is new (~330), `Posix.hx` +80, `Main.hx` +90 (replay in transcript format, `loggedSummary`).

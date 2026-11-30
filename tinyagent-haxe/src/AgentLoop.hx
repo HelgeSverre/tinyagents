@@ -31,7 +31,6 @@ typedef AgentSink = {
     var onToolResult    : (name:String, result:ToolResult) -> Void;
     var onDelegateStart : (agent:String, brief:String) -> Void;
     var onDelegateEnd   : (result:ToolResult) -> Void;
-    var onError         : (msg:String) -> Void;
     var forAgent        : (agent:String) -> AgentSink;
 };
 
@@ -43,7 +42,15 @@ typedef AgentRunResult = {
     var tokensOut  : Int;
     var context    : Int;     // in + out of the last round-trip
     var finalText  : String;  // the last non-empty assistant text
+    var error      : Null<String>; // provider error still to print (stopReason "error")
 };
+
+// How a delegation ended for the caller: a tool result to continue with, or
+// a sub-agent failure (provider error) that ends the caller's turn as well.
+enum DelegateOutcome {
+    Returned(result:ToolResult);
+    Failed(result:ToolResult);
+}
 
 typedef ToolCall = { id:String, name:String, input:Dynamic };
 
@@ -69,7 +76,7 @@ class AgentLoop {
         var budget = Recall.budget();
         var result:AgentRunResult = {
             stopReason: "end_turn", turns: 0, toolCalls: 0,
-            tokensIn: 0, tokensOut: 0, context: 0, finalText: ""
+            tokensIn: 0, tokensOut: 0, context: 0, finalText: "", error: null
         };
 
         while (true) {
@@ -111,7 +118,7 @@ class AgentLoop {
                 },
                 onError: function(msg) {
                     errored = true;
-                    sink.onError(msg);
+                    result.error = msg;
                 }
             }, cancel, cancel.set);
             cancel.clear();
@@ -129,6 +136,7 @@ class AgentLoop {
             if (errored || stopReason == null) {
                 // A provider error never writes an assistant message.
                 result.stopReason = "error";
+                if (result.error == null) result.error = "stream ended without a stop reason";
                 break;
             }
             result.context = usage.inTok + usage.outTok;
@@ -144,14 +152,25 @@ class AgentLoop {
                 result.stopReason = stopReason;
                 break;
             }
+            var aborted = false;
             for (c in calls) {
+                if (aborted) break; // the unrun calls get synthetic results (History rule 2)
                 session.append({
                     type: "tool_use", id: Ulid.generate(), ts: Clock.nowIso(),
                     agent: agent, call_id: c.id, name: c.name, input: c.input
                 });
                 var tr:ToolResult;
                 if (c.name == "delegate") {
-                    tr = cancel.get() ? cancelled() : delegate(spec, session, sink, cancel, c);
+                    if (cancel.get()) tr = cancelled();
+                    else switch (delegate(spec, session, sink, cancel, c)) {
+                        case Returned(r): tr = r;
+                        case Failed(r):
+                            // A sub-agent's provider error ends this turn too;
+                            // the delegate line already printed it.
+                            tr = r;
+                            aborted = true;
+                            result.stopReason = "error";
+                    }
                 } else {
                     sink.onToolCall(c.name, c.input);
                     tr = cancel.get() ? cancelled() : execute(c);
@@ -165,6 +184,7 @@ class AgentLoop {
                     truncated: tr.truncated, original_bytes: tr.originalBytes
                 });
             }
+            if (aborted) break;
         }
         return result;
     }
@@ -173,7 +193,7 @@ class AgentLoop {
     // in-process on the same session (its entries tagged with its name,
     // bracketed by delegate_start / delegate_end), and hand its final text
     // back as the tool result.
-    static function delegate(caller:ModelSpec, session:SessionLog, sink:AgentSink, cancel:Cancel, c:ToolCall):ToolResult {
+    static function delegate(caller:ModelSpec, session:SessionLog, sink:AgentSink, cancel:Cancel, c:ToolCall):DelegateOutcome {
         var target:String = c.input != null && Std.isOfType(c.input.agent, String) ? c.input.agent : "";
         var brief:String = c.input != null && Std.isOfType(c.input.brief, String) ? c.input.brief : "";
         sink.onDelegateStart(target, brief);
@@ -185,32 +205,40 @@ class AgentLoop {
             // Transcript: the start line, then `    → error: <msg>`.
             var tr = fail(refusal);
             sink.onToolResult("delegate", tr);
-            return tr;
+            return Returned(tr);
         }
 
         session.append({
             type: "delegate_start", id: Ulid.generate(), ts: Clock.nowIso(),
             from: caller.agent, to: target, parent_call_id: c.id, brief: brief
         });
-        session.append(Entries.userMessage(target, brief));
-        var tr:ToolResult = try {
+        // The brief is the sub-agent's user turn: History.build reads it from
+        // this delegate_start entry (no separate user message is logged).
+        var outcome:DelegateOutcome = try {
             var r = run(Providers.resolve(target), session, sink.forAgent(target), cancel);
             switch (r.stopReason) {
-                case _ if (cancel.get()): cancelled();
+                case _ if (cancel.get()): Returned(cancelled());
                 case "end_turn":
-                    { content: r.finalText, isError: false, truncated: false, originalBytes: r.finalText.length };
+                    Returned({ content: r.finalText, isError: false, truncated: false, originalBytes: r.finalText.length });
+                case "error":
+                    Failed(fail(r.error != null ? r.error : 'the $target failed'));
+                case "loop_cap":
+                    Returned(fail('delegate: the $target stopped after $MAX_ROUND_TRIPS model round-trips'));
                 default:
-                    fail('delegate: the $target stopped with ${r.stopReason}' + (r.finalText != "" ? ": " + r.finalText : ""));
+                    Returned(fail('delegate: the $target stopped with ${r.stopReason}' + (r.finalText != "" ? ": " + r.finalText : "")));
             }
         } catch (e:Dynamic) {
-            fail('delegate: the $target failed: ' + Std.string(e));
+            Failed(fail('delegate: the $target failed: ' + Std.string(e)));
+        };
+        var tr = switch (outcome) {
+            case Returned(r) | Failed(r): r;
         };
         session.append({
             type: "delegate_end", id: Ulid.generate(), ts: Clock.nowIso(),
             from: caller.agent, to: target, parent_call_id: c.id, summary: tr.content
         });
         sink.onDelegateEnd(tr);
-        return tr;
+        return outcome;
     }
 
     static function assistant(agent:String, content:Array<Dynamic>, usage:Null<Usage>, stopReason:String):Dynamic {
@@ -282,6 +310,11 @@ class History {
                 delegateDepth = 1;
                 continue;
             }
+            // A delegation to this agent: its brief is this agent's user turn.
+            if (type == "delegate_start" && e.to == agent) {
+                mine.push(i);
+                continue;
+            }
             // Standalone tool_use entries are for jq and read_history; calls
             // come from the assistant message's content.
             if (type != "message" && type != "tool_result") continue;
@@ -298,7 +331,7 @@ class History {
         var k = mine.length;
         while (--k >= 0) {
             var e:Dynamic = log.entries[mine[k]];
-            if (e.type == "message" && e.role == "user") {
+            if ((e.type == "message" && e.role == "user") || e.type == "delegate_start") {
                 keep = k;
                 break;
             }
@@ -339,13 +372,24 @@ class History {
             lateText = [];
         }
 
+        var lastBrief:Null<String> = null;
         for (e in entries) {
             var type:String = e.type;
             var content:Array<Dynamic> = Std.isOfType(e.content, Array) ? e.content : [];
+            var brief = lastBrief;
+            lastBrief = null;
 
             switch (type) {
+                case "delegate_start":
+                    var text:String = e.brief != null ? Std.string(e.brief) : "";
+                    lastBrief = text;
+                    var texts:Array<Dynamic> = text != "" ? [{ type: "text", text: text }] : [];
+                    if (pending.length > 0) lateText = lateText.concat(texts) else push("user", texts);
                 case "message" if (e.role == "user"):
                     var texts = [for (b in content) if (b.type == "text" && b.text != null && b.text != "") b];
+                    // Sessions written before 2026-11-30 also logged the brief
+                    // as a user message right after delegate_start.
+                    if (brief != null && texts.length == 1 && texts[0].text == brief) continue;
                     if (pending.length > 0) lateText = lateText.concat(texts) else push("user", texts);
                 case "message" if (e.role == "assistant"):
                     closeTurn();

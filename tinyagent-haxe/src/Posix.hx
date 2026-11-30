@@ -25,8 +25,31 @@ import sys.thread.Thread;
 #include <fcntl.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <poll.h>
+#include <errno.h>
+#include <stdlib.h>
 static volatile sig_atomic_t ta_sigint_hit = 0;
 static void ta_on_sigint(int sig) { (void)sig; ta_sigint_hit = 1; }
+
+// Terminal state for the prompt line editor. `ta_term_changed` is set while
+// the termios of stdin differs from the saved settings (raw while editing, or the
+// turn mode); every exit path puts the saved settings back.
+static struct termios ta_term_saved;
+static volatile sig_atomic_t ta_term_saved_ok = 0;
+static volatile sig_atomic_t ta_term_changed = 0;
+static void ta_term_restore(void) {
+    if (!ta_term_saved_ok || !ta_term_changed) return;
+    tcsetattr(0, TCSANOW, &ta_term_saved);
+    ssize_t n = write(1, "\\033[?2004l", 8); (void)n;
+    ta_term_changed = 0;
+}
+static void ta_on_fatal(int sig) {
+    ta_term_restore();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
 ')
 class Posix {
     public static inline var TERM = 15; // not SIGTERM: <signal.h> macros
@@ -67,6 +90,69 @@ class Posix {
     // Exit without running static destructors — safe from a non-main thread.
     public static function quickExit(code:Int):Void {
         untyped __cpp__("::_exit({0})", code);
+    }
+
+    // ---- terminal (prompt line editor, SPEC §Terminal interaction) ----------
+
+    // Saves stdin's termios and arranges for it to come back on exit(),
+    // SIGTERM and SIGHUP. False when stdin is not a terminal.
+    public static function saveTerminal():Bool {
+        var ok:Int = untyped __cpp__("(tcgetattr(0, &ta_term_saved) == 0 ? 1 : 0)");
+        if (ok == 0) return false;
+        untyped __cpp__("ta_term_saved_ok = 1; atexit(ta_term_restore); struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = ta_on_fatal; sigemptyset(&sa.sa_mask); sigaction(SIGTERM, &sa, NULL); sigaction(SIGHUP, &sa, NULL)");
+        return true;
+    }
+
+    // Raw mode for the editor: no ICANON/ECHO/ISIG/IEXTEN, no IXON/ICRNL/
+    // BRKINT, OPOST kept, VMIN=1 VTIME=0. The caller writes ESC[?2004h.
+    public static function rawTerminal():Void {
+        untyped __cpp__("struct termios t = ta_term_saved; t.c_lflag &= ~(ICANON | ECHO | ISIG | IEXTEN); t.c_iflag &= ~(IXON | ICRNL | BRKINT); t.c_cc[VMIN] = 1; t.c_cc[VTIME] = 0; ta_term_changed = 1; tcsetattr(0, TCSANOW, &t)");
+    }
+
+    // Cooked mode for a turn: the saved settings minus ECHOCTL, so the
+    // kernel does not echo `^C` into the transcript when Ctrl-C cancels
+    // (the SPEC's `[cancelled]` is the only trace of it).
+    public static function turnTerminal():Void {
+        untyped __cpp__("struct termios t = ta_term_saved; t.c_lflag &= ~ECHOCTL; ta_term_changed = 1; tcsetattr(0, TCSANOW, &t)");
+    }
+
+    // The saved settings exactly, and bracketed paste off (on exit).
+    public static function restoreTerminal():Void {
+        untyped __cpp__("ta_term_restore()");
+    }
+
+    // Terminal width from TIOCGWINSZ on stdout; 80 when unknown.
+    public static function terminalColumns():Int {
+        var cols:Int = untyped __cpp__("({ struct winsize ws; (ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) ? (int)ws.ws_col : 80; })");
+        return cols;
+    }
+
+    // One byte from stdin with read(2), bypassing stdio buffering. With
+    // `timeoutMs` >= 0, waits at most that long: -2 on timeout. -1 at end of
+    // input or on error.
+    public static function readByte(timeoutMs:Int):Int {
+        var r:Int = 0;
+        untyped __cpp__("hx::EnterGCFreeZone();
+        {
+            int res = -1;
+            for (;;) {
+                if ({1} >= 0) {
+                    struct pollfd pfd; pfd.fd = 0; pfd.events = POLLIN; pfd.revents = 0;
+                    int pr = ::poll(&pfd, 1, {1});
+                    if (pr < 0 && errno == EINTR) continue;
+                    if (pr == 0) { res = -2; break; }
+                    if (pr < 0) { res = -1; break; }
+                }
+                unsigned char c;
+                ssize_t n = ::read(0, &c, 1);
+                if (n == 1) { res = c; break; }
+                if (n < 0 && errno == EINTR) continue;
+                res = -1; break;
+            }
+            {0} = res;
+        }
+        hx::ExitGCFreeZone()", r, timeoutMs);
+        return r;
     }
 
     // Wrapper-mode body: new process group, stdin = /dev/null, then become
@@ -112,6 +198,7 @@ class Interrupt {
 
     public function begin():Void {
         m.acquire();
+        Posix.takeSigint(); // a stale flag from before the turn
         busy = true;
         cancelled = false;
         m.release();
@@ -124,8 +211,12 @@ class Interrupt {
         m.release();
     }
 
+    // Also takes a pending SIGINT itself: curl shares the terminal's process
+    // group, so Ctrl-C kills it too and the stream can end before the
+    // watcher thread has polled the flag.
     public function get():Bool {
         m.acquire();
+        if (busy && Posix.takeSigint()) cancelled = true;
         var c = cancelled;
         m.release();
         return c;

@@ -1,5 +1,5 @@
-// tinyagent-haxe entry point: flag parsing, the headless modes, and the plain
-// line REPL (SPEC §Terminal interaction).
+// tinyagent-haxe entry point: flag parsing, the headless modes, and the REPL
+// (SPEC §Terminal interaction; the prompt line editor is LineEditor.hx).
 //
 // Everything runs on the main thread: read a line, run the agent turn,
 // stream to stdout. The only other threads are the SIGINT watcher
@@ -16,6 +16,7 @@ import Tool.ToolTest;
 import Tool.BashTool;
 import AgentLoop.AgentRunResult;
 import AgentLoop.AgentSink;
+import LineEditor.EditResult;
 import Provider.ModelSpec;
 import Provider.Providers;
 import Provider.MissingKey;
@@ -174,7 +175,7 @@ class Main {
         try {
             log.append(Entries.userMessage(spec.agent, prompt));
             var result = AgentLoop.run(spec, log, out.sink(spec.agent), Interrupt.shared);
-            out.endTurn(result.stopReason);
+            out.endTurn(result);
             return result;
         } catch (e:MissingKey) {
             out.error(e.variable + " not set");
@@ -187,9 +188,10 @@ class Main {
     }
 }
 
-// Writes a turn to stdout in the SPEC's transcript format. Color only when
-// stdout is a terminal and NO_COLOR is unset or empty; `--prompt` never
-// colors.
+// Writes a turn to stdout in the SPEC's transcript format (§Transcript
+// format, §Colors). Color only when stdout is a terminal and NO_COLOR is
+// unset or empty; `--prompt` never colors. Each styled item is one SGR span
+// closed before the line ends; leading indentation stays unstyled.
 class Output {
     var color:Bool;
     var midLine = false;
@@ -207,27 +209,32 @@ class Output {
     public function paint(code:String, s:String):String
         return color ? "\x1b[" + code + "m" + s + "\x1b[0m" : s;
 
+    public static function agentColor(agent:String):String
+        return switch (agent) {
+            case "planner": "1;33";
+            case "explorer": "1;35";
+            default: "1;36";
+        };
+
     // `[<agent>] ` opens each assistant text block.
     public function sink(agent:String):AgentSink {
         segmentStart = true;
         return {
             onText: function(t) {
-                if (segmentStart) write(paint("36", "[" + agent + "]") + " ");
+                if (segmentStart) write(paint(agentColor(agent), "[" + agent + "]") + " ");
                 segmentStart = false;
                 write(t);
                 midLine = !StringTools.endsWith(t, "\n");
             },
-            onToolCall: function(name, input) line(paint("2", "  ⊙ " + name + "(" + argSummary(name, input) + ")")),
-            onToolResult: function(_, tr) line(paint(tr.isError ? "31" : "2", "    → " + resultSummary(tr))),
-            onDelegateStart: function(to, brief) {
-                var b = StringTools.replace(StringTools.replace(brief, "\r", " "), "\n", " ");
-                line(paint("35", "  ∘ delegate(" + to + ", \"" + (b.length > 60 ? b.substr(0, 60) : b) + "\")"));
-            },
+            onToolCall: function(name, input) line(toolCallLine(name, input)),
+            onToolResult: function(_, tr) line(resultLine(resultSummary(tr))),
+            onDelegateStart: function(to, brief) line(delegateStartLine(to, brief)),
             onDelegateEnd: function(tr) {
-                line(tr.isError ? paint("31", "  ∘ delegate → " + resultSummary(tr))
-                    : paint("35", "  ∘ delegate → " + tr.content.length + " chars"));
+                var end = if (tr.content == AgentLoop.CANCELLED) "cancelled"
+                    else if (tr.isError) "error: " + firstLine(tr.content)
+                    else tr.content.length + " chars";
+                line("  " + paint("35", "∘ delegate → " + end));
             },
-            onError: function(msg) error(msg),
             forAgent: function(sub) {
                 var s = sink(sub);
                 segmentStart = true;
@@ -236,15 +243,30 @@ class Output {
         };
     }
 
-    // `error: <message>` in the transcript.
+    public function toolCallLine(name:String, input:Dynamic):String
+        return "  " + paint("33", "⊙ " + name + "(" + argSummary(name, input) + ")");
+
+    public function resultLine(summary:String):String
+        return "    " + paint(StringTools.startsWith(summary, "error:") ? "31" : "90", "→ " + summary);
+
+    public function delegateStartLine(to:String, brief:String):String {
+        var b = StringTools.replace(StringTools.replace(brief, "\r", " "), "\n", " ");
+        return "  " + paint("35", "∘ delegate(" + to + ", \"" + (b.length > 60 ? b.substr(0, 60) : b) + "\")");
+    }
+
+    // `error: <message>` in the transcript, on a fresh line.
     public function error(msg:String):Void {
         line(paint("31", "error: " + msg));
     }
 
-    public function endTurn(stopReason:String):Void {
+    public function endTurn(result:AgentRunResult):Void {
         newline();
-        if (stopReason == "cancelled") write(paint("33", "[cancelled]") + "\n");
-        else if (stopReason == "loop_cap") error("stopped after " + AgentLoop.MAX_ROUND_TRIPS + " model round-trips");
+        switch (result.stopReason) {
+            case "cancelled": write(paint("33", "[cancelled]") + "\n");
+            case "loop_cap": error("stopped after " + AgentLoop.MAX_ROUND_TRIPS + " model round-trips");
+            case "error" if (result.error != null): error(result.error);
+            default:
+        }
     }
 
     public function newline():Void {
@@ -253,7 +275,7 @@ class Output {
     }
 
     // A whole line, after any open text; the next text opens a new block.
-    function line(s:String):Void {
+    public function line(s:String):Void {
         newline();
         write(s + "\n");
         segmentStart = true;
@@ -290,9 +312,44 @@ class Output {
     public static function resultSummary(tr:ToolResult):String {
         if (tr.content == AgentLoop.CANCELLED) return "cancelled";
         if (tr.summary != null) return tr.summary;
-        if (tr.isError) return "error: " + clip(StringTools.trim(tr.content).split("\n")[0], 80);
+        if (tr.isError) return "error: " + firstLine(tr.content);
         return "ok";
     }
+
+    // The same summary rebuilt from a logged tool_result (resume replay),
+    // where the tool's own summary was not stored.
+    public static function loggedSummary(name:String, content:String, isError:Bool):String {
+        if (content == AgentLoop.CANCELLED) return "cancelled";
+        switch (name) {
+            case "bash":
+                var cut = content.lastIndexOf("\n", content.length - 2);
+                var trailer = StringTools.trim(content.substr(cut + 1));
+                var body = content.substr(0, cut + 1);
+                if (StringTools.startsWith(trailer, "exit=")) return trailer + " · " + lineCount(body) + " lines";
+                if (StringTools.startsWith(trailer, "killed after")) return trailer;
+            case _ if (isError):
+                return "error: " + firstLine(content);
+            case "read": return lineCount(content) + " lines";
+            case "write":
+                var n:Dynamic = try Json.parse(content).bytes_written catch (_:Dynamic) null;
+                if (n != null) return Std.string(n) + " bytes";
+            case "grep":
+                var k = lineCount(content);
+                return k == 0 ? "no matches" : k + " matches";
+            case "read_history": return lineCount(content) + " entries";
+            default:
+        }
+        return isError ? "error: " + firstLine(content) : "ok";
+    }
+
+    // `\n` count, plus one for a non-empty last line without one.
+    public static function lineCount(s:String):Int {
+        var n = s.split("\n").length - 1;
+        return s.length > 0 && !StringTools.endsWith(s, "\n") ? n + 1 : n;
+    }
+
+    static function firstLine(s:String):String
+        return clip(StringTools.trim(s).split("\n")[0], 80);
 
     // Newlines become spaces; longer than `n` → `n-1` chars and `…`.
     public static function clip(s:String, n:Int):String {
@@ -302,14 +359,11 @@ class Output {
 }
 
 // The interactive loop: status line, `> ` prompt, one line per turn.
-// Ctrl-D (EOF), `/exit` or `/quit` exits; SIGINT cancels a running turn, and
-// at the idle prompt exits like Ctrl-D.
+// With a terminal on both stdin and stdout the prompt is the LineEditor;
+// otherwise plain lines are read (pipes, the smoke test), and SIGINT at the
+// idle read exits 0. `/exit`, `/quit` or Ctrl-D (EOF) exits 0.
 class Repl {
-    static final COMMANDS = [
-        "/help   list these commands",
-        "/exit   exit (same as Ctrl-D)",
-        "/quit   exit (same as Ctrl-D)"
-    ];
+    static final COMMANDS = ["/help", "/exit", "/quit"];
 
     public static function run(spec:ModelSpec, resumeId:Null<String>):Int {
         var out = new Output(Output.colorWanted());
@@ -322,8 +376,12 @@ class Repl {
             };
             entries = log.entries();
         }
+        var used = SessionLog.lastContext(entries, spec.agent);
+        var status = () -> statusLine(spec, used);
+        var editor = LineEditor.available() ? new LineEditor(out.paint, status) : null;
+
         var cancel = Interrupt.shared;
-        cancel.trap(function() {
+        cancel.trap(editor != null ? function() {} : function() {
             Sys.stdout().writeString("\n");
             Sys.stdout().flush();
             Posix.quickExit(0);
@@ -331,25 +389,16 @@ class Repl {
 
         // The status line is always the first line printed; a resumed
         // session's replay follows it.
-        var used = SessionLog.lastContext(entries, spec.agent);
-        var showStatus = true;
-        if (entries.length > 0) {
-            Sys.stdout().writeString(out.paint("2", statusLine(spec, used)) + "\n");
-            replay(out, entries);
-            showStatus = false;
-        }
+        Sys.stdout().writeString(out.paint("90", status()) + "\n");
+        replay(out, entries, spec.agent);
         var keysChecked = false;
-        var stdin = Sys.stdin();
+        var code = 0;
         while (true) {
-            if (showStatus) Sys.stdout().writeString(out.paint("2", statusLine(spec, used)) + "\n");
-            showStatus = true;
-            Sys.stdout().writeString(out.paint("1", ">") + " ");
-            Sys.stdout().flush();
-            var line = try stdin.readLine() catch (_:Eof) null;
-            if (line == null) {
-                Sys.stdout().writeString("\n");
-                break;
-            }
+            var line = editor != null ? switch (editor.read()) {
+                case Line(text): text;
+                case Eof: null;
+            } : plainLine(out);
+            if (line == null) break;
             line = StringTools.trim(line);
             if (line == "") continue;
             if (StringTools.startsWith(line, "/")) {
@@ -358,27 +407,47 @@ class Repl {
                     case "/help": Sys.stdout().writeString(COMMANDS.join("\n") + "\n");
                     default: Sys.stdout().writeString("unknown command: " + line + "  (try /help)\n");
                 }
+                Sys.stdout().flush();
                 continue;
             }
 
             // First submit: keys before anything is written.
             if (!keysChecked) {
-                try Providers.checkKeys() catch (e:MissingKey) return Main.missingKey(e);
+                try Providers.checkKeys() catch (e:MissingKey) {
+                    code = Main.missingKey(e);
+                    break;
+                }
                 keysChecked = true;
             }
             if (log == null) {
                 log = try Main.openSession(spec, null) catch (e:Dynamic) {
                     Sys.stderr().writeString("tinyagent-haxe: session log: " + Std.string(e) + "\n");
-                    return 1;
+                    code = 1;
+                    break;
                 };
             }
             cancel.begin();
             Main.runTurn(spec, log, line, out);
             cancel.end();
             used = SessionLog.lastContext(log.entries(), spec.agent);
+            Sys.stdout().writeString(out.paint("90", status()) + "\n");
         }
+        Sys.stdout().flush();
+        Posix.restoreTerminal();
         if (log != null) log.close();
-        return 0;
+        return code;
+    }
+
+    // Without a terminal: `> `, then a cooked line; null at EOF.
+    static function plainLine(out:Output):Null<String> {
+        Sys.stdout().writeString(out.paint("1", "> "));
+        Sys.stdout().flush();
+        var line = try Sys.stdin().readLine() catch (_:Eof) null;
+        if (line == null) {
+            Sys.stdout().writeString("\n");
+            Sys.stdout().flush();
+        }
+        return line;
     }
 
     // `~/code/foo · coder · gpt-6-luna · 12.3k/1M`
@@ -389,28 +458,51 @@ class Repl {
         return dir + " · " + spec.agent + " · " + spec.model + " · " + tokens(used) + "/" + tokens(Providers.contextWindow());
     }
 
-    static function tokens(n:Int):String {
-        inline function short(v:Float, unit:String) {
-            var s = Std.string(Math.round(v * 10) / 10);
-            return (StringTools.endsWith(s, ".0") ? s.substr(0, s.length - 2) : s) + unit;
+    // `0`, `999`, `1k`, `1.2k`, `12.3k`, `1M`, `1.5M` (round half up).
+    public static function tokens(n:Int):String {
+        inline function short(unit:Float, suffix:String):String {
+            var tenths = Math.ffloor((n * 10.0 + unit / 2) / unit);
+            var whole = Math.ffloor(tenths / 10);
+            var frac = Std.int(tenths - whole * 10);
+            return Std.string(Std.int(whole)) + (frac == 0 ? "" : "." + frac) + suffix;
         }
-        return n >= 1000000 ? short(n / 1000000, "M") : n >= 1000 ? short(n / 1000, "k") : Std.string(n);
+        return n >= 1000000 ? short(1000000, "M") : n >= 1000 ? short(1000, "k") : Std.string(n);
     }
 
-    // Prior turns into scrollback, prefixed `~`.
-    static function replay(out:Output, entries:Array<Dynamic>):Void {
+    // Prior turns of a resumed session, in the transcript format. Entries
+    // inside a delegate span keep the sub-agent's own prefix.
+    static function replay(out:Output, entries:Array<Dynamic>, agent:String):Void {
+        var calls = new Map<String, String>(); // call_id → tool name
+        var midText = false;
+        inline function emit(s:String) {
+            if (midText) Sys.stdout().writeString("\n");
+            midText = false;
+            Sys.stdout().writeString(s + "\n");
+        }
         for (e in entries) {
             switch ((e.type : String)) {
                 case "message":
                     var blocks:Array<Dynamic> = Std.isOfType(e.content, Array) ? e.content : [];
                     var text = [for (b in blocks) if (b.type == "text" && b.text != null) (b.text : String)].join("");
                     if (text == "") continue;
-                    var who = e.role == "user" ? ">" : "[" + e.agent + "]";
-                    Sys.stdout().writeString(out.paint("2", "~ " + who + " " + text) + "\n");
+                    if (e.role == "user") {
+                        if (e.agent == null || e.agent == agent) emit(out.paint("1", "> ") + text);
+                    } else {
+                        var who:String = e.agent != null ? e.agent : agent;
+                        emit(out.paint(Output.agentColor(who), "[" + who + "]") + " " + (StringTools.endsWith(text, "\n") ? text.substr(0, text.length - 1) : text));
+                    }
                 case "tool_use":
-                    Sys.stdout().writeString(out.paint("2", "~   ⊙ " + e.name + "(" + Output.argSummary(e.name, e.input) + ")") + "\n");
+                    calls.set(e.call_id, e.name);
+                    if (e.name != "delegate") emit(out.toolCallLine(e.name, e.input));
+                case "tool_result":
+                    var name = calls.get(e.call_id);
+                    if (name != null && name != "delegate")
+                        emit(out.resultLine(Output.loggedSummary(name, Std.string(e.content), e.is_error == true)));
                 case "delegate_start":
-                    Sys.stdout().writeString(out.paint("2", "~   ∘ delegate(" + e.to + ", \"" + Output.clip(e.brief, 60) + "\")") + "\n");
+                    emit(out.delegateStartLine(e.to, e.brief != null ? e.brief : ""));
+                case "delegate_end":
+                    var summary:String = e.summary != null ? Std.string(e.summary) : "";
+                    emit("  " + out.paint("35", "∘ delegate → " + (summary == AgentLoop.CANCELLED ? "cancelled" : summary.length + " chars")));
                 default:
             }
         }
