@@ -21,7 +21,7 @@ type Mode =
 
 type ParsedArgs = {
     Mode: Mode
-    Agent: AgentKind
+    Agent: AgentKind option             // --agent; startup-only
     Resume: string option               // Some "last" | Some id
     ContextWindow: int option           // overrides TINYAGENT_CONTEXT_WINDOW
 }
@@ -30,13 +30,18 @@ let usage = """usage: tinyagent-fsharp [--agent explorer|planner|coder] [--resum
                         [--prompt <text>] [--debug-prompt <text>] [--context-window <n>]
 
   (no flags)            interactive REPL in the coder agent
+  --agent <kind>        the session's agent (fixed for the session's life)
   --prompt <text>       run one headless turn, print `session: <path>` to stderr
-  --resume <id|last>    continue a session (interactive, or with --prompt)
+  --resume <id|last>    continue a session with its own agent (interactive, or with --prompt)
   --debug-prompt <text> one non-streaming request to the coder's model, raw JSON on stderr
-  --context-window <n>  override TINYAGENT_CONTEXT_WINDOW
+  --context-window <n>  override TINYAGENT_CONTEXT_WINDOW (track extra)
 
-REPL commands: /coder /planner /explorer switch agent; /exit (or Ctrl-D) quits.
+REPL commands: /help; /exit, /quit (or Ctrl-D) quit.
 Ctrl-C cancels a running request or tool; at the idle prompt it exits."""
+
+let commandHelp = """/help   list commands
+/exit   exit (same as Ctrl-D)
+/quit   exit (same as Ctrl-D)"""
 
 let parseArgs (argv: string[]) : Result<ParsedArgs, string> =
     let rec go (p: ParsedArgs) args =
@@ -45,7 +50,7 @@ let parseArgs (argv: string[]) : Result<ParsedArgs, string> =
         | ("--help" | "-h") :: _ -> Ok { p with Mode = Help }
         | "--agent" :: k :: rest ->
             match kindOfStr k with
-            | Some kind -> go { p with Agent = kind } rest
+            | Some kind -> go { p with Agent = Some kind } rest
             | None -> Error (sprintf "--agent %s: expected explorer, planner or coder" k)
         | "--resume" :: id :: rest -> go { p with Resume = Some id } rest
         | "--prompt" :: text :: rest -> go { p with Mode = Headless text } rest
@@ -57,7 +62,7 @@ let parseArgs (argv: string[]) : Result<ParsedArgs, string> =
         | [ ("--agent" | "--resume" | "--prompt" | "--debug-prompt" | "--context-window") as flag ] ->
             Error (sprintf "%s: missing value" flag)
         | other :: _ -> Error (sprintf "unknown argument: %s (try --help)" other)
-    go { Mode = Interactive; Agent = Coder; Resume = None; ContextWindow = None } (List.ofArray argv)
+    go { Mode = Interactive; Agent = None; Resume = None; ContextWindow = None } (List.ofArray argv)
 
 // Provider + model for every agent, resolved once at startup.
 type Resolved = AgentKind -> Wire.Format * string
@@ -113,48 +118,43 @@ let runDebugPrompt (resolved: Resolved) (prompt: string) : int =
 // ---------------------------------------------------------------------------
 // Sessions
 
-type Session = { Id: string; Path: string; Cwd: string; IsResume: bool }
+type Session = { Id: string; Path: string; Cwd: string; Agent: AgentKind; IsResume: bool }
 
-// A new session, or the one named by --resume. `cwd` of a resumed session
-// comes from its session_start line; the .jsonl is all there is.
+// A new session, or the one named by --resume. A resumed session keeps its
+// own agent (from session_start; --agent naming another one is a usage
+// error) and chdirs into its recorded cwd when that still exists.
 let openSession (args: ParsedArgs) : Result<Session, string> =
     let resume id =
         let path = Paths.sessionJsonl id
         if not (File.Exists path) then Error (sprintf "--resume %s: no such session (%s)" id path)
         else
-            let cwd =
+            let recordedCwd, agent =
                 Log.readAll path
-                |> Array.tryPick (function Log.SessionStart (_, _, cwd, _, _) -> Some cwd | _ -> None)
-                |> Option.filter Directory.Exists
-                |> Option.defaultValue Environment.CurrentDirectory
-            Directory.SetCurrentDirectory cwd
-            Ok { Id = id; Path = path; Cwd = cwd; IsResume = true }
+                |> Array.tryPick (function Log.SessionStart (_, _, cwd, _, agent, _) -> Some (cwd, agent) | _ -> None)
+                |> Option.defaultValue ("", "coder")
+            let agent = kindOfStr agent |> Option.defaultValue Coder
+            match args.Agent with
+            | Some requested when requested <> agent ->
+                Error (sprintf "--agent %s: session %s runs the %s agent (agents are fixed per session)" (kindStr requested) id (kindStr agent))
+            | _ ->
+                let cwd =
+                    if recordedCwd <> "" && Directory.Exists recordedCwd then
+                        Directory.SetCurrentDirectory recordedCwd
+                        recordedCwd
+                    else
+                        Term.err (sprintf "tinyagent: warning: session cwd %s no longer exists; staying in %s" recordedCwd Environment.CurrentDirectory)
+                        Environment.CurrentDirectory
+                Ok { Id = id; Path = path; Cwd = cwd; Agent = agent; IsResume = true }
     match args.Resume with
     | None ->
         let id = Ulid.create ()
-        Ok { Id = id; Path = Paths.sessionJsonl id; Cwd = Environment.CurrentDirectory; IsResume = false }
+        Ok { Id = id; Path = Paths.sessionJsonl id; Cwd = Environment.CurrentDirectory
+             Agent = defaultArg args.Agent Coder; IsResume = false }
     | Some "last" ->
         match Log.findLastSessionId () with
         | Some id -> resume id
         | None -> Error "--resume last: no sessions yet"
     | Some id -> resume id
-
-let private replay (entries: Log.Entry[]) =
-    let texts (content: Log.ContentBlock[]) = Wire.textOf content ""
-    for e in entries do
-        match e with
-        | Log.SessionStart (_, ts, cwd, agent, model) ->
-            Term.line (Term.dim (sprintf "[session %s · %s · %s · %s]" ts (Paths.homeShorten cwd) agent model))
-        | Log.Message (_, _, Log.UserRole, agent, content, _, _) ->
-            Term.line (Term.bold (sprintf "> [%s] " agent) + texts content)
-        | Log.Message (_, _, Log.AssistantRole, agent, content, _, _) ->
-            match texts content with
-            | "" -> ()
-            | t -> Term.line (Term.cyan (sprintf "[%s] " agent) + t)
-        | Log.ToolUse (_, _, _, name, _, _) -> Term.line (Term.grey (sprintf "  ⊙ %s" name))
-        | Log.DelegateStart (_, _, from, to', _, _) -> Term.line (Term.grey (sprintf "  ∘ %s → %s" from to'))
-        | Log.Message (_, _, Log.SystemRole, _, _, _, _)
-        | Log.ToolResult _ | Log.DelegateEnd _ -> ()
 
 // ---------------------------------------------------------------------------
 // SIGINT: cancels the in-flight turn; at the idle prompt it exits like Ctrl-D.
@@ -180,12 +180,6 @@ let exitCode = function
     | Finished "end_turn" -> 0
     | Finished _ | Cancelled | Failed _ -> 1
 
-let rec private isCancel (ex: exn) =
-    match ex with
-    | :? OperationCanceledException -> true
-    | :? AggregateException as a -> a.InnerExceptions |> Seq.exists isCancel
-    | _ -> false
-
 // ---------------------------------------------------------------------------
 // The session driver: interactive REPL or one headless turn.
 
@@ -210,7 +204,7 @@ let run (args: ParsedArgs) (resolved: Resolved) : int =
             Explorer, buildExplorer (resolved Explorer) session.Id
         ]
     let ctxWindow = args.ContextWindow |> Option.defaultWith Loop.contextWindowFromEnv
-    let mutable active = args.Agent
+    let active = session.Agent
     let mutable used = 0
 
     // The file is created on the first turn, after the key check.
@@ -218,7 +212,7 @@ let run (args: ParsedArgs) (resolved: Resolved) : int =
         lazy (
             let w = new Log.Writer(session.Path)
             if not session.IsResume then
-                w.Append (Log.SessionStart(Ulid.create(), Time.nowIso(), session.Cwd, kindStr active, specs.[active].Model))
+                w.Append (Log.SessionStart(Ulid.create(), Time.nowIso(), session.Cwd, Git.currentBranch session.Cwd, kindStr active, specs.[active].Model))
             w)
 
     // Context usage of `kind`'s latest reply, from the log.
@@ -230,31 +224,28 @@ let run (args: ParsedArgs) (resolved: Resolved) : int =
         |> Array.tryLast
         |> Option.defaultValue 0
 
-    let switchTo kind =
-        active <- kind
-        used <- lastUsage kind
-
     let rec runDelegate (caller: AgentKind) (callId: string) (input: Text.Json.JsonElement) (ct: CancellationToken) : ToolResult =
         match Delegate.parse input with
         | Error msg -> fail msg
         | Ok (target, brief) ->
             match kindOfStr target with
-            | Some ((Explorer | Planner) as sub) when sub <> caller ->
+            | Some sub when sub = caller -> fail (sprintf "delegate: %s cannot delegate to itself" target)
+            | Some ((Explorer | Planner) as sub) ->
                 let w = writer.Force()
                 w.Append (Log.DelegateStart(Ulid.create(), Time.nowIso(), kindStr caller, target, callId, brief))
                 let outcome = try Ok (Loop.runAgent specs.[sub] (makeCtx sub) brief ct) with ex -> Error ex
                 let summary =
                     match outcome with
                     | Ok (text, _) -> text
-                    | Error ex when isCancel ex -> "(cancelled)"
+                    | Error ex when Loop.isCancel ex -> "(cancelled)"
                     | Error ex -> sprintf "(failed: %s)" ex.Message
                 w.Append (Log.DelegateEnd(Ulid.create(), Time.nowIso(), kindStr caller, target, callId, summary))
                 match outcome with
                 | Ok (text, "end_turn") -> ok text
                 | Ok (text, stop) -> fail (sprintf "%s ended with stop_reason %s: %s" target stop text)
-                | Error ex when isCancel ex -> raise ex
+                | Error ex when Loop.isCancel ex -> raise ex
                 | Error ex -> fail (sprintf "delegate error: %s" ex.Message)
-            | _ -> fail (sprintf "delegate: agent must be explorer or planner, and not the caller (%s)" (kindStr caller))
+            | _ -> fail (sprintf "delegate: unknown agent %s (expected explorer or planner)" target)
     and makeCtx (kind: AgentKind) : Loop.LoopCtx =
         { SessionId = session.Id
           Cwd = session.Cwd
@@ -272,13 +263,13 @@ let run (args: ParsedArgs) (resolved: Resolved) : int =
                 Finished stop
             with
             | _ when cts.IsCancellationRequested -> Cancelled
-            | ex when isCancel ex -> Cancelled
+            | ex when Loop.isCancel ex -> Cancelled
             | ex -> Failed ex.Message
         Volatile.Write(&inFlight, None)
         match outcome with
         | Finished _ -> ()
         | Cancelled -> Term.line (Term.yellow "[cancelled]")
-        | Failed msg -> Term.line (Term.red (sprintf "[error] %s" msg))
+        | Failed msg -> Term.line (Term.red ("error: " + msg))
         outcome
 
     let code =
@@ -288,11 +279,8 @@ let run (args: ParsedArgs) (resolved: Resolved) : int =
             Term.err (sprintf "session: %s" session.Path)
             exitCode (runTurn prompt)
         | Interactive | Help | DebugPrompt _ ->
-            Term.line (Term.dim (sprintf "tinyagent-fsharp · session %s (%s)" session.Id (if session.IsResume then "resumed" else "new")))
-            if session.IsResume then
-                let entries = Log.readAll session.Path
-                replay entries
-                used <- lastUsage active
+            // The status line is the first thing printed: no banner, no replay.
+            if session.IsResume then used <- lastUsage active
             let rec loop () =
                 Term.line (Term.dim (Term.statusLine (Paths.homeShorten session.Cwd) (kindStr active) specs.[active].Model used ctxWindow))
                 Term.write (Term.bold "> ")
@@ -301,22 +289,23 @@ let run (args: ParsedArgs) (resolved: Resolved) : int =
                     Term.newline ()
                     0
                 | Some line ->
-                    match line.Trim() with
-                    | "" -> loop ()
+                    // Commands match exactly; nothing starting with `/` reaches the model.
+                    match line with
                     | "/exit" | "/quit" -> 0
-                    | "/coder" -> switchTo Coder; loop ()
-                    | "/planner" -> switchTo Planner; loop ()
-                    | "/explorer" -> switchTo Explorer; loop ()
-                    | cmd when cmd.StartsWith "/" ->
-                        Term.line (Term.yellow (sprintf "unknown command: %s" cmd))
+                    | "/help" ->
+                        Term.line commandHelp
                         loop ()
+                    | cmd when cmd.StartsWith "/" ->
+                        Term.line (sprintf "unknown command: %s  (try /help)" cmd)
+                        loop ()
+                    | _ when String.IsNullOrWhiteSpace line -> loop ()
                     | text ->
                         match missingKey resolved with
                         | Some var ->
                             Term.err (notSet var)   // before the user message is appended
                             2
                         | None ->
-                            runTurn text |> ignore
+                            runTurn (text.Trim()) |> ignore
                             loop ()
             loop ()
 

@@ -75,14 +75,27 @@ module Paths =
     let sessionsDir =
         Path.Combine(tinyagentDir, "sessions")
 
-    // Sessions hold tool output: owner-only (0700).
-    let ensureSessionsDir () =
-        let ownerOnly = UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
-        if OperatingSystem.IsWindows() then Directory.CreateDirectory sessionsDir |> ignore
+    let private ownerOnly = UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+    let ownerReadWrite = UnixFileMode.UserRead ||| UnixFileMode.UserWrite
+
+    // Sessions hold tool output: ~/.tinyagent and everything under it owner-only.
+    let ensureOwnerDir (dir: string) =
+        if OperatingSystem.IsWindows() then Directory.CreateDirectory dir |> ignore
         else
-            Directory.CreateDirectory(tinyagentDir, ownerOnly) |> ignore
-            Directory.CreateDirectory(sessionsDir, ownerOnly) |> ignore
-            File.SetUnixFileMode(sessionsDir, ownerOnly)
+            Directory.CreateDirectory(dir, ownerOnly) |> ignore
+            File.SetUnixFileMode(dir, ownerOnly)
+
+    let ensureSessionsDir () =
+        ensureOwnerDir tinyagentDir
+        ensureOwnerDir sessionsDir
+
+    // Write a whole file with mode 0600 (on create and on overwrite).
+    let writeOwnerFile (path: string) (text: string) =
+        let opts = FileStreamOptions(Mode = FileMode.Create, Access = FileAccess.Write)
+        if not (OperatingSystem.IsWindows()) then opts.UnixCreateMode <- Nullable ownerReadWrite
+        use fs = new FileStream(path, opts)
+        use w = new StreamWriter(fs, UTF8Encoding(false))
+        w.Write text
 
     let sessionJsonl (id: string) =
         Path.Combine(sessionsDir, id + ".jsonl")
@@ -102,13 +115,26 @@ module Paths =
         else p
 
 module Git =
-    let currentBranch (cwd: string) : string =
+    // The branch checked out in `cwd` or the nearest parent repository; None
+    // outside git. A detached HEAD reports its short hash.
+    let currentBranch (cwd: string) : string option =
+        let rec find (dir: DirectoryInfo) =
+            if isNull dir then None
+            else
+                let dotGit = Path.Combine(dir.FullName, ".git")
+                if Directory.Exists dotGit then Some (Path.Combine(dotGit, "HEAD"))
+                elif File.Exists dotGit then
+                    // worktree / submodule: `gitdir: <path>`
+                    let line = File.ReadAllText(dotGit).Trim()
+                    if line.StartsWith "gitdir: " then
+                        Some (Path.Combine(Path.GetFullPath(line.Substring 8, dir.FullName), "HEAD"))
+                    else None
+                else find dir.Parent
         try
-            let head = Path.Combine(cwd, ".git", "HEAD")
-            if File.Exists head then
+            find (DirectoryInfo cwd)
+            |> Option.filter File.Exists
+            |> Option.map (fun head ->
                 let line = File.ReadAllText(head).Trim()
-                if line.StartsWith "ref: refs/heads/"
-                then line.Substring("ref: refs/heads/".Length)
-                else line.Substring(0, min 8 line.Length)
-            else "(no git)"
-        with _ -> "(no git)"
+                if line.StartsWith "ref: refs/heads/" then line.Substring("ref: refs/heads/".Length)
+                else line.Substring(0, min 8 line.Length))
+        with _ -> None

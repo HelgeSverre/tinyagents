@@ -40,7 +40,7 @@ let private entryRole = function
 
 let private entryPreview (e: Log.Entry) : string =
     match e with
-    | Log.SessionStart (_, _, cwd, agent, model) ->
+    | Log.SessionStart (_, _, cwd, _, agent, model) ->
         sprintf "session_start agent=%s model=%s cwd=%s" agent model cwd
     | Log.Message (_, _, role, agent, content, _, _) ->
         let text =

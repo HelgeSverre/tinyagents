@@ -91,7 +91,7 @@ let private archiveActive (sessionId: string) =
     let p = activeFilePath sessionId
     if not (String.IsNullOrEmpty p) then
         let archive = Paths.taskArchiveDir sessionId
-        Directory.CreateDirectory archive |> ignore
+        Paths.ensureOwnerDir archive
         let dest = Path.Combine(archive, Path.GetFileName p)
         try File.Move(p, dest, overwrite = true) with _ -> ()
 
@@ -152,8 +152,9 @@ let createTool (sessionId: string) : Tool =
                     Title = title
                     Items = items
                 }
-                Directory.CreateDirectory(Paths.sessionTasksDir sessionId) |> ignore
-                File.WriteAllText(Paths.taskFile sessionId id, taskToJson t)
+                Paths.ensureSessionsDir ()
+                Paths.ensureOwnerDir (Paths.sessionTasksDir sessionId)
+                Paths.writeOwnerFile (Paths.taskFile sessionId id) (taskToJson t)
                 ok (renderActive t)
     }
 
@@ -199,7 +200,7 @@ let updateTool (sessionId: string) : Tool =
                         fail (sprintf "task_update: no such item '%s'" id)
                     else
                         let t' = { t with Items = items; UpdatedAt = Time.nowIso() }
-                        File.WriteAllText(Paths.taskFile sessionId t.Id, taskToJson t')
+                        Paths.writeOwnerFile (Paths.taskFile sessionId t.Id) (taskToJson t')
                         ok (renderActive t')
     }
 

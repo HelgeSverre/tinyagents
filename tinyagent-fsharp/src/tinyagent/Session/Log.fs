@@ -33,7 +33,7 @@ type ContentBlock = JsonElement
 
 // Entry DU — mirrors SPEC.
 type Entry =
-    | SessionStart of id: string * ts: string * cwd: string * agent: string * model: string
+    | SessionStart of id: string * ts: string * cwd: string * gitBranch: string option * agent: string * model: string
     | Message      of id: string * ts: string * role: Role * agent: string *
                       content: ContentBlock[] * usage: Usage option * stopReason: string option
     | ToolUse      of id: string * ts: string * callId: string * name: string * input: JsonElement * agent: string
@@ -45,11 +45,14 @@ type Entry =
 let private writeEntryJson (w: Utf8JsonWriter) (e: Entry) =
     w.WriteStartObject()
     match e with
-    | SessionStart (id, ts, cwd, agent, model) ->
+    | SessionStart (id, ts, cwd, gitBranch, agent, model) ->
         w.WriteString("type", "session_start")
         w.WriteString("id", id)
         w.WriteString("ts", ts)
         w.WriteString("cwd", cwd)
+        match gitBranch with
+        | Some b -> w.WriteString("git_branch", b)
+        | None -> w.WriteNull "git_branch"
         w.WriteString("agent", agent)
         w.WriteString("model", model)
     | Message (id, ts, role, agent, content, usage, stopReason) ->
@@ -131,6 +134,7 @@ let parseLine (line: string) : Entry option =
         | "session_start" ->
             Some (SessionStart(id, ts,
                 getString r "cwd" |> Option.defaultValue "",
+                getString r "git_branch",
                 getString r "agent" |> Option.defaultValue "coder",
                 getString r "model" |> Option.defaultValue ""))
         | "message" ->
@@ -188,7 +192,11 @@ let parseLine (line: string) : Entry option =
 // A writer that keeps the file open for append. Flushes after each line.
 type Writer(path: string) =
     do Paths.ensureSessionsDir ()
-    let stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read)
+    // Session files hold tool output: 0600.
+    let stream =
+        let opts = FileStreamOptions(Mode = FileMode.Append, Access = FileAccess.Write, Share = FileShare.Read)
+        if not (OperatingSystem.IsWindows()) then opts.UnixCreateMode <- Nullable Paths.ownerReadWrite
+        new FileStream(path, opts)
     let text = new StreamWriter(stream, UTF8Encoding(false))
     do text.AutoFlush <- true
     member _.Path = path

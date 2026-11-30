@@ -16,7 +16,7 @@ open Tinyagent.Agents.Spec
 
 let safeBufferRatio = 0.30
 
-// Model round-trips per user turn before the loop gives up with "loop_cap".
+// Model round-trips per agent loop before the loop gives up with "loop_cap".
 let maxRoundTrips = 50
 
 // TINYAGENT_CONTEXT_WINDOW (tokens), default 1M.
@@ -110,32 +110,27 @@ let repair (turns: Wire.Turn[]) : Wire.Turn[] =
     closePending ()
     out.ToArray()
 
-// Newest entries up to 30% of the context window, ~4 chars per token.
+// Newest entries within 30% of the context window. An entry costs
+// ceil(utf8_bytes(its JSON line) / 4) tokens; the walk stops at the first entry
+// that doesn't fit. The newest entry is always kept, so a single oversized
+// entry still yields a request instead of an empty one.
 let private bufferStart (entries: Log.Entry[]) (contextWindow: int) : int =
-    let budgetChars = int (float contextWindow * safeBufferRatio) * 4
-    let size = function
-        | Log.Message (_, _, _, _, content, _, _) ->
-            content |> Array.sumBy (fun b ->
-                match getString b "type" with
-                | Some "text" -> (getString b "text" |> Option.defaultValue "").Length
-                | Some "tool_use" -> tryGet b "input" |> Option.map (fun v -> (elementToString v).Length) |> Option.defaultValue 0
-                | _ -> 0)
-        | Log.ToolResult (_, _, _, _, c, _, _, _) -> c.Length
-        | _ -> 0
+    let budget = int64 (float contextWindow * safeBufferRatio)
+    let tokens e = (int64 (Encoding.UTF8.GetByteCount(Log.entryToJsonLine e)) + 3L) / 4L
     let rec go i acc =
         if i < 0 then 0
         else
-            let acc' = acc + size entries.[i]
-            if acc' > budgetChars && i < entries.Length - 1 then i + 1
+            let acc' = acc + tokens entries.[i]
+            if acc' > budget && i < entries.Length - 1 then i + 1
             else go (i - 1) acc'
-    go (entries.Length - 1) 0
+    go (entries.Length - 1) 0L
 
 let toolsForProvider (reg: Registry.Registry) : Wire.ToolSpec[] =
     Registry.values reg
     |> Array.map (fun t -> { Wire.ToolSpec.Name = t.Name; Description = t.Description; InputSchema = t.InputSchema })
 
 let buildSystemPrompt (spec: AgentSpec) (sessionId: string) (cwd: string) (manifest: string) : string =
-    renderSystemPrompt spec cwd (Git.currentBranch cwd) (Task.renderActiveForPrompt sessionId) manifest
+    renderSystemPrompt spec cwd (Git.currentBranch cwd |> Option.defaultValue "no git branch") (Task.renderActiveForPrompt sessionId) manifest
 
 let private buildRequest (spec: AgentSpec) (ctx: LoopCtx) : Wire.Request =
     let agent = kindStr spec.Kind
@@ -154,6 +149,13 @@ let private buildRequest (spec: AgentSpec) (ctx: LoopCtx) : Wire.Request =
 type private Streamed =
     | Reply of blocks: JsonElement[] * stopReason: string * usage: Log.Usage option
     | ProviderFailed of string
+    | StreamCancelled of partialText: JsonElement[]
+
+let rec isCancel (ex: exn) =
+    match ex with
+    | :? OperationCanceledException -> true
+    | :? AggregateException as a -> a.InnerExceptions |> Seq.exists isCancel
+    | _ -> false
 
 let private textBlock (text: string) =
     buildElement (fun w ->
@@ -199,6 +201,7 @@ let private streamOnce (spec: AgentSpec) (req: Wire.Request) (cancel: Cancellati
             text.Append t |> ignore
             Term.write t
         | Wire.ToolUseStart (cid, name) ->
+            prefixed <- false   // text after a tool call opens a new `[agent]` block
             toolInput.[cid] <- StringBuilder()
             toolName.[cid] <- name
         | Wire.ToolUseDelta (cid, chunk) ->
@@ -210,7 +213,7 @@ let private streamOnce (spec: AgentSpec) (req: Wire.Request) (cancel: Cancellati
             match toolName.TryGetValue cid with
             | true, name -> blocks.Add (toolUseBlock cid name (toolInput.[cid].ToString()))
             | _ -> ()
-        | Wire.Thinking t -> Term.write (Term.dim t)
+        | Wire.Thinking _ -> ()   // not part of the transcript
         | Wire.MessageStop (reason, usage) ->
             flushText ()
             stop <- Some (reason, usage)
@@ -219,13 +222,16 @@ let private streamOnce (spec: AgentSpec) (req: Wire.Request) (cancel: Cancellati
     try
         (Provider.stream spec.Provider req onDelta cancel).GetAwaiter().GetResult()
     with
+    | _ when cancel.IsCancellationRequested -> ()
     | :? System.Net.Http.HttpRequestException as ex -> failure <- Some (sprintf "transport: %s" ex.Message)
-    | :? IO.IOException as ex when not cancel.IsCancellationRequested -> failure <- Some (sprintf "transport: %s" ex.Message)
-    | :? Tasks.TaskCanceledException when not cancel.IsCancellationRequested -> failure <- Some "transport: request timed out"
-    cancel.ThrowIfCancellationRequested()
+    | :? IO.IOException as ex -> failure <- Some (sprintf "transport: %s" ex.Message)
+    | :? Tasks.TaskCanceledException -> failure <- Some "transport: request timed out"
     flushText ()
     Term.newline ()
     match failure, stop with
+    | _ when cancel.IsCancellationRequested ->
+        // Only the text survives a cancel; half-received tool calls are dropped.
+        StreamCancelled (blocks.ToArray() |> Array.filter (fun b -> getString b "type" = Some "text"))
     | Some msg, _ -> ProviderFailed msg
     | None, Some (reason, usage) -> Reply (blocks.ToArray(), reason, Some usage)
     | None, None -> Reply (blocks.ToArray(), "end_turn", None)
@@ -233,74 +239,130 @@ let private streamOnce (spec: AgentSpec) (req: Wire.Request) (cancel: Cancellati
 // ---------------------------------------------------------------------------
 // Tool execution, printed inline
 
+// Transcript lines (SPEC → Terminal interaction → Transcript format).
+
 let private oneLine (max: int) (s: string) =
-    let s = s.Replace('\n', ' ').Trim()
-    if s.Length > max then s.Substring(0, max) + "…" else s
+    let s = s.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ').Trim()
+    if s.Length > max then s.Substring(0, max - 1) + "…" else s
 
-let private callPreview (name: string) (input: JsonElement) =
+let private lineCount (s: string) =
+    match s.TrimEnd('\n') with
+    | "" -> 0
+    | t -> t.Split('\n').Length
+
+let private argSummary (name: string) (input: JsonElement) =
     let str k = getString input k |> Option.defaultValue ""
+    let num k d = getInt input k |> Option.defaultValue d
+    let summary =
+        match name with
+        | "bash" -> str "command"
+        | "read" | "write" -> str "path"
+        | "grep" ->
+            match getString input "path" with
+            | Some p -> sprintf "%s in %s" (str "pattern") p
+            | None -> str "pattern"
+        | "read_history" ->
+            match getInt input "expand_index" with
+            | Some i -> sprintf "expand %d" i
+            | None -> sprintf "%d+%d" (num "offset" 0) (num "limit" 20)
+        | "task_create" -> str "title"
+        | "task_update" ->
+            match getString input "status" with
+            | Some st -> sprintf "%s %s" (str "id") st
+            | None -> sprintf "%s text" (str "id")
+        | "task_list" | "task_get_active" -> ""
+        | _ -> elementToString input
+    oneLine 80 summary
+
+let private resultSummary (name: string) (input: JsonElement) (r: ToolResult) =
+    let firstLine = r.Content.TrimStart('\n').Split('\n').[0]
     match name with
-    | "bash" -> oneLine 100 (str "command")
-    | "read" | "write" -> str "path"
-    | "grep" -> str "pattern"
-    | "delegate" -> sprintf "%s, \"%s\"" (str "agent") (oneLine 80 (str "brief"))
-    | _ -> oneLine 80 (elementToString input)
+    | "bash" when firstLine.StartsWith "exit=" ->
+        sprintf "%s · %d lines" firstLine (lineCount (r.Content.Substring(min r.Content.Length (firstLine.Length + 1))))
+    | "bash" when firstLine.StartsWith "killed after " -> firstLine
+    | _ when r.IsError -> "error: " + oneLine 80 firstLine
+    | "read" -> sprintf "%d lines" (lineCount r.Content)
+    | "write" -> sprintf "%d bytes" (Encoding.UTF8.GetByteCount(getString input "content" |> Option.defaultValue ""))
+    | "grep" ->
+        match r.Content.Trim() with
+        | "(no matches)" | "" -> "no matches"
+        | c -> sprintf "%d matches" (lineCount c)
+    | "read_history" ->
+        if (getInt input "expand_index").IsSome then "1 entries"
+        else sprintf "%d entries" (max 0 (lineCount r.Content - 1))   // minus the header line
+    | _ -> "ok"
 
-let private resultPreview (r: ToolResult) =
-    let lines = r.Content.TrimEnd('\n').Split '\n'
-    let first = oneLine 80 lines.[0]
-    let more = if lines.Length > 1 then sprintf " (+%d lines)" (lines.Length - 1) else ""
-    let s = sprintf "    → %s%s" first more
-    if r.IsError then Term.red s else Term.grey s
+let cancelledResult = fail "[cancelled by user]"
 
+// Runs one call, printing its transcript lines. A cancel (SIGINT) during the
+// call yields `[cancelled by user]`; the caller logs it and then stops.
 let private runTool (spec: AgentSpec) (ctx: LoopCtx) (callId: string) (name: string) (input: JsonElement) (cancel: CancellationToken) =
-    let marker = if name = "delegate" then "∘" else "⊙"
-    Term.line (Term.grey (sprintf "  %s %s(%s)" marker name (callPreview name input)))
+    if name = "delegate" then
+        let brief = (getString input "brief" |> Option.defaultValue "").Replace('\n', ' ')
+        let brief = if brief.Length > 60 then brief.Substring(0, 60) else brief
+        Term.line (Term.grey (sprintf "  ∘ delegate(%s, \"%s\")" (getString input "agent" |> Option.defaultValue "") brief))
+    else
+        Term.line (Term.grey (sprintf "  ⊙ %s(%s)" name (argSummary name input)))
     let result =
-        if name = "delegate" then ctx.Delegate spec.Kind callId input cancel
-        else
-            match Registry.tryFind spec.Tools name with
-            | None -> fail (sprintf "tool not found: %s" name)
-            | Some tool ->
-                let io = { Emit = (fun l -> Term.line (Term.grey ("    " + l))); Cancel = cancel }
-                try tool.Run input io
-                with ex -> fail (sprintf "%s: %s" name ex.Message)
-    Term.line (resultPreview result)
+        try
+            if name = "delegate" then ctx.Delegate spec.Kind callId input cancel
+            else
+                match Registry.tryFind spec.Tools name with
+                | None -> fail (sprintf "tool not found: %s" name)
+                | Some tool ->
+                    let io = { Emit = (fun l -> Term.line (Term.grey ("    " + l))); Cancel = cancel }
+                    tool.Run input io
+        with
+        | ex when isCancel ex || cancel.IsCancellationRequested -> cancelledResult
+        | ex -> fail (sprintf "%s: %s" name ex.Message)
+    let result = if cancel.IsCancellationRequested then cancelledResult else result
+    match result with
+    | _ when cancel.IsCancellationRequested -> Term.line (Term.yellow "    → cancelled")
+    | r when name = "delegate" && not r.IsError -> Term.line (Term.grey (sprintf "  ∘ delegate → %d chars" r.Content.Length))
+    | r -> Term.line ((if r.IsError then Term.red else Term.grey) ("    → " + resultSummary name input r))
     result
 
 // ---------------------------------------------------------------------------
 // The agent step
 
-// One user turn for `spec`: stream, run every tool call in the reply (whatever
-// the stop_reason says), loop until a reply has no tool calls. Returns the
-// final assistant text and how the turn ended: the provider's stop_reason,
-// "error" (nothing written for that reply) or "loop_cap".
+// One agent loop for `spec`: stream, run every tool call in the reply
+// (whatever the stop_reason says), loop until a reply has no tool calls.
+// Returns the final assistant text and how the loop ended: the provider's
+// stop_reason, "error" (nothing written for that reply) or "loop_cap" (50
+// round-trips; a delegated sub-agent gets its own 50). A cancel logs what it
+// interrupted, then raises OperationCanceledException.
 let runAgent (spec: AgentSpec) (ctx: LoopCtx) (userText: string) (cancel: CancellationToken) : string * string =
     let agent = kindStr spec.Kind
-    ctx.Writer.Append (Log.Message(Ulid.create(), Time.nowIso(), Log.UserRole, agent, [| textBlock userText |], None, None))
+    let append e = ctx.Writer.Append e
+    append (Log.Message(Ulid.create(), Time.nowIso(), Log.UserRole, agent, [| textBlock userText |], None, None))
 
     let rec step round lastText =
         if round >= maxRoundTrips then
-            Term.line (Term.yellow (sprintf "[%s] stopped after %d model round-trips" agent maxRoundTrips))
+            Term.line (Term.yellow (sprintf "stopped: %d model round-trips (loop_cap)" maxRoundTrips))
             lastText, "loop_cap"
         else
             match streamOnce spec (buildRequest spec ctx) cancel with
+            | StreamCancelled partial ->
+                if partial.Length > 0 then
+                    append (Log.Message(Ulid.create(), Time.nowIso(), Log.AssistantRole, agent, partial, None, Some "cancelled"))
+                raise (OperationCanceledException cancel)
             | ProviderFailed msg ->
-                Term.line (Term.red (sprintf "[error] %s" msg))
+                Term.line (Term.red ("error: " + msg))
                 lastText, "error"
             | Reply (blocks, stopReason, usage) ->
                 usage |> Option.iter ctx.OnUsage
                 let text = Wire.textOf blocks ""
                 if blocks.Length > 0 then
-                    ctx.Writer.Append (Log.Message(Ulid.create(), Time.nowIso(), Log.AssistantRole, agent, blocks, usage, Some stopReason))
+                    append (Log.Message(Ulid.create(), Time.nowIso(), Log.AssistantRole, agent, blocks, usage, Some stopReason))
                 match Wire.toolUsesOf blocks with
                 | [||] -> text, stopReason
                 | calls ->
+                    // Sequential, in order: tool_use₁, tool_result₁, tool_use₂, …
                     for (callId, name, input) in calls do
                         cancel.ThrowIfCancellationRequested()
-                        ctx.Writer.Append (Log.ToolUse(Ulid.create(), Time.nowIso(), callId, name, input, agent))
+                        append (Log.ToolUse(Ulid.create(), Time.nowIso(), callId, name, input, agent))
                         let r = runTool spec ctx callId name input cancel
-                        ctx.Writer.Append (Log.ToolResult(Ulid.create(), Time.nowIso(), callId, r.IsError, r.Content, r.Truncated, r.OriginalBytes, agent))
+                        append (Log.ToolResult(Ulid.create(), Time.nowIso(), callId, r.IsError, r.Content, r.Truncated, r.OriginalBytes, agent))
                     cancel.ThrowIfCancellationRequested()
                     step (round + 1) text
     step 0 ""
