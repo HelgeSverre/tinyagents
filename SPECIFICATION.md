@@ -50,7 +50,7 @@ Each agent resolves its own provider and model (see [Providers](#providers)), so
 
 **Default = coder.** `tinyagent` with no flags lands you in the coder agent.
 
-**Delegation.** Every agent has a `delegate(agent, brief)` tool. When called, the current agent's loop pauses; the target agent runs its own loop in-process (same session file, entries tagged with the sub-agent's name). Its final text becomes the `tool_result` fed back to the caller. Serial only in v1.
+**Delegation.** Every agent has a `delegate(agent, brief)` tool. When called, the current agent's loop pauses; the target agent runs its own loop in-process (same session file, entries tagged with the sub-agent's name). Its final text becomes the `tool_result` fed back to the caller. Serial only in v1. An agent cannot delegate to itself — `delegate` returns an error result naming the agent. A sub-agent\'s request is built from the brief plus its **own** earlier entries in this session (it remembers previous delegations to it).
 
 ---
 
@@ -88,7 +88,7 @@ All state lives under `~/.tinyagent/`.
 Append-only. One entry per line. Every entry carries `type`, `id`, `ts`.
 
 ```jsonc
-{"type":"session_start","id":"...","ts":"...","cwd":"...","agent":"coder","model":"<coder-model>"}
+{"type":"session_start","id":"...","ts":"...","cwd":"...","git_branch":"main","agent":"coder","model":"<coder-model>"}
 {"type":"message","id":"...","ts":"...","role":"user","agent":"coder","content":[{"type":"text","text":"..."}]}
 {"type":"message","id":"...","ts":"...","role":"assistant","agent":"coder","content":[...],"usage":{"in":1200,"out":340,"cache_read":5400},"stop_reason":"tool_use"}
 {"type":"tool_use","id":"...","ts":"...","agent":"coder","call_id":"toolu_...","name":"bash","input":{"command":"…"}}
@@ -101,12 +101,16 @@ Append-only. One entry per line. Every entry carries `type`, `id`, `ts`.
 - `parent_call_id` on both delegate entries is the `call_id` of the caller's `delegate` tool call — never empty.
 - `tool_result.content` is stored in full (after the `bash` 100 KB / 2000-line truncation). The log is what later requests are rebuilt from; truncating it further corrupts history.
 - Entries are written in order: assistant `message` (with its `tool_use` blocks in `content`) → one standalone `tool_use` entry per call → the matching `tool_result`. The standalone `tool_use` entries exist for `jq` and `read_history`; the request builder takes tool calls from the assistant message's `content` and **skips** standalone `tool_use` entries, so calls are never sent twice.
+  With several calls in one turn, the standalone entries interleave per call: `tool_use₁, tool_result₁, tool_use₂, tool_result₂` (tools run sequentially, in the order the model emitted them).
+- `git_branch` is `null` outside a git repository; `{{git_branch}}` then renders as `no git branch`.
+- A cancelled turn (SIGINT) keeps non-empty partial assistant text with `stop_reason: "cancelled"` and no `usage`; a cancelled tool gets `is_error: true`, content `"[cancelled by user]"`. Nothing is logged for a turn cancelled before its first token.
 - A provider error never writes an assistant `message`. An empty assistant message in the log makes every later request fail.
 
 ### Rebuilding a request from the log
 
 For the active agent, take the entries tagged with that agent, then repair before sending — both providers reject malformed tool history with a 400, and a crashed or cancelled turn leaves it malformed:
 
+0. Start at a user turn: if the safe buffer cut leaves the request beginning with an assistant message or a tool result, drop entries until the first user message.
 1. Drop everything between a `delegate_start` and its `delegate_end` when building the **caller's** request (the sub-agent's entries carry the sub-agent's tag anyway; this guards against untagged legacy entries).
 2. A `tool_use` with no matching `tool_result` gets a synthetic one: `is_error: true`, content `"[tool call interrupted: no result recorded]"`.
 3. A `tool_result` whose `tool_use` is not in the request (dropped by the safe buffer, or orphaned) is removed.
@@ -122,7 +126,7 @@ There is no sibling `.meta.json` in v1. Everything a session-list UI needs is al
 - static facts (`cwd`, `git_branch`, initial `agent`/`model`) live in the `session_start` line — read the first line.
 - mutable facts (entry count, last agent/model, token totals) are **derived by scanning the file** — `tail -1` for the latest state, a one-pass fold for token sums.
 
-Do not write a `<ulid>.meta.json`. `--resume` must work when only the `.jsonl` exists — `cwd` comes from `session_start`.
+Do not write a `<ulid>.meta.json`. `--resume` must work when only the `.jsonl` exists — `cwd` comes from `session_start`; `chdir` into it when it still exists (tools run there either way), otherwise warn and stay in the current directory.
 
 ### Tasks — `sessions/<ulid>/tasks-<uuid>.json`
 
@@ -190,7 +194,7 @@ user submit
       (regardless of stop_reason — some OpenAI-compatible servers report `stop`
        alongside tool calls; every logged tool_use must get a result)
     → otherwise: return control to the user
-    → cap: 50 model round-trips per user turn; on hitting it, stop with
+    → cap: 50 model round-trips per agent loop (a delegated sub-agent has its own 50); on hitting it, stop with
        stop_reason "loop_cap" (an `--prompt` exit 1)
   → if tool was `delegate(agent, brief)`:
        push active_agent onto stack,
@@ -360,6 +364,7 @@ Required:
 
 - A **prompt line** for input — read with the language's ordinary line-reading (readline/`fgets`/`stdin.lines`). History/editing via a small readline lib is allowed but optional.
 - A **status line** printed once per turn (before the prompt, or as the prompt's prefix) showing, left to right: working directory (`~` for `$HOME`), active agent, active model, and context-window usage (`<used>/<budget>`). It's a normal printed line — not a redrawn region.
+  `<used>` = `in + out` tokens of the active agent's most recent assistant message (`0` before the first reply); `<budget>` = `TINYAGENT_CONTEXT_WINDOW` rendered compactly (`1M`, `200k`).
 - **Streaming**: write assistant tokens and tool output straight to stdout as they arrive. The terminal scrolls; you do nothing.
 - **Cancel**: Ctrl-C (or Esc) aborts the in-flight stream and returns to the prompt without exiting. Ctrl-D / `/exit` exits cleanly.
 
@@ -368,6 +373,8 @@ Optional polish (not in the contract): collapsing long tool output to head+tail,
 - **No raw mode, scroll regions or redrawn footers** in the interactive loop (axiom 4). Earlier drafts specified an inline DECSTBM footer; tracks built on it must move to the plain loop.
 - **Color only when stdout is a TTY and `NO_COLOR` is unset or empty.** `--prompt` output piped to a file contains no escape sequences.
 - **Cancel without raw mode:** install a SIGINT handler while a request or tool is in flight; it aborts the stream / kills the tool's process group and returns to the prompt. SIGINT at the idle prompt exits like Ctrl-D. Esc-to-cancel needs raw mode and is therefore optional.
+- **SIGINT at the idle prompt** exits like Ctrl-D, status `0`. A runtime that cannot run a handler during a blocking read may exit `130` (killed by SIGINT) instead; document it. In `--prompt` mode SIGINT cancels the turn, kills the tool's process group, and exits `1`.
+- **Missing key in the REPL**: the check on first submit prints the error and exits `2` (same as `--prompt`); the session file is created lazily, on the first entry, so nothing is left behind.
 
 ---
 
@@ -391,7 +398,13 @@ Traps the tracks have hit. These are requirements, not tips.
 
 - macOS (APFS default) and Windows filesystems are **case-insensitive**. Generated files that differ from a system header only by case shadow it: a Haxe class `Time` → `Time.h` shadows `<time.h>` and breaks the C++ build. Avoid type/module names that collide case-insensitively with C headers (`Time`, `Paths`, `Signal`, `String`, `Assert`, …) in languages that generate C/C++.
 - `.gitignore` binary rules must be anchored to the track root (`/tinyagent-nim`, not `tinyagent-nim`): an unanchored rule also matches the source directory of the same name and silently drops it from git.
-- Home directory: `$HOME`, falling back to the platform API. Create `~/.tinyagent/sessions/` with mode `0700` — sessions contain tool output.
+- Home directory: `$HOME`, falling back to the platform API. Create `~/.tinyagent/` and `~/.tinyagent/sessions/` with mode `0700`, session files `0600` — sessions contain tool output.
+
+**Signals and stdin (for headless testing)**
+
+- A background job started by a non-interactive shell (`cmd &` in a script, a CI step) inherits **SIGINT as ignored**. The JVM and .NET then refuse to install a handler, and the agent looks like it ignores Ctrl-C. Automated cancel tests must reset the disposition before exec, e.g. `perl -e '$SIG{INT}="DEFAULT"; exec @ARGV' -- <bin>`. Implementations should warn at startup when SIGINT is ignored and stdin is a TTY.
+- Some async stdin readers never report EOF on a **fifo** (Dart on macOS), though they do on a pipe. Use a blocking line read for the REPL — it's the spec's synchronous loop anyway — and test with both.
+- "Is stdout a terminal?" must be answered by the OS (`isatty(1)`), not a cached runtime flag (`stdout.hasTerminal` in Dart is false on a fresh pty).
 
 **Time and IDs**
 
