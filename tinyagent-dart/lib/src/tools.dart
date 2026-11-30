@@ -239,24 +239,6 @@ bool _matchesHistoryEntry(
   return true;
 }
 
-String buildManifest(String sessionPath, int keepRecent) {
-  final entries = loadEntries(sessionPath);
-  if (entries.length <= keepRecent) {
-    return '';
-  }
-  final cutoff = entries.length - keepRecent;
-  final counts = <String, int>{};
-  for (var i = 0; i < cutoff; i++) {
-    final type = stringValue(entries[i]['type']);
-    counts[type] = (counts[type] ?? 0) + 1;
-  }
-  final summary = counts.entries.map((entry) => '${entry.value} ${entry.key}').join(', ');
-  return '# History manifest\n'
-      'Entries [0..${cutoff - 1}] have scrolled out of the safe buffer.\n'
-      'Counts: $summary.\n'
-      'Call `read_history` with {offset, limit, types?, role?, query?} or {expand_index} to retrieve older content.\n';
-}
-
 ToolRegistry makeRegistry() {
   final registry = ToolRegistry();
 
@@ -344,8 +326,7 @@ ToolRegistry makeRegistry() {
       }
       File(path).writeAsStringSync(content, flush: true);
       return ToolResult(
-        content: jsonEncode({'bytes_written': content.length, 'path': path}),
-        originalBytes: content.length,
+        content: jsonEncode({'bytes_written': utf8.encode(content).length, 'path': path}),
       );
     },
   );
@@ -438,55 +419,10 @@ ToolRegistry makeRegistry() {
       if (error.isNotEmpty) {
         return ToolResult(content: error, isError: true);
       }
-      final command = stringValue(input['command']);
-      final timeout = intValue(input['timeout_s'], 120);
-      final output = StringBuffer();
-      var killed = false;
-      Process? process;
-      Timer? timer;
-      final setsid = _setsidPath;
-      try {
-        process = setsid == null
-            ? await Process.start('/bin/bash', ['-lc', '$command 2>&1'])
-            : await Process.start(setsid, ['/bin/bash', '-lc', '$command 2>&1']);
-      } catch (spawnError) {
-        return ToolResult(content: 'spawn failed: $spawnError', isError: true);
-      }
-      final pid = process.pid;
-      timer = Timer(Duration(seconds: timeout), () async {
-        killed = true;
-        // With setsid the shell leads its own process group; without it
-        // (macOS has no setsid) kill the direct children, then the shell.
-        final ignore = (Object _) => ProcessResult(0, 1, '', '');
-        if (setsid == null) {
-          await Process.run('kill', ['-STOP', '$pid']).catchError(ignore);
-          await Process.run('pkill', ['-KILL', '-P', '$pid']).catchError(ignore);
-        }
-        await Process.run('kill', ['-KILL', setsid == null ? '$pid' : '-$pid']).catchError(ignore);
-        process?.kill(ProcessSignal.sigkill);
-      });
-      final stdoutDone = process.stdout.transform(utf8.decoder).listen((chunk) {
-        output.write(chunk);
-        context.emit(chunk);
-      }).asFuture<void>();
-      final stderrDone = process.stderr.transform(utf8.decoder).listen((chunk) {
-        output.write(chunk);
-        context.emit(chunk);
-      }).asFuture<void>();
-      final exitCode = await process.exitCode;
-      await stdoutDone;
-      await stderrDone;
-      timer.cancel();
-      if (killed) {
-        output.write('\n[... command killed after ${timeout}s timeout ...]');
-      }
-      final truncated = truncateOutput(output.toString());
-      final header = '\$ $command\n[exit=$exitCode]\n';
-      return ToolResult(
-        content: '$header${truncated.body}',
-        isError: exitCode != 0 && !killed,
-        truncated: truncated.truncated,
-        originalBytes: truncated.originalBytes,
+      return runBash(
+        stringValue(input['command']),
+        Duration(seconds: intValue(input['timeout_s'], 120)),
+        context,
       );
     },
   );
@@ -536,6 +472,7 @@ ToolRegistry makeRegistry() {
             },
         ],
       };
+      Directory(context.tasksDir).createSync(recursive: true);
       File('${context.tasksDir}/$name').writeAsStringSync(
         '${prettyJson(doc)}\n',
         flush: true,
@@ -727,10 +664,79 @@ ToolRegistry makeRegistry() {
   return registry;
 }
 
-/// `setsid` lives in util-linux; macOS doesn't ship it.
-final String? _setsidPath = const [
-  '/usr/bin/setsid',
-  '/bin/setsid',
-  '/usr/local/bin/setsid',
-  '/opt/homebrew/bin/setsid',
-].where((candidate) => File(candidate).existsSync()).firstOrNull;
+/// Runs the user's command in its own process group. Dart has no `setpgid`,
+/// so a tiny bash wrapper turns on job control (`set -m`): the backgrounded
+/// inner `bash -c` then leads a fresh group, and the wrapper reports its pgid
+/// on stderr (the command's own stderr is merged into stdout). stdin is
+/// /dev/null for the command and closed for the wrapper.
+const _groupWrapper = r'''set -m
+bash -c "$1" </dev/null 2>&1 &
+printf '%s\n' "$!" >&2
+wait "$!"''';
+
+Future<ToolResult> runBash(String command, Duration timeout, ToolExecutionContext context) async {
+  final Process process;
+  try {
+    process = await Process.start('bash', ['-c', _groupWrapper, 'tinyagent-bash', command]);
+  } on ProcessException catch (error) {
+    return ToolResult(content: 'spawn failed: ${error.message}', isError: true);
+  }
+  unawaited(process.stdin.close());
+  // The first stderr line is the pgid; keep draining the rest (job-control
+  // chatter) so the wrapper never dies of SIGPIPE.
+  final pgidLine = Completer<int?>();
+  final stderrDone = process.stderr.transform(utf8.decoder).transform(const LineSplitter()).listen((line) {
+    if (!pgidLine.isCompleted) {
+      pgidLine.complete(int.tryParse(line.trim()));
+    }
+  }).asFuture<void>().whenComplete(() {
+    if (!pgidLine.isCompleted) {
+      pgidLine.complete(null);
+    }
+  });
+  final pgid = pgidLine.future;
+
+  final output = StringBuffer();
+  final drained = process.stdout.transform(utf8.decoder).listen((chunk) {
+    output.write(chunk);
+    context.emit(chunk);
+  }).asFuture<void>();
+
+  String? killedBy;
+  Future<void> killGroup(String reason) async {
+    if (killedBy != null) {
+      return;
+    }
+    killedBy = reason;
+    final group = await pgid;
+    void signal(ProcessSignal sig) {
+      if (group != null) {
+        Process.killPid(-group, sig);
+      }
+      process.kill(sig);
+    }
+
+    signal(ProcessSignal.sigterm);
+    final gone = await drained.then((_) => true).timeout(const Duration(seconds: 2), onTimeout: () => false);
+    if (!gone) {
+      signal(ProcessSignal.sigkill);
+    }
+  }
+
+  final timer = Timer(timeout, () => killGroup('killed after ${timeout.inSeconds}s timeout'));
+  final unregister = context.cancelToken.onCancel(() => killGroup('canceled'));
+  final exitCode = await process.exitCode;
+  await drained;
+  await stderrDone;
+  timer.cancel();
+  unregister();
+
+  final truncated = truncateOutput(output.toString());
+  final status = killedBy ?? 'exit=$exitCode';
+  return ToolResult(
+    content: '${truncated.body}${truncated.body.isEmpty || truncated.body.endsWith('\n') ? '' : '\n'}[$status]',
+    isError: killedBy != null || exitCode != 0,
+    truncated: truncated.truncated,
+    originalBytes: truncated.originalBytes,
+  );
+}

@@ -13,7 +13,7 @@ final int contextWindow = () {
   return parsed == null || parsed <= 0 ? 1000000 : parsed;
 }();
 
-final _random = Random();
+final _random = Random.secure();
 final _prettyJson = const JsonEncoder.withIndent('  ');
 const _crockford = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 
@@ -206,7 +206,13 @@ bool boolValue(Object? value, [bool fallback = false]) {
   return fallback;
 }
 
-String nowIso() => DateTime.now().toUtc().toIso8601String();
+/// RFC 3339 UTC with milliseconds: `2026-11-30T09:04:24.123Z`.
+String nowIso() {
+  final t = DateTime.now().toUtc();
+  String pad(int value, [int width = 2]) => value.toString().padLeft(width, '0');
+  return '${pad(t.year, 4)}-${pad(t.month)}-${pad(t.day)}T'
+      '${pad(t.hour)}:${pad(t.minute)}:${pad(t.second)}.${pad(t.millisecond, 3)}Z';
+}
 
 String newUlid() {
   var timestamp = DateTime.now().millisecondsSinceEpoch;
@@ -251,7 +257,7 @@ TruncatedOutput truncateOutput(String value) {
 
 String homeShorten(String path) {
   final home = Platform.environment['HOME'] ?? '';
-  if (home.isNotEmpty && path.startsWith(home)) {
+  if (home.isNotEmpty && (path == home || path.startsWith('$home/'))) {
     return '~${path.substring(home.length)}';
   }
   return path;

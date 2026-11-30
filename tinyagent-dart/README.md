@@ -10,9 +10,9 @@ Full v1 surface is implemented in code:
 
 | Step | Feature                                    | Status |
 | ---- | ------------------------------------------ | ------ |
-| 1    | Hello TUI (inline footer + scrollback)     | done   |
+| 1    | Hello REPL (plain line loop + status line) | done   |
 | 2    | Provider client (`openai`, non-streaming)  | done   |
-| 3    | SSE streaming, Esc-cancel                  | done   |
+| 3    | SSE streaming, Ctrl-C (SIGINT) cancel      | done   |
 | 4    | JSONL session log + `--resume`             | done   |
 | 5    | Tools: `read` / `write` / `bash` / `grep`  | done   |
 | 6    | Agent loop (tool_use → execute → continue) | done   |
@@ -42,12 +42,17 @@ tinyagent-dart --resume last
 tinyagent-dart --resume 01K...Z
 tinyagent-dart --debug-prompt "hello"
 tinyagent-dart --prompt "create /tmp/x with hi" [--agent explorer]
+tinyagent-dart --resume last --prompt "what file did you create?"
 ```
 
-### Interactive keys
+Unknown flags and stray arguments exit 2, as does `--resume` with no matching session. `--prompt` exits 0 on `end_turn`, 1 on any other ending (provider error, `max_tokens`, `loop_cap` after 50 round-trips, cancel), 2 on a missing key.
+
+### Interactive
+
+A plain line REPL: a status line (`cwd · agent · model · used/budget`), then a `> ` prompt read with a blocking line read. No raw mode, no footer, no escape sequences except color, and color only when stdout is a TTY and `NO_COLOR` is unset or empty.
 
 - Enter — submit prompt
-- Esc — cancel current stream
+- Ctrl-C — cancel the in-flight request or tool (kills the `bash` process group) and return to the prompt; at the idle prompt it exits
 - Ctrl-D — exit
 - `/agent <kind>` — switch active agent
 - `/exit` — quit
@@ -62,7 +67,7 @@ Two wire formats, `openai` (Chat Completions, default) and `anthropic` (Messages
 | `TINYAGENT_MODEL`                            | provider default per agent  |
 | `TINYAGENT_<EXPLORER\|PLANNER\|CODER>_PROVIDER` | `TINYAGENT_PROVIDER`        |
 | `TINYAGENT_<EXPLORER\|PLANNER\|CODER>_MODEL`    | `TINYAGENT_MODEL`           |
-| `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`       | none; checked at first request, exit 2 if missing |
+| `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`       | none; checked for every resolved provider before the first request and before anything is written, exit 2 if missing |
 | `OPENAI_BASE_URL`                            | `https://api.openai.com/v1` |
 | `ANTHROPIC_BASE_URL`                         | `https://api.anthropic.com` |
 | `OPENAI_REASONING_EFFORT`                    | `none`; set empty to omit the field |
@@ -73,21 +78,21 @@ Provider defaults: `openai` runs `gpt-6-luna` for all three agents; `anthropic` 
 ## Layout
 
 ```text
-bin/tinyagent.dart     CLI + agent loop + interactive runtime
-lib/src/core.dart      core types, content blocks, ULID, truncation helpers
-lib/src/session.dart   JSONL session log + meta + resume helpers
+bin/tinyagent.dart     sealed Cli parse, --prompt / --debug-prompt, line REPL
+lib/src/loop.dart      request rebuild + repair, safe buffer, stream loop, agent turn
+lib/src/core.dart      core types, content blocks, ULID, timestamps, truncation
+lib/src/session.dart   JSONL session log (lazy create, resume derived from the log)
 lib/src/providers.dart sealed Provider (openai / anthropic), Delta, SSE decoders
-lib/src/tools.dart     tool registry + all seven tools
-lib/src/tui.dart       inline footer TUI with raw stdin
-lib/src/agents.dart    per-agent provider/model resolution + prompt rendering
+lib/src/tools.dart     tool registry + all seven tools (bash in its own process group)
+lib/src/term.dart      color gating + status line
+lib/src/agents.dart    per-agent provider/model resolution, key check, prompt rendering
 prompts/*.md           shared prompt sources
 ```
 
 ## Notable deviations from SPEC
 
-- Tool output is emitted inline while `bash` runs, but there is no interactive re-expand control for collapsed tool output.
-- Safe-buffer budgeting uses serialized JSON character count as a token proxy instead of a tokenizer round-trip.
-- The interactive REPL keeps its inline footer, which puts stdin in raw mode and uses a scroll region. `--prompt` and `--debug-prompt` never touch the terminal.
-- A `<ulid>.meta.json` cache is written next to each session log (the spec permits it; the JSONL stays the source of truth).
-- `--batch` is still accepted as an alias for `--prompt`.
-- `--prompt` exits 1 for any stop other than `end_turn` (provider error, `max_tokens`, the 24-iteration loop guard). The spec only names `end_turn` (0) and provider/transport errors (1).
+- Safe-buffer budgeting uses serialized JSON character count (÷4) as a token proxy instead of a tokenizer round-trip.
+- Repair rule 5 (merge consecutive same-role messages, results first) runs for both providers, not only Anthropic; the OpenAI converter then splits the merged message back into `tool` messages followed by user text, so the wire result is the same.
+- When an assistant turn has several tool calls, entries are written `tool_use → tool_result` per call, not all `tool_use` entries first.
+- SIGINT at the idle prompt uses the default disposition (the process dies with status 130) rather than a handler that exits 0: the prompt is a blocking `readLineSync`, so no Dart handler can run there.
+- Esc-to-cancel is not implemented (needs raw mode; optional in the spec).

@@ -71,18 +71,22 @@ final class ProviderHttpError implements Exception {
   String toString() => 'http $status: $message';
 }
 
+/// Cancellation shared by a turn, its tools and its delegates. SIGINT flips it.
 class CancelToken {
   bool _cancelled = false;
-  final List<void Function()> _callbacks = <void Function()>[];
+  final Set<void Function()> _callbacks = <void Function()>{};
 
   bool get cancelled => _cancelled;
 
-  void onCancel(void Function() callback) {
+  /// Runs [callback] on cancel (at once if already cancelled). The returned
+  /// function unregisters it, so finished work is never "cancelled" later.
+  void Function() onCancel(void Function() callback) {
     if (_cancelled) {
       callback();
-      return;
+      return () {};
     }
     _callbacks.add(callback);
+    return () => _callbacks.remove(callback);
   }
 
   void cancel() {
@@ -90,10 +94,11 @@ class CancelToken {
       return;
     }
     _cancelled = true;
-    for (final callback in _callbacks) {
+    final callbacks = _callbacks.toList();
+    _callbacks.clear();
+    for (final callback in callbacks) {
       callback();
     }
-    _callbacks.clear();
   }
 }
 
@@ -119,10 +124,10 @@ enum ProviderKind {
   openai,
   anthropic;
 
-  static ProviderKind parse(String value) => switch (value.trim().toLowerCase()) {
+  static ProviderKind? tryParse(String value) => switch (value.trim().toLowerCase()) {
         'openai' => ProviderKind.openai,
         'anthropic' => ProviderKind.anthropic,
-        _ => throw ConfigError('unknown provider: "$value" (expected openai|anthropic)'),
+        _ => null,
       };
 }
 
@@ -197,7 +202,7 @@ sealed class Provider {
 
   Stream<Delta> _stream(String key, ProviderRequest request, CancelToken token) async* {
     final client = HttpClient();
-    token.onCancel(() => client.close(force: true));
+    final unregister = token.onCancel(() => client.close(force: true));
     try {
       final response = await _post(client, key, body(request, stream: true), sse: true);
       if (response.statusCode != 200) {
@@ -249,6 +254,7 @@ sealed class Provider {
       yield ErrorDelta(error.toString());
       yield const Stop('error');
     } finally {
+      unregister();
       client.close(force: true);
     }
   }
@@ -424,7 +430,7 @@ List<Map<String, dynamic>> toOpenAIMessages(
           toolResults.add({
             'role': 'tool',
             'tool_call_id': callId,
-            'content': isError ? '[error] $content' : content,
+            'content': isError ? 'Error: $content' : content,
           });
         case ThinkingBlock():
           break;

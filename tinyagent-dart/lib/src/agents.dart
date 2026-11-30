@@ -32,21 +32,25 @@ const _taskTools = ['task_create', 'task_update', 'task_list', 'task_get_active'
 /// Model: `TINYAGENT_<AGENT>_MODEL` → `TINYAGENT_MODEL` → provider default.
 /// Throws [ConfigError] on an unknown provider value.
 AgentSpec resolveAgent(AgentKind kind, Map<String, String> env) {
-  String? lookup(String suffix) {
+  (String, String)? lookup(String suffix) {
     for (final name in ['TINYAGENT_${agentName(kind).toUpperCase()}_$suffix', 'TINYAGENT_$suffix']) {
       final value = env[name] ?? '';
       if (value.isNotEmpty) {
-        return value;
+        return (name, value);
       }
     }
     return null;
   }
 
-  final providerKind = ProviderKind.parse(lookup('PROVIDER') ?? 'openai');
+  final providerKind = switch (lookup('PROVIDER')) {
+    null => ProviderKind.openai,
+    (final name, final value) => ProviderKind.tryParse(value) ??
+        (throw ConfigError('$name: unknown provider "$value" (expected openai|anthropic)')),
+  };
   return AgentSpec(
     kind: kind,
     provider: Provider.of(providerKind, env),
-    model: lookup('MODEL') ?? defaultModel(providerKind, kind),
+    model: lookup('MODEL')?.$2 ?? defaultModel(providerKind, kind),
     toolNames: switch (kind) {
       AgentKind.explorer => const ['bash', 'grep', 'read', 'read_history'],
       AgentKind.planner => const ['grep', 'read', 'read_history', ..._taskTools, 'delegate'],
@@ -69,6 +73,15 @@ AgentSpec agentSpec(AgentKind kind) => _roster[kind]!;
 
 /// Forces resolution so an unknown provider fails at startup.
 void validateAgentConfig() => _roster;
+
+/// Reads the key of every provider any agent resolves to, so a missing
+/// explorer key fails the turn up front instead of mid-`delegate`.
+/// Throws [MissingKeyError] naming the first unset variable.
+void checkKeys() {
+  for (final spec in _roster.values) {
+    spec.provider.apiKey();
+  }
+}
 
 String renderPrompt(
   String template,

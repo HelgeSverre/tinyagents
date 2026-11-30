@@ -3,20 +3,28 @@ import 'dart:io';
 
 import 'core.dart';
 
-String tinyagentDir() {
-  final home = Platform.environment['HOME'] ?? '.';
-  final dir = Directory('$home/.tinyagent');
+String homeDir() {
+  final home = Platform.environment['HOME'] ?? '';
+  if (home.isNotEmpty) {
+    return home;
+  }
+  return Platform.environment['USERPROFILE'] ?? Directory.current.path;
+}
+
+String sessionsDir() => '${homeDir()}/.tinyagent/sessions';
+
+/// Creates `~/.tinyagent/sessions` with mode 0700 (sessions hold tool output).
+/// Dart has no chmod API, so the mode is applied with `chmod` on creation.
+String ensureSessionsDir() {
+  final dir = Directory(sessionsDir());
   if (!dir.existsSync()) {
     dir.createSync(recursive: true);
-  }
-  final sessions = Directory('${dir.path}/sessions');
-  if (!sessions.existsSync()) {
-    sessions.createSync(recursive: true);
+    if (!Platform.isWindows) {
+      Process.runSync('chmod', ['700', dir.parent.path, dir.path]);
+    }
   }
   return dir.path;
 }
-
-String sessionsDir() => '${tinyagentDir()}/sessions';
 
 String gitBranchOf(String dir) {
   final head = File('$dir/.git/HEAD');
@@ -38,120 +46,98 @@ String gitBranchOf(String dir) {
   return '';
 }
 
+/// One append-only JSONL file. Nothing touches the filesystem until the first
+/// entry is appended, so a turn that fails its key check leaves no trace.
+/// Everything a resume needs is derived from the log itself.
 class SessionLog {
-  SessionLog({
+  SessionLog._({
     required this.id,
-    required this.path,
-    required this.metaPath,
-    required this.tasksDir,
     required this.pwd,
-    required this.gitBranch,
-    required this.createdAt,
-    this.entryCount = 0,
-    this.lastAgent = AgentKind.coder,
-    this.lastModel = '',
-    Usage? tokens,
-  }) : tokens = tokens ?? Usage();
+    required this.lastAgent,
+    this.lastUsage,
+    String? pendingStartModel,
+  })  : gitBranch = gitBranchOf(pwd),
+        _pendingStartModel = pendingStartModel;
 
-  final String id;
-  final String path;
-  final String metaPath;
-  final String tasksDir;
-  final String pwd;
-  final String gitBranch;
-  final String createdAt;
-  int entryCount;
-  AgentKind lastAgent;
-  String lastModel;
-  final Usage tokens;
+  /// A new session; its `session_start` line is written with the first entry.
+  factory SessionLog.create(String pwd, AgentKind agent, String model) =>
+      SessionLog._(id: newUlid(), pwd: pwd, lastAgent: agent, pendingStartModel: model);
 
-  static SessionLog openSession(String id, String pwd) {
-    final base = sessionsDir();
-    final logPath = '$base/$id.jsonl';
-    final metaPath = '$base/$id.meta.json';
-    final tasksDir = '$base/$id';
-    final tasks = Directory(tasksDir);
-    if (!tasks.existsSync()) {
-      tasks.createSync(recursive: true);
+  /// Reopens `<id>.jsonl`. Returns null when the file does not exist.
+  static SessionLog? resume(String id) {
+    final file = File('${sessionsDir()}/$id.jsonl');
+    if (!file.existsSync()) {
+      return null;
     }
-    final logFile = File(logPath);
-    final isNew = !logFile.existsSync();
-    if (isNew) {
-      logFile.createSync(recursive: true);
-    }
-    final session = SessionLog(
-      id: id,
-      path: logPath,
-      metaPath: metaPath,
-      tasksDir: tasksDir,
-      pwd: pwd,
-      gitBranch: gitBranchOf(pwd),
-      createdAt: nowIso(),
+    final entries = loadEntries(file.path);
+    final start = entries.firstWhere(
+      (entry) => entry['type'] == 'session_start',
+      orElse: () => const <String, dynamic>{},
     );
-    final metaFile = File(metaPath);
-    if (!isNew && metaFile.existsSync()) {
-      try {
-        final meta = asMap(jsonDecode(metaFile.readAsStringSync()));
-        session.entryCount = intValue(meta['entry_count']);
-        session.lastModel = stringValue(meta['last_model']);
-        final lastAgentRaw = stringValue(meta['last_agent']);
-        if (lastAgentRaw.isNotEmpty) {
-          session.lastAgent = parseAgentKind(lastAgentRaw);
-        }
-        final created = stringValue(meta['created_at']);
-        if (created.isNotEmpty) {
-          session._createdAt = created;
-        }
-        final tokenMap = asMap(meta['tokens']);
-        session.tokens.inTokens = intValue(tokenMap['in']);
-        session.tokens.outTokens = intValue(tokenMap['out']);
-        session.tokens.cacheRead = intValue(tokenMap['cache_read']);
-      } catch (_) {
-        // Ignore corrupt meta and rebuild on close.
+    final cwd = stringValue(start['cwd']);
+    var agent = _tryAgent(stringValue(start['agent'])) ?? AgentKind.coder;
+    Usage? usage;
+    var depth = 0;
+    for (final entry in entries) {
+      switch (stringValue(entry['type'])) {
+        case 'delegate_start':
+          depth += 1;
+        case 'delegate_end':
+          depth = depth > 0 ? depth - 1 : 0;
+        case 'message' when depth == 0:
+          agent = _tryAgent(stringValue(entry['agent'])) ?? agent;
+          if (entry['usage'] case final Map<String, dynamic> raw) {
+            usage = Usage(
+              inTokens: intValue(raw['in']),
+              outTokens: intValue(raw['out']),
+              cacheRead: intValue(raw['cache_read']),
+            );
+          }
       }
     }
-    return session;
+    return SessionLog._(
+      id: id,
+      pwd: cwd.isNotEmpty ? cwd : Directory.current.path,
+      lastAgent: agent,
+      lastUsage: usage,
+    );
   }
 
-  String _createdAt = '';
+  final String id;
+  final String pwd;
+  final String gitBranch;
+  AgentKind lastAgent;
 
-  String get actualCreatedAt => _createdAt.isEmpty ? createdAt : _createdAt;
+  /// Usage of the latest top-level assistant message (status line).
+  Usage? lastUsage;
+  String? _pendingStartModel;
 
-  void writeMeta() {
-    final meta = {
-      'id': id,
-      'created_at': actualCreatedAt,
-      'updated_at': nowIso(),
-      'pwd': pwd,
-      'git_branch': gitBranch,
-      'last_agent': agentName(lastAgent),
-      'last_model': lastModel,
-      'entry_count': entryCount,
-      'tokens': tokens.toJson(),
-    };
-    File(metaPath).writeAsStringSync('${prettyJson(meta)}\n', flush: true);
-  }
+  String get path => '${sessionsDir()}/$id.jsonl';
+  String get tasksDir => '${sessionsDir()}/$id';
+
+  int get contextUsed => switch (lastUsage) {
+        null => 0,
+        final usage => usage.inTokens + usage.outTokens,
+      };
 
   void _writeLine(Map<String, dynamic> entry) {
-    File(path).writeAsStringSync(
-      '${jsonEncode(entry)}\n',
-      mode: FileMode.append,
-      flush: true,
-    );
-    entryCount += 1;
+    ensureSessionsDir();
+    File(path).writeAsStringSync('${jsonEncode(entry)}\n', mode: FileMode.append, flush: true);
   }
 
-  void appendSessionStart(AgentKind agent, String model) {
-    lastAgent = agent;
-    lastModel = model;
-    _writeLine({
-      'type': 'session_start',
-      'id': newUlid(),
-      'ts': nowIso(),
-      'cwd': pwd,
-      'agent': agentName(agent),
-      'model': model,
-    });
+  /// Every entry's header; the first one also writes the pending `session_start`.
+  Map<String, dynamic> _header(String type) {
+    if (_pendingStartModel case final model?) {
+      _pendingStartModel = null;
+      _writeLine({
+        ..._header('session_start'),
+        'cwd': pwd,
+        if (gitBranch.isNotEmpty) 'git_branch': gitBranch,
+        'agent': agentName(lastAgent),
+        'model': model,
+      });
+    }
+    return {'type': type, 'id': newUlid(), 'ts': nowIso()};
   }
 
   void appendMessage(
@@ -160,89 +146,66 @@ class SessionLog {
     List<ContentBlock> blocks, {
     Usage? usage,
     String stopReason = '',
+    bool topLevel = true,
   }) {
-    final entry = <String, dynamic>{
-      'type': 'message',
-      'id': newUlid(),
-      'ts': nowIso(),
+    _writeLine({
+      ..._header('message'),
       'role': role,
       'agent': agentName(agent),
-      'content': blocks.map((block) => block.toJson()).toList(),
-    };
-    if (usage != null) {
-      entry['usage'] = usage.toJson();
-      tokens.add(usage);
-    }
-    if (stopReason.isNotEmpty) {
-      entry['stop_reason'] = stopReason;
-    }
-    lastAgent = agent;
-    _writeLine(entry);
-  }
-
-  void appendToolUse(
-    String callId,
-    String name,
-    Map<String, dynamic> input,
-    AgentKind agent,
-  ) {
-    _writeLine({
-      'type': 'tool_use',
-      'id': newUlid(),
-      'ts': nowIso(),
-      'call_id': callId,
-      'name': name,
-      'agent': agentName(agent),
-      'input': input,
+      'content': [for (final block in blocks) block.toJson()],
+      if (usage != null) 'usage': usage.toJson(),
+      if (stopReason.isNotEmpty) 'stop_reason': stopReason,
     });
-  }
-
-  void appendToolResult(String callId, ToolResult result, AgentKind agent) {
-    _writeLine({
-      'type': 'tool_result',
-      'id': newUlid(),
-      'ts': nowIso(),
-      'call_id': callId,
-      'agent': agentName(agent),
-      'is_error': result.isError,
-      'content': result.content,
-      'truncated': result.truncated,
-      'original_bytes': result.originalBytes,
-    });
-  }
-
-  void appendDelegateStart(
-    AgentKind fromAgent,
-    AgentKind toAgent,
-    String brief, {
-    String parentCallId = '',
-  }) {
-    final entry = <String, dynamic>{
-      'type': 'delegate_start',
-      'id': newUlid(),
-      'ts': nowIso(),
-      'from': agentName(fromAgent),
-      'to': agentName(toAgent),
-      'brief': brief,
-    };
-    if (parentCallId.isNotEmpty) {
-      entry['parent_call_id'] = parentCallId;
+    if (topLevel) {
+      lastAgent = agent;
+      if (usage != null) {
+        lastUsage = usage;
+      }
     }
-    _writeLine(entry);
   }
 
-  void appendDelegateEnd(String parentCallId, String summary) {
-    _writeLine({
-      'type': 'delegate_end',
-      'id': newUlid(),
-      'ts': nowIso(),
-      'parent_call_id': parentCallId,
-      'summary': summary,
-    });
-  }
+  void appendToolUse(AgentKind agent, ToolUseBlock call) => _writeLine({
+        ..._header('tool_use'),
+        'agent': agentName(agent),
+        'call_id': call.callId,
+        'name': call.name,
+        'input': call.input,
+      });
 
-  void close() {
-    writeMeta();
+  void appendToolResult(AgentKind agent, String callId, ToolResult result) => _writeLine({
+        ..._header('tool_result'),
+        'agent': agentName(agent),
+        'call_id': callId,
+        'is_error': result.isError,
+        'content': result.content,
+        'truncated': result.truncated,
+        'original_bytes': result.originalBytes,
+      });
+
+  void appendDelegateStart(AgentKind from, AgentKind to, String parentCallId, String brief) =>
+      _writeLine({
+        ..._header('delegate_start'),
+        'from': agentName(from),
+        'to': agentName(to),
+        'parent_call_id': parentCallId,
+        'brief': brief,
+      });
+
+  void appendDelegateEnd(AgentKind from, AgentKind to, String parentCallId, String summary) =>
+      _writeLine({
+        ..._header('delegate_end'),
+        'from': agentName(from),
+        'to': agentName(to),
+        'parent_call_id': parentCallId,
+        'summary': summary,
+      });
+}
+
+AgentKind? _tryAgent(String name) {
+  try {
+    return parseAgentKind(name);
+  } on ArgumentError {
+    return null;
   }
 }
 
@@ -266,21 +229,21 @@ List<Map<String, dynamic>> loadEntries(String logPath) {
   return out;
 }
 
+/// The most recently modified `<ulid>.jsonl`, or '' when there is none.
 String lastSessionId() {
   final dir = Directory(sessionsDir());
   if (!dir.existsSync()) {
     return '';
   }
-  FileStat? bestStat;
-  String bestId = '';
+  DateTime? best;
+  var bestId = '';
   for (final entity in dir.listSync()) {
     if (entity is! File || !entity.path.endsWith('.jsonl')) {
       continue;
     }
-    final stat = entity.statSync();
-    if (bestStat == null ||
-        stat.modified.isAfter(bestStat.modified)) {
-      bestStat = stat;
+    final modified = entity.statSync().modified;
+    if (best == null || modified.isAfter(best)) {
+      best = modified;
       bestId = entity.uri.pathSegments.last.replaceFirst('.jsonl', '');
     }
   }
