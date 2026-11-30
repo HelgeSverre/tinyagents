@@ -3,6 +3,13 @@
    - curl is ubiquitous, handles TLS, SSE, redirects, timeouts reliably.
    - subprocess + pipes is trivial with Unix.create_process. *)
 
+type response = {
+  status : int;          (* HTTP status; 0 when curl never got a response *)
+  body : string;         (* the whole body, also when it was streamed *)
+  curl_exit : int;       (* 0 on success; -1 when killed (cancel) *)
+  curl_error : string;   (* curl's own stderr message, if any *)
+}
+
 (* Write a temp file, return path. *)
 let write_temp prefix content =
   let dir = Filename.get_temp_dir_name () in
@@ -11,108 +18,60 @@ let write_temp prefix content =
   Util.write_whole_file path content;
   path
 
-(* POST JSON, return full body as string and HTTP status. *)
-let post_json ~url ~headers ~body : int * string =
+let status_marker = "__HTTP_STATUS__:"
+
+(* The status goes to stderr via `-w %{stderr}` so it never mixes with a
+   streamed body. Split it back out of curl's own error text. *)
+let parse_stderr s =
+  match Str.search_backward (Str.regexp_string status_marker) s (String.length s) with
+  | exception Not_found -> (0, String.trim s)
+  | i ->
+      let code = String.sub s (i + String.length status_marker)
+                   (String.length s - i - String.length status_marker) in
+      (Option.value ~default:0 (int_of_string_opt (String.trim code)),
+       String.trim (String.sub s 0 i))
+
+(* POST [body] to [url]. Every stdout chunk goes to [on_chunk] as it arrives
+   (SSE); the full body is also returned. Flip [cancel] to kill curl. *)
+let post ~url ~headers ~body ?(on_chunk = ignore) ?(cancel = ref false) () : response =
   let body_path = write_temp "tinyagent-req" body in
-  let stderr_path = write_temp "tinyagent-err" "" in
-  let args = ref [ "curl"; "-sS"; "-X"; "POST";
-                   "-H"; "Content-Type: application/json";
-                   "--data-binary"; "@" ^ body_path;
-                   "-w"; "\n__HTTP_STATUS__:%{http_code}";
-                   url ] in
-  List.iter (fun (k,v) ->
-    args := !args @ [ "-H"; Printf.sprintf "%s: %s" k v ]) headers;
-  let argv = Array.of_list !args in
-  let (r, w) = Unix.pipe () in
-  let err_fd = Unix.openfile stderr_path [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC] 0o644 in
+  let err_path = write_temp "tinyagent-err" "" in
+  let header_args = List.concat_map (fun (k, v) -> [ "-H"; k ^ ": " ^ v ]) headers in
+  let argv = Array.of_list ([ "curl"; "-sS"; "-N"; "-X"; "POST";
+                              "-H"; "Content-Type: application/json";
+                              "--data-binary"; "@" ^ body_path;
+                              "-w"; "%{stderr}" ^ status_marker ^ "%{http_code}" ]
+                            @ header_args @ [ url ]) in
+  let (r, w) = Unix.pipe ~cloexec:true () in
+  let err_fd = Unix.openfile err_path [ Unix.O_WRONLY; Unix.O_TRUNC; Unix.O_CLOEXEC ] 0o600 in
   let pid = Unix.create_process "curl" argv Unix.stdin w err_fd in
   Unix.close w;
   Unix.close err_fd;
-  let buf = Buffer.create 4096 in
+  let all = Buffer.create 4096 in
   let chunk = Bytes.create 8192 in
-  let rec read_all () =
-    let n = try Unix.read r chunk 0 (Bytes.length chunk) with Unix.Unix_error _ -> 0 in
-    if n = 0 then ()
-    else (Buffer.add_subbytes buf chunk 0 n; read_all ())
+  let deliver n =
+    let s = Bytes.sub_string chunk 0 n in
+    Buffer.add_string all s;
+    on_chunk s
   in
-  read_all ();
+  (* Poll with a 50 ms select so [cancel] is honoured mid-stream. *)
+  let rec pump () =
+    if !cancel then (try Unix.kill pid Sys.sigterm with _ -> ())
+    else
+      match Unix.select [ r ] [] [] 0.05 with
+      | exception Unix.Unix_error (Unix.EINTR, _, _) -> pump ()
+      | [], _, _ -> pump ()
+      | _ ->
+          match Unix.read r chunk 0 (Bytes.length chunk) with
+          | 0 -> ()
+          | n -> deliver n; pump ()
+          | exception Unix.Unix_error (Unix.EINTR, _, _) -> pump ()
+  in
+  pump ();
   Unix.close r;
-  let _, _ = Unix.waitpid [] pid in
-  (try Sys.remove body_path with _ -> ());
-  (try Sys.remove stderr_path with _ -> ());
-  let out = Buffer.contents buf in
-  (* Pull out status from the -w trailer. *)
-  let marker = "__HTTP_STATUS__:" in
-  match try Some (Str.search_backward (Str.regexp_string marker) out (String.length out))
-        with Not_found -> None with
-  | None -> (0, out)
-  | Some i ->
-      let status_str = String.sub out (i + String.length marker)
-                         (String.length out - i - String.length marker) in
-      let body = String.sub out 0 i in
-      (* status_str may have trailing whitespace; trim. *)
-      let status =
-        try int_of_string (String.trim status_str) with _ -> 0
-      in
-      (* body may have a trailing newline we added via -w prefix. Strip one. *)
-      let body =
-        if Util.ends_with ~suffix:"\n" body
-        then String.sub body 0 (String.length body - 1) else body
-      in
-      (status, body)
-
-(* Streaming POST. Spawns curl, hands each chunk of stdout to `on_chunk`.
-   Returns once curl exits. `cancel` is a cell the caller can flip
-   to true to signal we should kill the subprocess. *)
-let post_json_stream ~url ~headers ~body ~on_chunk ~(cancel : bool ref) : int =
-  let body_path = write_temp "tinyagent-req" body in
-  let args = ref [ "curl"; "-sS"; "-N"; "-X"; "POST";
-                   "-H"; "Content-Type: application/json";
-                   "--data-binary"; "@" ^ body_path;
-                   url ] in
-  List.iter (fun (k,v) ->
-    args := !args @ [ "-H"; Printf.sprintf "%s: %s" k v ]) headers;
-  let argv = Array.of_list !args in
-  let (r, w) = Unix.pipe () in
-  Unix.set_nonblock r;
-  let err_dev = Unix.openfile "/dev/null" [Unix.O_WRONLY] 0 in
-  let pid = Unix.create_process "curl" argv Unix.stdin w err_dev in
-  Unix.close w;
-  Unix.close err_dev;
-  let chunk = Bytes.create 8192 in
-  let exit_code = ref 0 in
-  let running = ref true in
-  while !running do
-    if !cancel then begin
-      (try Unix.kill pid Sys.sigterm with _ -> ());
-      running := false
-    end else begin
-      (* poll stdin-like, 50ms. *)
-      let (rs, _, _) = try Unix.select [r] [] [] 0.05 with _ -> ([], [], []) in
-      if rs <> [] then begin
-        let n = try Unix.read r chunk 0 (Bytes.length chunk)
-                with Unix.Unix_error ((Unix.EAGAIN|Unix.EWOULDBLOCK), _, _) -> -1 in
-        if n = 0 then running := false
-        else if n > 0 then on_chunk (Bytes.sub_string chunk 0 n)
-      end;
-      (* Reap child if exited. *)
-      (match try Unix.waitpid [Unix.WNOHANG] pid with _ -> (0, Unix.WEXITED 0) with
-       | (0, _) -> ()
-       | (_, status) ->
-           (* Drain any remaining bytes. *)
-           (try
-              Unix.clear_nonblock r;
-              let rec drain () =
-                let n = Unix.read r chunk 0 (Bytes.length chunk) in
-                if n > 0 then (on_chunk (Bytes.sub_string chunk 0 n); drain ())
-              in drain ()
-            with _ -> ());
-           (match status with
-            | Unix.WEXITED c -> exit_code := c
-            | _ -> exit_code := -1);
-           running := false)
-    end
-  done;
-  (try Unix.close r with _ -> ());
-  (try Sys.remove body_path with _ -> ());
-  !exit_code
+  let curl_exit =
+    match snd (Unix.waitpid [] pid) with Unix.WEXITED c -> c | _ -> -1 in
+  let status, curl_error =
+    parse_stderr (try Util.read_whole_file err_path with _ -> "") in
+  List.iter (fun p -> try Sys.remove p with _ -> ()) [ body_path; err_path ];
+  { status; body = Buffer.contents all; curl_exit; curl_error }

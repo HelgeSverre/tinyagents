@@ -1,10 +1,8 @@
-(* Per-agent specialization: model + prompt template + toolset. *)
-
-type provider = Anthropic | Groq_
+(* Per-agent specialization: provider + model + prompt template + toolset. *)
 
 type spec = {
   kind : Config.agent_kind;
-  provider : provider;
+  provider : Config.provider;
   model : string;
   prompt_template : string;
   tools : Tool.registry;
@@ -28,16 +26,16 @@ let pick names = List.filter (fun (n, _) -> List.mem n names) all_tools
 
 let explorer_spec () : spec = {
   kind = Config.Explorer;
-  provider = Groq_;
-  model = Config.explorer_model ();
+  provider = Config.provider_for Config.Explorer;
+  model = Config.model_for Config.Explorer;
   prompt_template = Prompts.explorer;
   tools = pick [ "bash"; "grep"; "read"; "read_history" ];
 }
 
 let planner_spec () : spec = {
   kind = Config.Planner;
-  provider = Anthropic;
-  model = Config.planner_model ();
+  provider = Config.provider_for Config.Planner;
+  model = Config.model_for Config.Planner;
   prompt_template = Prompts.planner;
   tools = pick [ "grep"; "read"; "read_history";
                  "task_create"; "task_update"; "task_list"; "task_get_active";
@@ -46,8 +44,8 @@ let planner_spec () : spec = {
 
 let coder_spec () : spec = {
   kind = Config.Coder;
-  provider = Anthropic;
-  model = Config.coder_model ();
+  provider = Config.provider_for Config.Coder;
+  model = Config.model_for Config.Coder;
   prompt_template = Prompts.coder;
   tools = pick [ "bash"; "grep"; "read"; "write"; "read_history";
                  "task_create"; "task_update"; "task_list"; "task_get_active";

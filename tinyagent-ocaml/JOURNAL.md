@@ -162,3 +162,51 @@ Synthetic 50-turn session (`test/test_safe_buffer.exe`):
 → budget 60 000 tokens, 100 msgs of ~12.5k tokens each → 96 evicted, 4 kept.
 `read_history({query:"Question 3"})` returns 5 matching previews.
 `read_history({expand_index:3})` returns the full 50 kB entry.
+
+## 2026-11-30 — Two wire formats, providers per agent
+
+The spec dropped provider-specific clients. There are now exactly two wire
+formats, `openai` (Chat Completions) and `anthropic` (Messages), and every
+agent resolves its own provider and model from the environment. Default is
+`openai` / `gpt-6-luna` for all three agents.
+
+- **`groq.ml` became `openai.ml`.** Most of it was already Chat Completions;
+  Groq is now just an `OPENAI_BASE_URL`. The request gained
+  `stream_options.include_usage`, `max_completion_tokens` (gpt-6-luna 400s on
+  `max_tokens`) and `reasoning_effort: "none"` (it 400s on function tools at
+  any other effort). Usage now comes from the standard final chunk, not
+  Groq's `x_groq` side channel.
+- **`provider.ml` holds a `WIRE` module type** and picks a first-class module
+  per agent: `(module Openai)` or `(module Anthropic)`. The runtime never
+  matches on a provider again. This is the one place I wanted a module type
+  rather than a variant, and it reads well.
+- **The history needed repair, not just conversion.** `reconstruct_messages`
+  used to re-add every standalone `tool_use` entry next to the assistant
+  message that already held it, and it kept the explorer's entries inside the
+  coder's history. Neither showed up within a single turn (the loop uses its
+  in-memory history), only on the second TUI turn or on `--resume`. Now it
+  skips `tool_use` entries, drops everything between `delegate_start` and
+  `delegate_end`, and tags each tool_result with the caller's agent. A
+  `sanitize` pass before every request drops orphaned calls/results, merges
+  same-role neighbours and puts tool_results first, so a crashed turn or a
+  safe-buffer cut can't 400 either API.
+- **Errors became exceptions.** `Types.Provider_error` and
+  `Config.Missing_key` abort the turn, including from inside a `delegate`
+  (the delegate tool re-raises them rather than turning them into a tool
+  error). An error is no longer written into the log as assistant text.
+  `--prompt` maps them to exit 1 and 2.
+- **Curl reports the status on stderr** with `-w '%{stderr}…%{http_code}'`,
+  so a streamed body stays clean and an HTTP 400 JSON body is no longer
+  silently swallowed by the SSE parser. `http.ml` went from two functions to
+  one `post`.
+- `bash` now gets `/dev/null` as stdin. It used to inherit the terminal,
+  which is wrong in raw mode and could hang under `--prompt`.
+- `TINYAGENT_CONTEXT_WINDOW` (default 1M) replaces the per-model table, so
+  the safe buffer is 300k tokens by default.
+
+Smoke-tested against both real APIs, headless: `--debug-prompt`, a
+write+read turn, a delegate to the explorer, a `read_history` call, the same
+on `anthropic`/`claude-haiku-5-5`, coder on OpenAI with the explorer on
+Anthropic, `--resume` of an OpenAI session on Anthropic and the reverse, a
+trailing-slash base URL, and a missing key (exit 2). LOC went from 2707 to
+2695.

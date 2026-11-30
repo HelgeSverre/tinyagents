@@ -9,9 +9,9 @@ let () =
      through Session.load_entries to verify the manifest path works. *)
   let session =
     Session.create ~cwd:"/tmp" ~agent:"coder"
-      ~model:"claude-opus-4-7" () in
+      ~model:"gpt-6-luna" () in
   (* 50 pseudo-turns of ~50k chars each. Total ~5MB / ~1.25M tokens.
-     Budget is 30% of 200k = 60k tokens. We expect massive eviction. *)
+     Budget is 30% of TINYAGENT_CONTEXT_WINDOW (default 1M = 300k tokens). We expect massive eviction. *)
   let huge = String.make 50_000 'x' in
   let msgs = ref [] in
   for i = 1 to 50 do
@@ -34,7 +34,7 @@ let () =
       make_msg Config.Coder Assistant asst_text;
     ]
   done;
-  let budget = Config.safe_buffer_budget Config.Coder in
+  let budget = Config.safe_buffer_budget () in
   let (kept, evicted) = Runtime.apply_safe_buffer ~budget !msgs in
   Printf.printf "budget tokens: %d\n" budget;
   Printf.printf "total msgs   : %d\n" (List.length !msgs);

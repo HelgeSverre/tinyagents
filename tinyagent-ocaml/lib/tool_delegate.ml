@@ -30,7 +30,9 @@ let run (ctx : Tool.run_ctx) (input : Yojson.Safe.t) : Types.tool_result =
          | Some f ->
              let summary = f target brief in
              Types.ok_result summary)
-  with e -> Types.err_result (Printexc.to_string e)
+  with
+  | (Types.Provider_error _ | Config.Missing_key _) as e -> raise e   (* abort the turn *)
+  | e -> Types.err_result (Printexc.to_string e)
 
 let tool : Tool.t =
   { name = "delegate";

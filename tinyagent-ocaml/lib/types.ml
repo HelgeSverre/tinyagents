@@ -143,3 +143,16 @@ type delta =
   | D_message_stop of { stop_reason : stop_reason; usage : usage }
   | D_thinking of string
   | D_error of string
+
+(* One provider request, wire-format neutral. Tools are (name, description,
+   JSON Schema) triples straight from the registry. *)
+type request = {
+  system : string;
+  messages : message list;
+  tools : (string * string * Yojson.Safe.t) list;
+  model : string;
+}
+
+(* The provider answered with an error (HTTP status, `{"error":…}` body,
+   mid-stream error event) or curl failed. Aborts the turn. *)
+exception Provider_error of string

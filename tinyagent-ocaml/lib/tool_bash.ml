@@ -26,7 +26,10 @@ let run (ctx : Tool.run_ctx) (input : Yojson.Safe.t) : Types.tool_result =
       Unix.set_nonblock r;
       (* 2>&1 merge streams for simplicity. *)
       let argv = [| "/bin/bash"; "-lc"; cmd ^ " 2>&1" |] in
-      let pid = Unix.create_process "/bin/bash" argv Unix.stdin w w in
+      (* stdin is the user's terminal (or a pipe in --prompt mode): never hand it over. *)
+      let null = Unix.openfile "/dev/null" [ Unix.O_RDONLY ] 0 in
+      let pid = Unix.create_process "/bin/bash" argv null w w in
+      Unix.close null;
       Unix.close w;
       let buf = Buffer.create 4096 in
       let chunk = Bytes.create 8192 in

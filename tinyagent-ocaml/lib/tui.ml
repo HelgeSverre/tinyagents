@@ -97,7 +97,7 @@ type state = {
 
 let render_footer st =
   let top = st.rows - footer_height + 1 in
-  let budget = Config.context_window_for st.agent_kind in
+  let budget = Config.context_window () in
   let used = st.tokens_in + st.tokens_out in
   let status_line =
     Printf.sprintf "%s · %s · %s · %d/%d · %s"
@@ -176,10 +176,10 @@ let run_turn (st : state) (text : string) =
     content = `List [ Types.content_block_to_yojson (Types.Text text) ];
     usage = None; stop_reason = None;
   });
-  (try
-    let _ = Runtime.run_agent st.session spec history cb in ()
-  with e ->
-    out (Printf.sprintf "\n[agent error: %s]\n" (Printexc.to_string e)));
+  (try ignore (Runtime.run_agent st.session spec history cb) with
+   | Types.Provider_error msg -> out (Printf.sprintf "\n[error: %s]\n" msg)
+   | Config.Missing_key var -> out (Printf.sprintf "\n[error: %s is not set]\n" var)
+   | e -> out (Printf.sprintf "\n[agent error: %s]\n" (Printexc.to_string e)));
   st.history <- Session.reconstruct_messages st.session;
   st.tokens_in  <- st.session.tokens.input_tokens;
   st.tokens_out <- st.session.tokens.output_tokens;
