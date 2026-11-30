@@ -1,0 +1,4 @@
+# Ctrl-L clears the screen, reprints the status line and the line being edited.
+---
+type "keep"
+key CTRL-L

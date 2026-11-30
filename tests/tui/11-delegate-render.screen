@@ -1,0 +1,17 @@
+|~/work · coder · gpt-6-luna · 0/1M
+:K*
+|> look around
+:B1
+|  ∘ delegate(explorer, "list files")
+:.2m*
+|[explorer] two files
+:M10
+|  ∘ delegate → 9 chars
+:.2m*
+|[coder] done
+:C7
+|~/work · coder · gpt-6-luna · 1.2k/1M
+:K*
+|>
+:B1
+cursor 7,2

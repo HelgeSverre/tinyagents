@@ -1,0 +1,17 @@
+# Unknown escape sequences, stray control bytes, Tab and a lone Esc are swallowed.
+reply text "ok"
+user "abc"
+---
+type "a"
+raw "\u001b[99~"
+raw "\u001b[1;5A"
+raw "\u001bOX"
+key TAB
+raw "\u001d"
+type "b"
+key ESC
+sleep 200
+type "c"
+assert line "> abc"
+key ENTER
+wait prompt

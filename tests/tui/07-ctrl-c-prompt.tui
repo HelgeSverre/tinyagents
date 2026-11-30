@@ -1,0 +1,10 @@
+# Ctrl-C at the prompt discards the line (shown with ^C) and never exits.
+reply text "ok"
+user "real"
+---
+type "garbage"
+key LEFT LEFT
+key CTRL-C
+type "real"
+key ENTER
+wait prompt

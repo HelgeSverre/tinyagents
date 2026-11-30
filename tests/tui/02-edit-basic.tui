@@ -1,0 +1,15 @@
+# Backspace, left/right, insert mid-line, End.
+reply text "ok"
+user "abZxy!"
+---
+type "abcd"
+key BS BS
+type "xy"
+key LEFT LEFT
+type "Z"
+assert line "> abZxy"
+assert col 5
+key END
+type "!"
+key ENTER
+wait prompt

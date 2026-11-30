@@ -1,0 +1,16 @@
+# Backspace removes whole codepoints; cursor math uses display width (日 is 2 columns).
+reply text "ok"
+user "æøx日"
+---
+type "æøå日本"
+key BS
+assert line "> æøå日"
+assert col 7
+key LEFT
+assert col 5
+key BS
+type "x"
+assert line "> æøx日"
+assert col 5
+key ENTER
+wait prompt

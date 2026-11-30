@@ -1,0 +1,27 @@
+# Up/Down walk session history; Down past the newest entry restores the draft.
+reply text "ok"
+reply text "ok"
+reply text "ok"
+user "first"
+user "second"
+user "first!"
+---
+type "first"
+key ENTER
+wait prompt
+type "second"
+key ENTER
+wait prompt
+type "draft"
+key UP
+assert line "> second"
+key UP UP
+assert line "> first"
+key DOWN
+assert line "> second"
+key DOWN
+assert line "> draft"
+key CTRL-U UP UP
+type "!"
+key ENTER
+wait prompt

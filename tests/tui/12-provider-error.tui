@@ -1,0 +1,7 @@
+# A provider error prints error: <message> in red and returns to the prompt.
+reply error 500 "boom"
+user "hi"
+---
+type "hi"
+key ENTER
+wait prompt

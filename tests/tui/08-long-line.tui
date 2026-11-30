@@ -1,0 +1,13 @@
+# The line scrolls horizontally while editing; submit prints it in full (wrapping).
+size 40x12
+reply text "ok"
+user "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMN"
+---
+type "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMN"
+assert line "> nopqrstuvwxyz0123456789ABCDEFGHIJKLMN"
+assert col 39
+key HOME
+assert line "> abcdefghijklmnopqrstuvwxyz0123456789AB"
+assert col 2
+key ENTER
+wait prompt

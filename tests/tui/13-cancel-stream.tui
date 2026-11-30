@@ -1,0 +1,9 @@
+# Ctrl-C while a reply streams: [cancelled] on a fresh line, prompt back, usage unchanged.
+reply stall "partial"
+user "go"
+---
+type "go"
+key ENTER
+wait text "partial"
+key CTRL-C
+wait prompt

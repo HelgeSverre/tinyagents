@@ -1,0 +1,414 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pyte==0.8.2"]
+# ///
+"""Drive a tinyagent track in a real pseudo-terminal and compare the rendered screen.
+
+    scripts/tui-test <lang|binary> [scenario ...] [--show]
+
+Every scenario in tests/tui/<name>.tui is a keystroke script plus scripted provider
+replies; tests/tui/<name>.screen is the expected final screen (text, colors, cursor).
+The same scenario must render identically in every track (SPECIFICATION.md →
+Terminal interaction). A local stub server stands in for the provider, so no API key
+or network is used. --show prints the actual screen in golden format.
+"""
+from __future__ import annotations
+
+import fcntl, glob, http.server, json, os, pty, re, select, shlex, signal, struct
+import subprocess, sys, tempfile, termios, threading, time
+from pathlib import Path
+
+import pyte
+
+ROOT = Path(__file__).resolve().parent.parent
+TESTS = ROOT / "tests" / "tui"
+
+# ── stub provider ────────────────────────────────────────────────────────────
+
+USAGE = {"prompt_tokens": 1200, "completion_tokens": 34, "prompt_tokens_details": {"cached_tokens": 0}}
+
+
+class Stub:
+    def __init__(self) -> None:
+        self.queue: list[tuple] = []
+        self.calls = 0
+        stub = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a): ...
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                stub.calls += 1
+                reply = stub.queue.pop(0) if stub.queue else ("text", "(stub: no reply queued)")
+                kind = reply[0]
+                if kind == "error":
+                    body = json.dumps({"error": {"message": reply[2], "type": "stub"}}).encode()
+                    self.send_response(reply[1])
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                def ev(obj):
+                    self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode())
+                    self.wfile.flush()
+
+                if kind in ("text", "stall"):
+                    text = reply[1]
+                    third = max(1, len(text) // 3)
+                    for i in range(0, len(text), third):
+                        ev({"choices": [{"index": 0, "delta": {"content": text[i:i + third]}}]})
+                        time.sleep(0.02)
+                    if kind == "stall":
+                        try:
+                            while True:
+                                time.sleep(0.2)
+                                self.wfile.write(b": keepalive-free stall\n")  # comment lines are bytes but no data
+                                self.wfile.flush()
+                                time.sleep(60)
+                        except OSError:
+                            return
+                    ev({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+                elif kind == "tool":
+                    name, args = reply[1], reply[2]
+                    cid = f"call_{stub.calls}"
+                    ev({"choices": [{"index": 0, "delta": {"role": "assistant", "content": None, "tool_calls": [
+                        {"index": 0, "id": cid, "type": "function", "function": {"name": name, "arguments": ""}}]}}]})
+                    ev({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": args}}]}}]})
+                    ev({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+                ev({"choices": [], "usage": USAGE})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}/v1"
+
+
+# ── keys ─────────────────────────────────────────────────────────────────────
+
+KEYS = {
+    "ENTER": b"\r", "BS": b"\x7f", "DEL": b"\x1b[3~", "TAB": b"\t", "ESC": b"\x1b",
+    "LEFT": b"\x1b[D", "RIGHT": b"\x1b[C", "UP": b"\x1b[A", "DOWN": b"\x1b[B",
+    "HOME": b"\x1b[H", "END": b"\x1b[F", "CTRL-LEFT": b"\x1b[1;5D", "CTRL-RIGHT": b"\x1b[1;5C",
+    "ALT-B": b"\x1bb", "ALT-F": b"\x1bf",
+}
+KEYS.update({f"CTRL-{chr(c)}": bytes([c - 64]) for c in range(ord("A"), ord("Z") + 1)})
+
+STYLE = {  # (fg, bold) → letter; see SPECIFICATION.md → Colors
+    ("default", False): ".", ("default", True): "B", ("brightblack", False): "K",
+    ("cyan", True): "C", ("yellow", True): "Y", ("magenta", True): "M",
+    ("yellow", False): "y", ("red", False): "r", ("magenta", False): "m",
+}
+
+
+def style_of(ch) -> str:
+    return STYLE.get((ch.fg, ch.bold), "?")
+
+
+# ── scenario files ───────────────────────────────────────────────────────────
+
+def parse_tui(path: Path):
+    head, _, body = path.read_text().partition("\n---\n")
+    cfg = {"size": (80, 24), "files": {}, "replies": [], "users": [], "exit": None, "env": {}}
+    for line in head.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        word, _, rest = line.partition(" ")
+        if word == "size":
+            c, r = rest.split("x"); cfg["size"] = (int(c), int(r))
+        elif word == "file":
+            name, _, content = rest.partition(" ")
+            cfg["files"][name] = json.loads(content)
+        elif word == "env":
+            k, _, v = rest.partition("="); cfg["env"][k] = v
+        elif word == "reply":
+            kind, _, arg = rest.partition(" ")
+            if kind in ("text", "stall"):
+                cfg["replies"].append((kind, json.loads(arg)))
+            elif kind == "tool":
+                name, _, args = arg.partition(" ")
+                cfg["replies"].append(("tool", name, json.dumps(json.loads(args))))
+            elif kind == "error":
+                status, _, msg = arg.partition(" ")
+                cfg["replies"].append(("error", int(status), json.loads(msg)))
+        elif word == "user":
+            cfg["users"].append(json.loads(rest))
+        elif word == "exit":
+            cfg["exit"] = int(rest)
+    steps = [shlex.split(l, posix=False) for l in body.splitlines() if l.strip() and not l.strip().startswith("#")]
+    return cfg, steps
+
+
+def parse_screen(path: Path):
+    rows, styles, cursor = [], {}, None
+    for line in path.read_text().splitlines():
+        if line.startswith("|"):
+            rows.append(line[1:])
+        elif line.startswith(":"):
+            styles[len(rows) - 1] = expand_style(line[1:], len(rows[-1]))
+        elif line.startswith("cursor "):
+            r, c = line.split()[1].split(","); cursor = (int(r), int(c))
+    return rows, styles, cursor
+
+
+def expand_style(spec: str, width: int) -> str:
+    out = ""
+    for letter, count in re.findall(r"(.)(\d+|\*)", spec):
+        out += letter * (width - len(out) if count == "*" else int(count))
+    return out.ljust(width, ".")
+
+
+# ── running ──────────────────────────────────────────────────────────────────
+
+class Term:
+    def __init__(self, binary: str, cfg, stub: Stub, home: Path):
+        cols, rows = cfg["size"]
+        self.screen = pyte.Screen(cols, rows)
+        self.stream = pyte.ByteStream(self.screen)
+        work = home / "work"
+        work.mkdir(parents=True)
+        for name, content in cfg["files"].items():
+            (work / name).write_text(content)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("TINYAGENT_", "OPENAI_", "ANTHROPIC_", "NO_COLOR"))}
+        env.update(HOME=str(home), TERM="xterm-256color", LANG="en_US.UTF-8", LC_ALL="en_US.UTF-8",
+                   OPENAI_API_KEY="sk-stub", OPENAI_BASE_URL=stub.url, TINYAGENT_IDLE_TIMEOUT="20", COLUMNS=str(cols), LINES=str(rows))
+        env.update(cfg["env"])
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.chdir(work)
+            try:
+                os.execve(binary, [binary], env)
+            finally:
+                os._exit(127)
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        self.initial_mode = None
+        self.exit_status = None
+
+    def pump(self, quiet: float, limit: float, until=None) -> None:
+        last = time.time(); end = time.time() + limit
+        while time.time() < end:
+            r, _, _ = select.select([self.fd], [], [], 0.02)
+            if r:
+                try:
+                    data = os.read(self.fd, 65536)
+                except OSError:
+                    data = b""
+                if not data:
+                    self.reap(); return
+                self.stream.feed(data); last = time.time()
+            elif (until is None or until()) and time.time() - last >= quiet:
+                return
+            if self.reap():
+                return
+
+    def reap(self) -> bool:
+        if self.exit_status is None:
+            pid, st = os.waitpid(self.pid, os.WNOHANG)
+            if pid:
+                self.exit_status = os.waitstatus_to_exitcode(st)
+        return self.exit_status is not None
+
+    def send(self, data: bytes) -> None:
+        for b in data:
+            if self.reap():
+                return
+            try:
+                os.write(self.fd, bytes([b]))
+            except OSError:
+                self.reap(); return
+            time.sleep(0.004)
+
+    def cursor_line(self) -> str:
+        return self.screen.display[self.screen.cursor.y].rstrip()
+
+    def at_prompt(self) -> bool:
+        return self.cursor_line().startswith(">")
+
+    def snapshot(self):
+        rows = [r.rstrip() for r in self.screen.display]
+        while rows and not rows[-1]:
+            rows.pop()
+        styles = {}
+        for y, text in enumerate(rows):
+            line = self.screen.buffer[y]
+            styles[y] = "".join(style_of(line[x]) for x in range(len(text)))
+        return rows, styles, (self.screen.cursor.y, self.screen.cursor.x)
+
+    def mode_restored(self) -> bool | None:
+        try:
+            lflag = termios.tcgetattr(self.fd)[3]
+        except termios.error:
+            return None
+        return bool(lflag & termios.ICANON) and bool(lflag & termios.ECHO)
+
+    def close(self) -> None:
+        try:
+            os.kill(self.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            os.waitpid(self.pid, 0)
+        except ChildProcessError:
+            pass
+        os.close(self.fd)
+
+
+def compress(styles: str) -> str:
+    out = ""; i = 0
+    while i < len(styles):
+        j = i
+        while j < len(styles) and styles[j] == styles[i]:
+            j += 1
+        out += f"{styles[i]}{'*' if j == len(styles) else j - i}"; i = j
+    return out
+
+
+def render(rows, styles, cursor) -> str:
+    out = []
+    for y, text in enumerate(rows):
+        out.append("|" + text)
+        st = styles.get(y, "")
+        if st.strip("."):
+            out.append(":" + compress(st))
+    out.append(f"cursor {cursor[0]},{cursor[1]}")
+    return "\n".join(out)
+
+
+def user_messages(home: Path) -> list[str]:
+    files = sorted(glob.glob(str(home / ".tinyagent/sessions/*.jsonl")), key=os.path.getmtime)
+    msgs = []
+    for f in files:
+        for line in open(f, encoding="utf-8", errors="replace"):
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if e.get("type") == "message" and e.get("role") == "user":
+                c = e.get("content")
+                msgs.append("".join(b.get("text", "") for b in c) if isinstance(c, list) else str(c))
+    return msgs
+
+
+def run_scenario(binary: str, name: str, show: bool) -> tuple[bool, list[str]]:
+    cfg, steps = parse_tui(TESTS / f"{name}.tui")
+    stub = Stub(); stub.queue = list(cfg["replies"])
+    home = Path(tempfile.mkdtemp(prefix="tui-")).resolve() / "home"
+    home.mkdir()
+    term = Term(binary, cfg, stub, home)
+    problems: list[str] = []
+    try:
+        term.pump(quiet=0.4, limit=60, until=term.at_prompt)
+        for step in steps:
+            op, args = step[0], [a for a in step[1:]]
+            if op == "type":
+                term.send(json.loads(" ".join(args)).encode())
+            elif op == "paste":
+                term.send(b"\x1b[200~" + json.loads(" ".join(args)).encode() + b"\x1b[201~")
+            elif op == "raw":
+                term.send(json.loads(" ".join(args)).encode("latin-1"))
+            elif op == "key":
+                for k in args:
+                    term.send(KEYS[k])
+            elif op == "sleep":
+                time.sleep(int(args[0]) / 1000); continue
+            elif op == "wait":
+                what = args[0]
+                if what == "prompt":
+                    term.pump(quiet=0.4, limit=30, until=term.at_prompt)
+                elif what == "text":
+                    needle = json.loads(" ".join(args[1:]))
+                    term.pump(quiet=0.2, limit=30, until=lambda: any(needle in r for r in term.screen.display))
+                elif what == "exit":
+                    term.pump(quiet=0.2, limit=15, until=term.reap)
+                continue
+            elif op == "assert":
+                term.pump(quiet=0.25, limit=5)
+                if args[0] == "line":
+                    want = json.loads(" ".join(args[1:]))
+                    if term.cursor_line() != want:
+                        problems.append(f"line: want {want!r} got {term.cursor_line()!r}")
+                elif args[0] == "col":
+                    if term.screen.cursor.x != int(args[1]):
+                        problems.append(f"col: want {args[1]} got {term.screen.cursor.x} on {term.cursor_line()!r}")
+                continue
+            term.pump(quiet=0.25, limit=10)
+        term.pump(quiet=0.5, limit=10)
+        rows, styles, cursor = term.snapshot()
+        actual = render(rows, styles, cursor)
+        golden_path = TESTS / f"{name}.screen"
+        if show or not golden_path.exists():
+            print(f"── {name} (actual)\n{actual}")
+        if golden_path.exists():
+            erows, estyles, ecursor = parse_screen(golden_path)
+            for y in range(max(len(rows), len(erows))):
+                a = rows[y] if y < len(rows) else ""
+                e = erows[y] if y < len(erows) else ""
+                if a != e:
+                    problems.append(f"row {y}: want {e!r}\n{' ' * (9 + len(str(y)))}got  {a!r}")
+                    continue
+                es = estyles.get(y, "." * len(e)); as_ = styles.get(y, "")
+                bad = [x for x, ch in enumerate(e) if ch != " " and x < len(as_) and x < len(es) and es[x] != as_[x]]
+                if bad:
+                    problems.append(f"row {y} colors: want :{compress(es)} got :{compress(as_)}")
+            if ecursor and ecursor != cursor:
+                problems.append(f"cursor: want {ecursor} got {cursor}")
+        else:
+            problems.append("no golden file")
+        users = user_messages(home)
+        if cfg["users"] and users != cfg["users"]:
+            problems.append(f"user messages: want {cfg['users']} got {users}")
+        if cfg["exit"] is not None:
+            if term.exit_status != cfg["exit"]:
+                problems.append(f"exit: want {cfg['exit']} got {term.exit_status}")
+            if term.mode_restored() is False:
+                problems.append("terminal left in raw mode after exit")
+        elif term.exit_status is not None:
+            problems.append(f"process exited unexpectedly ({term.exit_status})")
+        if stub.queue:
+            problems.append(f"{len(stub.queue)} stub replies unused")
+    finally:
+        term.close()
+        stub.server.shutdown()
+    return not problems, problems
+
+
+def main() -> int:
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    show = "--show" in sys.argv
+    if not args:
+        print(__doc__.strip()); return 2
+    target, names = args[0], args[1:]
+    if os.path.sep in target or os.path.exists(target):
+        binary = os.path.abspath(target)
+    else:
+        res = subprocess.run([str(ROOT / "scripts/track.sh"), "bin", target], capture_output=True, text=True)
+        if res.returncode:
+            sys.stderr.write(res.stderr); return 2
+        binary = res.stdout.strip()
+    names = names or sorted(p.stem for p in TESTS.glob("*.tui"))
+    passed = 0
+    for name in names:
+        ok, problems = run_scenario(binary, name, show)
+        passed += ok
+        print(f"  {'pass' if ok else 'FAIL'}  {name}")
+        for p in problems:
+            print(f"        {p}")
+    print(f"tui-test: {passed} passed, {len(names) - passed} failed  ({binary})")
+    return 0 if passed == len(names) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

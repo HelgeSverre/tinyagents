@@ -1,0 +1,9 @@
+# Delegation: start line, the sub-agent's text with its own prefix, end line.
+reply tool delegate {"agent": "explorer", "brief": "list files"}
+reply text "two files"
+reply text "done"
+user "look around"
+---
+type "look around"
+key ENTER
+wait prompt

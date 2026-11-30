@@ -1,0 +1,22 @@
+# Ctrl-U, Ctrl-W, Home, Ctrl-K, Alt-B, Ctrl-A/E, Delete.
+reply text "ok"
+user "final end"
+---
+type "junk"
+key CTRL-U
+type "one two three"
+key CTRL-W
+assert line "> one two"
+key CTRL-W
+type "four"
+assert line "> one four"
+key HOME CTRL-K
+type "final words"
+key ALT-B CTRL-K
+type "end"
+key CTRL-A DEL CTRL-E
+assert line "> inal end"
+key CTRL-A
+type "f"
+key ENTER
+wait prompt

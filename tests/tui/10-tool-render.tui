@@ -1,0 +1,9 @@
+# A tool call and its result line, then the reply. Tool output itself is not echoed.
+file a.txt "alpha\n"
+reply tool read {"path": "a.txt"}
+reply text "done"
+user "read it"
+---
+type "read it"
+key ENTER
+wait prompt

@@ -1,0 +1,9 @@
+# Bracketed paste inserts literally; newline and tab become spaces and do not submit.
+reply text "ok"
+user "say line1 line2 x"
+---
+type "say "
+paste "line1\nline2\tx"
+assert line "> say line1 line2 x"
+key ENTER
+wait prompt

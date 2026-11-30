@@ -1,0 +1,10 @@
+# /help, an unknown command, an empty line, then Ctrl-D: exit 0 with the terminal restored.
+exit 0
+---
+type "/help"
+key ENTER
+type "/nope"
+key ENTER
+key ENTER
+key CTRL-D
+wait exit
