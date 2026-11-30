@@ -39,7 +39,7 @@ proc dispatch*(reg: ToolRegistry, name: string, input: JsonNode): ToolResult =
     return ToolResult(content: "tool error: " & e.msg, isError: true)
 
 proc toolsJson*(reg: ToolRegistry, names: seq[string]): JsonNode =
-  ## Emit the Anthropic `tools` array shape (OpenAI shape is derived in groq.nim).
+  ## Emit the Anthropic `tools` array shape (OpenAI shape is derived in providers/openai.nim).
   result = newJArray()
   for n in names:
     if not reg.entries.hasKey(n): continue

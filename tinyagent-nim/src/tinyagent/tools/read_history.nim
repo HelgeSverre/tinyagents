@@ -101,7 +101,8 @@ proc readHistoryTool*(input: JsonNode): ToolResult =
         buf &= "[" & $idx & "] " & previewOf(e) & "\n"
       inc shown
     inc idx
-  if buf.len == 0: buf = "(no matching entries)"
+  if buf.len == 0: buf = "(no matching entries)\n"
+  buf &= "(" & $entries.len & " entries in session, indices 0.." & $(entries.len - 1) & ")"
   ToolResult(content: buf, isError: false)
 
 proc spec*(): ToolSpec =
@@ -111,14 +112,12 @@ proc spec*(): ToolSpec =
     inputSchema: parseJson(schemaJson)
   )
 
-proc buildManifest*(sessionPath: string, keepRecent: int): string =
-  ## Returns a short, prompt-injectable summary of entries older than the
-  ## `keepRecent` most recent ones. Empty string if none are evicted.
-  let entries = loadEntries(sessionPath)
-  if entries.len <= keepRecent: return ""
-  let cutoff = entries.len - keepRecent
+proc buildManifest*(entries: seq[JsonNode], cutoff: int): string =
+  ## Prompt-injectable summary of entries [0, cutoff) — the ones that fell
+  ## out of the safe buffer. Empty string if nothing was evicted.
+  if cutoff <= 0: return ""
   var counts = initTable[string, int]()
-  for i in 0 ..< cutoff:
+  for i in 0 ..< min(cutoff, entries.len):
     let t = entries[i]{"type"}.getStr
     counts[t] = counts.getOrDefault(t) + 1
   var parts: seq[string] = @[]
@@ -128,4 +127,3 @@ proc buildManifest*(sessionPath: string, keepRecent: int): string =
     "Counts: " & parts.join(", ") & ".\n" &
     "Call `read_history` with {offset, limit, types?, role?, query?} or " &
     "{expand_index} to retrieve older content.\n"
-

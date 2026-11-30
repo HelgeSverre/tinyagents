@@ -1,50 +1,65 @@
-## Agent specs: model, prompt template (embedded at compile time), toolset.
+## Agent specs: provider + model resolution, embedded prompt, toolset.
 ##
 ## `staticRead` embeds the markdown prompts at build time so the released
 ## binary has zero runtime file dependencies.
 
-import std/[strutils, times]
+import std/[os, strutils, times]
 import ../core
+import ../providers/wire
 
 const
   promptExplorer* = staticRead("../../../prompts/explorer.md")
   promptPlanner*  = staticRead("../../../prompts/planner.md")
   promptCoder*    = staticRead("../../../prompts/coder.md")
 
-# Suggested defaults (overridable via env/CLI later).
-const
-  defaultExplorerModel* = "meta-llama/llama-4-scout-17b-16e-instruct"
-  defaultPlannerModel*  = "claude-opus-4-7"
-  defaultCoderModel*    = "claude-opus-4-7"
-
 type
-  Provider* = enum prAnthropic, prGroq
-
   AgentSpec* = object
     kind*: AgentKind
-    provider*: Provider
+    provider*: ProviderKind
     model*: string
     toolNames*: seq[string]
     promptTemplate*: string
 
+proc defaultModel*(p: ProviderKind, kind: AgentKind): string =
+  case p
+  of pkOpenai: "gpt-6-luna"
+  of pkAnthropic:
+    if kind == akExplorer: "claude-haiku-5-5" else: "claude-opus-5-5"
+
+proc firstEnv(names: varargs[string]): string =
+  for n in names:
+    let v = getEnv(n)
+    if v.len > 0: return v
+
+proc envPrefix(kind: AgentKind): string = "TINYAGENT_" & toUpperAscii($kind)
+
+proc resolveProvider*(kind: AgentKind): ProviderKind =
+  ## `TINYAGENT_<AGENT>_PROVIDER` -> `TINYAGENT_PROVIDER` -> openai.
+  ## Raises ValueError on an unknown value (a startup error).
+  let v = firstEnv(envPrefix(kind) & "_PROVIDER", "TINYAGENT_PROVIDER")
+  if v.len == 0: pkOpenai else: parseProvider(v)
+
+proc resolveModel*(kind: AgentKind, p: ProviderKind): string =
+  result = firstEnv(envPrefix(kind) & "_MODEL", "TINYAGENT_MODEL")
+  if result.len == 0: result = defaultModel(p, kind)
+
 proc agentSpec*(kind: AgentKind): AgentSpec =
+  let p = resolveProvider(kind)
+  result = AgentSpec(kind: kind, provider: p, model: resolveModel(kind, p))
   case kind
   of akExplorer:
-    AgentSpec(kind: kind, provider: prGroq, model: defaultExplorerModel,
-              toolNames: @["bash", "grep", "read", "read_history"],
-              promptTemplate: promptExplorer)
+    result.toolNames = @["bash", "grep", "read", "read_history"]
+    result.promptTemplate = promptExplorer
   of akPlanner:
-    AgentSpec(kind: kind, provider: prAnthropic, model: defaultPlannerModel,
-              toolNames: @["grep","read","read_history",
-                           "task_create","task_update","task_list","task_get_active",
-                           "delegate"],
-              promptTemplate: promptPlanner)
+    result.toolNames = @["grep", "read", "read_history",
+                         "task_create", "task_update", "task_list",
+                         "task_get_active", "delegate"]
+    result.promptTemplate = promptPlanner
   of akCoder:
-    AgentSpec(kind: kind, provider: prAnthropic, model: defaultCoderModel,
-              toolNames: @["bash","grep","read","write","read_history",
-                           "task_create","task_update","task_list","task_get_active",
-                           "delegate"],
-              promptTemplate: promptCoder)
+    result.toolNames = @["bash", "grep", "read", "write", "read_history",
+                         "task_create", "task_update", "task_list",
+                         "task_get_active", "delegate"]
+    result.promptTemplate = promptCoder
 
 proc renderPrompt*(tmpl, pwd, gitBranch, model, tasksMd, toolsMd: string): string =
   result = tmpl

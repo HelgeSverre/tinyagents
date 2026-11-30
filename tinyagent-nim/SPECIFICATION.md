@@ -6,7 +6,7 @@ This is the reference copy. The full, authoritative spec lives at:
 
 ## Summary
 
-- **Agents**: explorer (Groq llama-4-scout), planner (Opus 4.7), coder (Opus 4.7, default)
+- **Agents**: explorer, planner, coder (default) — provider/model per agent, default `openai` / `gpt-6-luna` (see root SPECIFICATION.md → Providers)
 - **No modes, no permission prompts** — YOLO by design
 - **Sessions**: append-only JSONL at `~/.tinyagent/sessions/<ulid>.jsonl`; sibling `<ulid>.meta.json` for mutable metadata
 - **Tasks**: `~/.tinyagent/sessions/<ulid>/tasks-<uuid>.json`; single active

@@ -7,7 +7,7 @@ Notes, tradeoffs, and surprises from implementing the tinyagent spec in Nim 2.2.
 All eight steps of the spec are implemented end-to-end.
 
 - `just build` green, no warnings.
-- `just build-release` produces a **549 KB** single binary (arm64 macOS).
+- `just build-release` produces a **580 KB** single binary (arm64 macOS).
 - Cold start: **~4.5 ms** (`tinyagent --help`). The spec targets <300 ms; we're 70× under.
 - Stdlib-only. Zero nimble dependencies after step 1.
 
@@ -165,3 +165,42 @@ binary       549 KB (release -d:lto --opt:speed)
 cold start     4.5 ms
 first token  ~350 ms (Anthropic Opus, not our latency)
 ```
+
+## 2026-11-30 — Two wire formats, per-agent resolution
+
+The spec dropped provider-specific clients: there are now exactly two wire
+formats, `openai` (Chat Completions) and `anthropic` (Messages), each with a
+base URL, and every agent resolves its own provider and model from the
+environment. Default is `openai` / `gpt-6-luna` everywhere.
+
+- `providers/groq.nim` is gone. Its OpenAI converter lived on as
+  `providers/openai.nim`; the shared types (`ProviderKind`, `ProviderRequest`,
+  `Delta`, the `sseData` iterator) moved out of `anthropic.nim` into
+  `providers/wire.nim`, and `providers.nim` is the one `case` on the provider.
+  `app.nim` lost its two thread trampolines and two request builders: one
+  `Thread[StreamJob]`, one `createThread(thr, providers.runStream, job)`.
+- The request carries the session's Anthropic-shaped messages untouched; each
+  wire module converts on the way out. That is what makes mixed providers and
+  cross-provider `--resume` free: the log never learns who produced a block.
+  Verified both directions (openai session resumed on haiku and vice versa).
+- Trap: OpenAI sends `finish_reason` in a chunk *before* the usage chunk. The
+  old loop stopped at the first Stop delta and dropped usage. Both streams
+  now remember the stop reason and send a single Stop at `[DONE]` / EOF.
+- `gpt-6-luna` needs `reasoning_effort: "none"` and `max_completion_tokens`
+  or it 400s on function tools. `OPENAI_REASONING_EFFORT=` (empty) omits the
+  field; `existsEnv` tells empty from unset.
+- Keys are read in the main thread when the request is built and travel in
+  `ProviderRequest`, so the first request raises `MissingKeyError` for every
+  provider any agent resolves to — before a delegate could swallow it as a
+  tool error.
+- The safe buffer is sized from `TINYAGENT_CONTEXT_WINDOW` (default 1M) and
+  the manifest is now derived from the actual cut instead of a fixed
+  "last 30 entries". The cut also slides forward to a real user turn, so the
+  buffer never opens on an orphaned `tool_result` (400 on both APIs).
+- `--batch` became the spec's `--prompt`, with exit codes 0/1/2 and
+  `session: <path>` on stderr. It also combines with `--resume`.
+- `read_history` now appends the session's total entry count; with
+  `limit: 1` the model otherwise answered "1 entry".
+
+Source went from 2388 to 2243 lines. Release binary 580 KB, cold start still
+~4.5 ms.
