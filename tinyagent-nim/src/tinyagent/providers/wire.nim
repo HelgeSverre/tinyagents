@@ -4,7 +4,7 @@
 ## Requests carry the session's provider-neutral (Anthropic-shaped) messages
 ## and tool schemas; each wire module converts them on the way out.
 
-import std/[json, os, strutils, asyncdispatch, httpclient, times]
+import std/[json, os, strutils, asyncdispatch, asyncnet, httpcore, net, times, uri]
 import ../core
 
 type
@@ -96,16 +96,34 @@ proc errorMessage*(body: string): string =
   except CatchableError: discard
   body
 
+proc httpErrorMessage*(code: int, body: string): string =
+  ## A non-2xx response shows the provider's `error.message` only; a body
+  ## without one falls back to the status and the raw body.
+  try:
+    let m = parseJson(body){"error"}{"message"}.getStr
+    if m.len > 0: return m
+  except CatchableError: discard
+  "http " & $code & (if body.strip.len > 0: ": " & body.strip else: "")
+
 # ---------------------------------------------------------------------------
-# Streaming POST. The sync HttpClient reads the whole body before `request`
-# returns, so tokens would arrive all at once; AsyncHttpClient's bodyStream
-# yields chunks as they come. The worker thread drives its own dispatcher in
-# 50 ms slices so a cancel lands even while a read is pending.
+# Streaming POST. std/httpclient can't stream a body framed by
+# `Connection: close` (it reads it in 4000-byte blocks), so this is a small
+# HTTP/1.1 client over an unbuffered `AsyncSocket`: every `recv` returns
+# whatever the OS has, which is what token streaming needs. The worker thread
+# drives its own dispatcher in 50 ms slices so a cancel lands even while a
+# read is pending.
 
 type
+  Framing = enum
+    frClose, frLength, frChunked
+
   SseResponse* = ref object
-    client: AsyncHttpClient
-    resp: AsyncResponse
+    sock: AsyncSocket
+    buf: string         ## received, not yet consumed bytes
+    eof: bool
+    framing: Framing
+    left: int           ## bytes left in the body (frLength) or chunk (frChunked)
+    bodyDone: bool
     code*: int          ## HTTP status; 0 if cancelled or stalled before headers
     errorBody*: string  ## body of a non-2xx response (JSON, not SSE)
     idleSecs*: int      ## the idle timeout in force
@@ -133,31 +151,129 @@ proc settle[T](f: Future[T], cancel: ptr bool, idleSecs: int): Settled =
     poll(50)
   seDone
 
+when defined(ssl):
+  var sslCtx {.threadvar.}: SslContext
+
+proc wait[T](r: SseResponse, f: Future[T], cancel: ptr bool): bool =
+  ## True once `f` completed; false on cancel or stall (recorded).
+  case settle(f, cancel, r.idleSecs)
+  of seDone: true
+  of seCancelled: false
+  of seIdle:
+    r.stalled = true
+    false
+
+proc fill(r: SseResponse, cancel: ptr bool): bool =
+  ## Reads whatever arrives next into `buf`. False on cancel, stall or EOF.
+  if r.eof: return false
+  let f = r.sock.recv(16384)
+  if not r.wait(f, cancel): return false
+  let data = f.read
+  if data.len == 0:
+    r.eof = true
+    return false
+  r.buf.add data
+  true
+
+proc takeLine(r: SseResponse, cancel: ptr bool, line: var string): bool =
+  ## One CRLF-terminated line (without the CRLF).
+  while true:
+    let nl = r.buf.find("\r\n")
+    if nl >= 0:
+      line = r.buf[0 ..< nl]
+      r.buf = r.buf[nl + 2 .. ^1]
+      return true
+    if not r.fill(cancel): return false
+
+proc readBody(r: SseResponse, cancel: ptr bool): string =
+  ## The next piece of the decoded body; "" when it is over (or cancelled /
+  ## stalled, see the flags).
+  if r.bodyDone: return ""
+  case r.framing
+  of frClose:
+    if r.buf.len == 0 and not r.fill(cancel):
+      r.bodyDone = true
+      return ""
+    result = move r.buf
+    r.buf = ""
+  of frLength, frChunked:
+    if r.framing == frChunked and r.left == 0:
+      var line: string
+      if not r.takeLine(cancel, line): (r.bodyDone = true; return "")
+      if line.len == 0 and not r.takeLine(cancel, line): (r.bodyDone = true; return "")
+      try: r.left = parseHexInt(line.split(';')[0].strip)
+      except ValueError: r.left = 0
+    if r.left == 0:
+      r.bodyDone = true
+      return ""
+    if r.buf.len == 0 and not r.fill(cancel):
+      r.bodyDone = true
+      return ""
+    let n = min(r.left, r.buf.len)
+    result = r.buf[0 ..< n]
+    r.buf = r.buf[n .. ^1]
+    r.left -= n
+
 proc postStream*(url: string, headers: HttpHeaders, body: string,
                  cancel: ptr bool): SseResponse =
-  ## Connecting and waiting for the response headers count as idle time:
-  ## AsyncHttpClient has no separate connect phase to time out.
-  result = SseResponse(client: newAsyncHttpClient(), idleSecs: idleTimeout())
-  result.client.headers = headers
-  let f = result.client.request(url, HttpPost, body = body)
-  case settle(f, cancel, result.idleSecs)
-  of seCancelled: return
-  of seIdle:
-    result.stalled = true
+  ## Connecting and waiting for the response headers count as idle time.
+  result = SseResponse(idleSecs: idleTimeout())
+  let u = parseUri(url)
+  let https = u.scheme == "https"
+  let port = if u.port.len > 0: parseInt(u.port) elif https: 443 else: 80
+  let dialing = asyncnet.dial(u.hostname, Port(port), buffered = false)
+  if not result.wait(dialing, cancel): return
+  result.sock = dialing.read
+  if https:
+    when defined(ssl):
+      if sslCtx == nil: sslCtx = newContext(verifyMode = CVerifyPeer)
+      sslCtx.wrapConnectedSocket(result.sock, handshakeAsClient, u.hostname)
+    else:
+      raise newException(IOError, "https needs a build with -d:ssl")
+  var path = (if u.path.len > 0: u.path else: "/")
+  if u.query.len > 0: path &= "?" & u.query
+  var head = "POST " & path & " HTTP/1.1\r\nHost: " & u.hostname &
+             (if u.port.len > 0: ":" & u.port else: "") & "\r\n" &
+             "Content-Length: " & $body.len & "\r\nConnection: close\r\n"
+  for k, v in headers: head &= k & ": " & v & "\r\n"
+  let sending = result.sock.send(head & "\r\n" & body)
+  if not result.wait(sending, cancel): return
+  sending.read
+  # Status line and headers.
+  var line: string
+  if not result.takeLine(cancel, line):
+    if result.eof: raise newException(IOError, "connection closed before a response")
     return
-  of seDone: discard
-  result.resp = f.read
-  result.code = result.resp.code.int
-  if result.code div 100 != 2:
-    let b = result.resp.body
-    case settle(b, cancel, result.idleSecs)
-    of seDone: result.errorBody = b.read
-    of seIdle: result.stalled = true
-    of seCancelled: discard
+  let parts = line.splitWhitespace
+  let code = (if parts.len >= 2: parseInt(parts[1]) else: 0)
+  var length = -1
+  while true:
+    if not result.takeLine(cancel, line):
+      if result.eof: raise newException(IOError, "connection closed in the response headers")
+      return
+    if line.len == 0: break
+    let colon = line.find(':')
+    if colon < 0: continue
+    let (k, v) = (line[0 ..< colon].strip.toLowerAscii, line[colon + 1 .. ^1].strip)
+    if k == "transfer-encoding" and "chunked" in v.toLowerAscii:
+      result.framing = frChunked
+    elif k == "content-length" and result.framing != frChunked:
+      length = parseInt(v)
+      result.framing = frLength
+  if result.framing == frLength: result.left = length
+  result.code = code
+  if code div 100 != 2:
+    var b = ""
+    while true:
+      let piece = result.readBody(cancel)
+      if piece.len == 0: break
+      b.add piece
+    if result.stalled or (cancel != nil and cancel[]): return
+    result.errorBody = b
 
 proc close*(r: SseResponse) =
-  ## Closing the client drops the socket, also mid-read after a stall.
-  if r != nil and r.client != nil: r.client.close()
+  ## Closing drops the socket, also mid-read after a stall.
+  if r != nil and r.sock != nil and not r.sock.isClosed: r.sock.close()
 
 proc stallMessage*(r: SseResponse, p: ProviderKind): string =
   "no data from " & $p & " for " & $r.idleSecs & "s"
@@ -169,17 +285,11 @@ iterator sseData*(r: SseResponse, cancel: ptr bool): string =
   var data = ""
   var done = false
   while not done:
-    let f = r.resp.bodyStream.read()
-    case settle(f, cancel, r.idleSecs)
-    of seDone: discard
-    of seCancelled: break
-    of seIdle:
-      r.stalled = true
-      break
-    let (more, chunk) = f.read
-    if more:
+    let chunk = r.readBody(cancel)
+    if chunk.len > 0:
       pending.add chunk
     else:
+      if r.stalled or (cancel != nil and cancel[]): break
       done = true
       pending.add "\n\n"   # flush a final event that lacks its blank line
     var start = 0

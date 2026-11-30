@@ -76,8 +76,7 @@ proc runStream*(job: StreamJob) =
       send(ch, Delta(kind: dkStop, reason: "cancelled"))
       return
     if resp.code div 100 != 2:
-      send(ch, Delta(kind: dkError, message: "http " & $resp.code & ": " &
-                     errorMessage(resp.errorBody)))
+      send(ch, Delta(kind: dkError, message: httpErrorMessage(resp.code, resp.errorBody)))
       send(ch, Delta(kind: dkStop, reason: "error"))
       return
     var toolIds: seq[string] = @[]   # content-block index -> tool call id

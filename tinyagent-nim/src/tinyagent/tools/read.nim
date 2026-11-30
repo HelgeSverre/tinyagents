@@ -37,16 +37,18 @@ proc readTool*(input: JsonNode): ToolResult =
     return ToolResult(content: "read error: " & e.msg, isError: true)
   if looksBinary(raw):
     return ToolResult(content: "binary file rejected: " & path, isError: true)
-  let all = raw.splitLines
+  var all = raw.split('\n')
+  if all.len > 0 and all[^1].len == 0: all.setLen(all.len - 1)  # "a\n" is one line
   let start = max(0, offset)
   let stop  = min(all.len, start + limit)
   var buf = newStringOfCap(min(raw.len, 64 * 1024))
   for i in start ..< stop:
     buf.add all[i]
-    buf.add '\n'
+    # The file's own last line may lack its newline; keep it that way.
+    if i < all.len - 1 or raw.endsWith("\n"): buf.add '\n'
   let (body, trunc, orig) = truncateOutput(buf)
   ToolResult(content: body, isError: false, truncated: trunc, originalBytes: orig,
-             summary: $(stop - start) & " lines")
+             summary: $lineCount(buf) & " lines")
 
 proc spec*(): ToolSpec =
   ToolSpec(

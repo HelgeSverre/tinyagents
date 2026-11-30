@@ -106,7 +106,6 @@ proc bashTool*(input: JsonNode): ToolResult =
         var chunk = newString(n)
         copyMem(addr chunk[0], addr buf[0], n)
         if output.len < 4 * maxToolBytes: output.add chunk
-        if gToolEcho != nil: gToolEcho(chunk)
         continue
       if n == 0: break     # every writer closed the pipe
     if not exited and waitpid(pid, status, WNOHANG) == pid:
@@ -125,9 +124,7 @@ proc bashTool*(input: JsonNode): ToolResult =
     return ToolResult(content: "[cancelled by user]", isError: true,
                       summary: "cancelled")
   let (body, trunc, _) = truncateOutput(output)
-  var lines = 0
-  for line in output.splitLines:
-    if line.len > 0: inc lines
+  let lines = lineCount(output)
   # A non-zero exit is an ordinary result: content ends `exit=<n>` and
   # is_error stays false. Only a timeout (or failure to spawn) is an error.
   let sep = if body.len == 0 or body.endsWith("\n"): "" else: "\n"

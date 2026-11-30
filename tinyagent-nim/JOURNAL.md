@@ -337,3 +337,55 @@ chunk then sleeps: with `TINYAGENT_IDLE_TIMEOUT=3` both wire formats print
 holds only `session_start` + the user message. A server that accepts and
 never answers also fails at 3 s. The spec's separate 30 s connect timeout
 is not implemented (see README deviations).
+
+## 2026-11-30 — Prompt line editor, cell-exact rendering
+
+The spec replaced "plain `readLine` REPL" with a built-in prompt line editor
+and a transcript that has to match the other tracks cell for cell
+(`scripts/tui-test`, 15 pty scenarios against golden screens). Nim went
+from 0/15 to 15/15.
+
+- `lineedit.nim` (~360 lines) is the only raw-mode code. Bytes are decoded
+  into a `Key` variant object (`kkInsert` carries a `Rune`, `kkPaste` a
+  `seq[Rune]`, the rest carry nothing) and one `case` in `readLine` applies
+  it to a `seq[Rune]` buffer. ESC handling: `poll` with a 50 ms window for a
+  lone ESC, CSI read as params + final byte and looked up in a small
+  `case`, so every unknown sequence is consumed whole. `std/termios` has no
+  `ECHOCTL`; one `importc` line fixes that. `raise` is a Nim keyword, so the
+  SIGTERM/SIGHUP handler re-raises with `kill(getpid(), sig)`.
+- Terminal restore runs on every path: `defer` in `readLine` (back to
+  cooked, ECHOCTL cleared, before the turn), `addExitProc` (every `quit`),
+  and an async-signal-safe SIGTERM/SIGHUP handler (`tcsetattr` + bracketed
+  paste off, then die by the signal). Checked in a pty: raw while editing,
+  ICANON/ECHO/ECHOCTL back after SIGTERM and SIGHUP.
+- Trap: the kernel echoes `^C` in cooked mode (ECHOCTL is in the default
+  pty flags), so a cancelled stream rendered `[coder] partial^C`. The spec
+  now says to clear ECHOCTL while a turn runs; done in `turnMode`.
+- Trap: the stub provider answers with `Connection: close` and neither
+  length nor chunking. `AsyncHttpClient` reads such a body with
+  `recvFull(4000)`, so nothing reached the screen until the server closed,
+  and the "cancel a stalled stream" scenario never saw `partial`. Real
+  providers use chunked encoding, which is why the smoke test never
+  noticed. The streaming path is now a small HTTP/1.1 client over an
+  unbuffered `AsyncSocket` (`recv` returns what the OS has) with chunked,
+  Content-Length and close framing, TLS via `wrapConnectedSocket` with
+  SNI. The sync `HttpClient` stays for `--debug-prompt`. The binary shrank
+  from 915 KB to 747 KB.
+- Transcript fixes: `error: <message>` shows the provider's `error.message`
+  only (no `http 500:` prefix); tool output is no longer echoed; `read` and
+  `bash` count lines by the spec's rule (`"alpha\n"` is 1 line, it was 2,
+  and `read` also stopped appending a phantom empty last line to the
+  content); `/help` is exactly three lines; status numbers round half up
+  in integer arithmetic (`1.2k`, `1M`). A sub-agent's provider error is
+  printed once, in `∘ delegate → error: <message>`, and ends the caller's
+  turn; a sub-agent loop cap is an error result and the caller continues.
+- Colors are now named by role in `term.nim` (`gray` 90, `yellow` 33,
+  `red` 31, `magenta` 35, `agentTag` for the bold prefixes); `dim` (SGR 2)
+  is gone.
+- Harness/spec issues found on the way, fixed upstream (b1497bd): pyte
+  calls SGR 33 "brown", so no output could match the golden's yellow; the
+  ECHOCTL gap above; the harness counted the sub-agent's brief (logged as
+  an explorer-tagged user message, as before) as a coder user message.
+
+Source 2465 → 2973 lines. Cold start 4.5 ms (release, `--help`), well
+under the 300 ms budget.

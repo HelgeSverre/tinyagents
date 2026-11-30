@@ -53,22 +53,31 @@ non-`end_turn` ending, 2 usage/configuration error.
 
 ### Interactive REPL
 
-A plain line loop: the status line (`cwd · agent · model · used/budget`) is
-always the first line printed, then a `> ` prompt read with `readLine`, the
-reply and tool calls streamed inline in the spec's transcript format
-(`[coder] …`, `  ⊙ bash(ls)`, `    → exit=0 · 4 lines`, `  ∘ delegate(…)`).
-`<used>` is in+out of the session agent's latest assistant message. A resumed
-session replays its earlier turns after the status line. No raw mode, no
-cursor movement; color only when stdout is a TTY and `NO_COLOR` is unset or
-empty.
+The status line (`cwd · agent · model · used/budget`, numbers as `1.2k` /
+`1M`) is always the first line, then a `> ` prompt. The reply and tool calls
+stream inline in the spec's transcript format (`[coder] …`,
+`  ⊙ bash(ls)`, `    → exit=0 · 4 lines`, `  ∘ delegate(…)`); tool output
+itself is not echoed. Color only when stdout is a TTY and `NO_COLOR` is unset
+or empty.
 
+When stdin and stdout are both TTYs the prompt is the built-in line editor
+(`src/tinyagent/lineedit.nim`): raw mode only while editing, bracketed
+paste, UTF-8 aware, horizontal scrolling instead of wrapping, session
+history. Otherwise (pipes, the smoke test) a plain `readLine`.
+
+- Editing — Backspace/Ctrl-H, Delete, ←/→ (Ctrl-B/F), Ctrl-←/→ and
+  Alt-B/F (words), Home/End (Ctrl-A/E), Ctrl-U/K/W, ↑/↓ (Ctrl-P/N) history,
+  Ctrl-L clear screen
 - Enter — submit the line
-- Ctrl-C — while a request or tool runs: cancel it (the `bash` command's
-  process group gets SIGTERM, then SIGKILL after 2 s), print `[cancelled]`
-  and return to the prompt; at the idle prompt: exit 0. In `--prompt` mode
-  it cancels the turn and exits 1.
-- Ctrl-D / `/exit` / `/quit` — exit 0
-- `/help` — list the commands; any other `/…` prints `unknown command`
+- Ctrl-C — at the prompt: discard the line (shown with `^C`), never exits;
+  while a request or tool runs: cancel it (the `bash` command's process
+  group gets SIGTERM, then SIGKILL after 2 s), print `[cancelled]` and
+  return to the prompt. Piped stdin: Ctrl-C at the idle read exits 0. In
+  `--prompt` mode it cancels the turn and exits 1.
+- Ctrl-D on an empty line / `/exit` / `/quit` — exit 0, terminal restored
+  (also on SIGTERM/SIGHUP while editing)
+- `/help` — prints `/help`, `/exit`, `/quit`; any other `/…` prints
+  `unknown command`
 
 The session file is created on its first entry, so a session that never
 sends anything (or stops on a missing key, exit 2) leaves no file.
@@ -112,9 +121,10 @@ src/
   tinyagent/
     core.nim                    # sum types, ULID, truncation, content blocks
     term.nim                    # TTY/NO_COLOR-gated color + SIGINT handler
+    lineedit.nim                # prompt line editor (raw mode, keys, scroll, history)
     app.nim                     # request rebuild/repair, agent loop, REPL
     providers.nim               # picks the wire format for a request
-    providers/wire.nim          # ProviderKind, ProviderRequest, Delta, async SSE reader
+    providers/wire.nim          # ProviderKind, ProviderRequest, Delta, streaming HTTP/1.1 + SSE reader
     providers/{openai,anthropic}.nim  # body builders + stream parsers
     session/log.nim             # JSONL writer + loader (no sidecar meta)
     tools/{read,write,bash,grep,task,read_history,delegate,registry}.nim
@@ -124,17 +134,17 @@ prompts/{explorer,planner,coder}.md   # embedded via staticRead
 
 ## Perf
 
-- Cold start: **~4.0 ms** (`tinyagent --help`, hyperfine, release build; 4.4 ms debug).
-- Binary size: **915 KB** (arm64 macOS, `-d:release -d:lto --opt:speed`; asyncdispatch costs ~300 KB).
+- Cold start: **~4.5 ms** (`tinyagent --help`, hyperfine, release build; 4.3 ms debug).
+- Binary size: **747 KB** (arm64 macOS, `-d:release -d:lto --opt:speed`).
 - Single binary, no runtime dependencies apart from `rg` for the `grep` tool.
 
 ## Notable deviations from SPEC
 
-- No Esc-to-cancel (it needs raw mode); Ctrl-C covers cancel.
-- No separate 30 s connect timeout: `AsyncHttpClient` doesn't expose the
-  connect phase, so connecting and waiting for the response headers share
-  the idle timeout (120 s by default). A dead host still fails; it just
-  takes the idle timeout instead of 30 s.
+- No separate 30 s connect timeout: connecting and waiting for the response
+  headers share the idle timeout (120 s by default). A dead host still
+  fails; it just takes the idle timeout instead of 30 s.
+- SIGTERM/SIGHUP restore the terminal and then re-raise the signal, so the
+  process dies by that signal (no exit code is specified).
 - Optional `~/.tinyagent/config.toml` is not read; environment only.
 - SIGINT is handled even when the parent started us with it ignored (a C
   `sigaction` overrides `SIG_IGN`), so there is no startup warning for that
@@ -146,10 +156,12 @@ memory; `$` recursion on enum types).
 
 ## Known traps avoided
 
-- The sync `HttpClient.request` reads the whole body before returning, so
-  "streaming" through it shows the reply all at once. The SSE reader uses
-  `AsyncHttpClient` on the worker thread and drives the dispatcher in 50 ms
-  slices, which also lets Ctrl-C land mid-read.
+- The sync `HttpClient.request` reads the whole body before returning, and
+  `AsyncHttpClient` reads a `Connection: close` body (no length, not
+  chunked) in 4000-byte blocks, so neither streams every server. The SSE
+  reader is a ~150-line HTTP/1.1 client over an unbuffered `AsyncSocket`
+  (chunked, Content-Length and close framing) on the worker thread, driving
+  the dispatcher in 50 ms slices, which also lets Ctrl-C land mid-read.
 - `std/osproc` can't create a process group, its `readLine` is 100× slower
   than C (issue #9975) and `errorStream` deadlocks under back-pressure. The
   `bash` tool calls `posix_spawn` directly: `bash -c`, stdin `/dev/null`,

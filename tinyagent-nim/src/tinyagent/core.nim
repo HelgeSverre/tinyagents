@@ -183,6 +183,12 @@ proc writePrivateFile*(path, content: string) =
   writeFile(path, content)
   setFilePermissions(path, {fpUserRead, fpUserWrite})
 
+proc lineCount*(s: string): int =
+  ## The transcript's `<k> lines`: one per `\n`, plus one for an unterminated
+  ## last line (`"alpha\n"` → 1, `""` → 0).
+  result = s.count('\n')
+  if s.len > 0 and s[^1] != '\n': inc result
+
 proc clip*(s: string, n: int): string =
   ## At most `n` characters (runes, not bytes): longer → first n-1 + `…`;
   ## newlines become spaces — the transcript's one-line summaries.
@@ -203,4 +209,3 @@ var
   gCancel* {.volatile.}: bool    ## set by SIGINT while a turn is in flight
   gBusy* {.volatile.}: bool      ## a request or tool is in flight
   gChildPgid* {.volatile.}: int32 ## process group of the running `bash` command
-  gToolEcho*: proc(s: string) {.closure.}  ## streams tool output inline

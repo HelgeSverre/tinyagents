@@ -8,10 +8,12 @@
 ##   - `debugPrompt` (`--debug-prompt`), `runPrompt` (`--prompt`) and
 ##     `runInteractive` (the plain line-based REPL).
 
-import std/[json, strutils, options, tables, sets, os, strformat, sequtils, unicode]
+import std/[json, strutils, options, tables, sets, os, sequtils, unicode]
 
 import ./core
 import ./term
+import ./lineedit
+import std/posix
 import ./session/log
 import ./providers
 import ./tools/registry
@@ -196,10 +198,12 @@ type
     blocks: seq[ContentBlock]
     stopReason: string
     usage: Usage
+    error: string        ## the provider's message when stopReason == "error"
 
   TurnResult* = object
     text*: string
-    stopReason*: string
+    stopReason*: string  ## end_turn | tool_use | max_tokens | error | cancelled | loop_cap
+    error*: string       ## message for "error" / "loop_cap", not yet printed when nested
 
 proc runStreamLoop(ch: ptr Channel[Delta], jobCancel: ptr bool, agent: AgentKind,
                    emit: Emit): StreamOutcome =
@@ -235,7 +239,7 @@ proc runStreamLoop(ch: ptr Channel[Delta], jobCancel: ptr bool, agent: AgentKind
         let shown = d.text.strip(trailing = false)
         if shown.len > 0:
           if not atLineStart: put("\n")
-          put(cyan("[" & $agent & "]") & " " & shown)
+          put(agentTag($agent) & " " & shown)
           inBlock = true
     of dkToolUseStart:
       if currentText.len > 0:
@@ -254,8 +258,8 @@ proc runStreamLoop(ch: ptr Channel[Delta], jobCancel: ptr bool, agent: AgentKind
       result.usage.outTok    = max(result.usage.outTok, d.usage.outTok)
       result.usage.cacheRead = max(result.usage.cacheRead, d.usage.cacheRead)
     of dkError:
-      if not atLineStart: put("\n")
-      put(red("error: " & d.message) & "\n")
+      # Printed by the caller: once, and in the delegate line when nested.
+      if result.error.len == 0: result.error = d.message
     of dkStop:
       result.stopReason = d.reason
       break
@@ -318,23 +322,6 @@ proc writeOut(s: string) =
   stdout.write(s)
   stdout.flushFile
 
-var echoAtLineStart = true
-
-proc echoTool(s: string) =
-  ## Streamed `bash` output: four spaces of indent per line, dimmed on a TTY.
-  var o = newStringOfCap(s.len + 16)
-  for c in s:
-    if echoAtLineStart:
-      o.add "    "
-      echoAtLineStart = false
-    o.add c
-    if c == '\n': echoAtLineStart = true
-  writeOut(dim(o))
-
-proc endEcho() =
-  if not echoAtLineStart: writeOut("\n")
-  echoAtLineStart = true
-
 proc argSummary(name: string, input: JsonNode): string =
   let s = case name
     of "bash": input{"command"}.getStr
@@ -361,12 +348,20 @@ proc resultSummary(res: ToolResult): string =
     "error: " & clip(if lines.len > 0: lines[0] else: "", 80)
   else: "ok"
 
+proc toolCallLine(name: string, input: JsonNode): string =
+  "  " & yellow("⊙ " & name & "(" & argSummary(name, input) & ")")
+
+proc toolResultLine(summary: string, isError: bool): string =
+  let s = "→ " & summary
+  "    " & (if isError and summary.startsWith("error:"): red(s) else: gray(s))
+
 proc delegateStartLine(agent, brief: string): string =
   let b = brief.replace('\n', ' ')
-  "  ∘ delegate(" & agent & ", \"" & b.runeSubStr(0, min(60, b.runeLen)) & "\")"
+  "  " & magenta("∘ delegate(" & agent & ", \"" & b.runeSubStr(0, min(60, b.runeLen)) & "\")")
 
-proc delegateEndLine(summary: string): string =
-  "  ∘ delegate → " & $summary.runeLen & " chars"
+proc delegateEndLine(outcome: string): string =
+  ## `<n> chars`, `cancelled` or `error: <message>`.
+  "  " & magenta("∘ delegate → " & outcome)
 
 proc chars(s: string): string = $s.runeLen & " chars"
 
@@ -375,7 +370,9 @@ proc chars(s: string): string = $s.runeLen & " chars"
 #
 # Pre: the user's message (or the delegate brief) is already in the log.
 
-var currentCallId = ""   ## tool call being dispatched; read by delegate wiring
+var
+  currentCallId = ""   ## tool call being dispatched; read by delegate wiring
+  subAgentAbort = ""   ## "error" / "cancelled": a sub-agent ended the caller's turn
 
 const cancelledResult = ToolResult(content: "[cancelled by user]", isError: true,
                                    summary: "cancelled")
@@ -383,31 +380,30 @@ const cancelledResult = ToolResult(content: "[cancelled by user]", isError: true
 proc runTool(reg: ToolRegistry, tu: ContentBlock, emit: Emit): ToolResult =
   ## Prints the call line, runs the tool, prints the result line.
   if tu.toolName == "delegate":
-    emit(dim(delegateStartLine(tu.input{"agent"}.getStr,
-                               tu.input{"brief"}.getStr)) & "\n")
+    emit(delegateStartLine(tu.input{"agent"}.getStr, tu.input{"brief"}.getStr) & "\n")
   else:
-    emit(dim("  ⊙ " & tu.toolName & "(" & argSummary(tu.toolName, tu.input) & ")") & "\n")
+    emit(toolCallLine(tu.toolName, tu.input) & "\n")
   currentCallId = tu.callId
   result = reg.dispatch(tu.toolName, tu.input)
-  endEcho()
   if gCancel: result = cancelledResult
   if tu.toolName == "delegate" and result.summary.len > 0:
     # The sub-agent ran: `∘ delegate → <n> chars | cancelled | error: …`.
-    emit(dim("  ∘ delegate → " & result.summary) & "\n")
+    emit(delegateEndLine(result.summary) & "\n")
   else:
     # Ordinary tools, and a refused delegate (no sub-agent ran).
-    let line = "    → " & resultSummary(result)
-    emit((if result.isError: red(line) else: dim(line)) & "\n")
+    emit(toolResultLine(resultSummary(result), result.isError) & "\n")
 
 proc runTurn*(reg: ToolRegistry, sess: SessionLog, agent: AgentKind,
-              emit: Emit): TurnResult =
+              emit: Emit, nested = false): TurnResult =
   ## Loops until the model stops asking for tools, a cancel, an error or the
   ## 50-round-trip cap ("loop_cap"). A delegated sub-agent gets its own 50.
+  ## A `nested` (delegated) turn leaves its error to the delegate end line.
   let spec = agentSpec(agent)
   var trips = 0
   while true:
     if trips == maxRoundTrips:
-      emit(red("error: stopped after " & $maxRoundTrips & " model round-trips") & "\n")
+      result.error = "stopped after " & $maxRoundTrips & " model round-trips"
+      if not nested: emit(red("error: " & result.error) & "\n")
       result.stopReason = "loop_cap"
       break
     inc trips
@@ -421,7 +417,10 @@ proc runTurn*(reg: ToolRegistry, sess: SessionLog, agent: AgentKind,
     let outcome = streamOnce(req, agent, emit)
     result.stopReason = outcome.stopReason
     if outcome.stopReason == "error":
-      break   # a provider error never writes an assistant message
+      # A provider error never writes an assistant message.
+      result.error = outcome.error
+      if not nested: emit(red("error: " & outcome.error) & "\n")
+      break
     let cancelled = outcome.stopReason == "cancelled"
     var blocks = outcome.blocks
     if cancelled:
@@ -443,8 +442,14 @@ proc runTurn*(reg: ToolRegistry, sess: SessionLog, agent: AgentKind,
       sess.appendToolUse(tu.callId, tu.toolName, tu.input, agent)
       let res = if gCancel: cancelledResult else: runTool(reg, tu, emit)
       sess.appendToolResult(tu.callId, res, agent)
+      if subAgentAbort.len > 0: break
     if gCancel:
       result.stopReason = "cancelled"
+      break
+    if subAgentAbort == "error":
+      # Already printed in the delegate line; the turn ends here.
+      result.stopReason = "error"
+      result.error = ""
       break
 
 proc wireDelegate(reg: ToolRegistry, sess: SessionLog, emit: Emit,
@@ -460,14 +465,20 @@ proc wireDelegate(reg: ToolRegistry, sess: SessionLog, emit: Emit,
     sess.appendDelegateStart(caller, target, parentCall, brief)
     sess.appendMessage("user", target, @[textBlock(brief)])
     current[] = target
-    let r = runTurn(reg, sess, target, emit)
+    let r = runTurn(reg, sess, target, emit, nested = true)
     current[] = caller
     # `summary` set = the sub-agent ran (the transcript's delegate-end line).
     result = case r.stopReason
       of "end_turn": ToolResult(content: r.text, summary: chars(r.text))
-      of "error": ToolResult(content: "[delegate failed: provider error]",
-                             isError: true, summary: "error: provider error")
-      of "cancelled": cancelledResult
+      of "error":
+        subAgentAbort = "error"
+        ToolResult(content: "[delegate failed: " & r.error & "]",
+                   isError: true, summary: "error: " & r.error)
+      of "cancelled":
+        subAgentAbort = "cancelled"
+        cancelledResult
+      of "loop_cap": ToolResult(content: r.error, isError: true,
+                                summary: "error: " & r.error)
       else:
         let text = r.text & "\n[" & $target & " stopped: " & r.stopReason & "]"
         ToolResult(content: text, summary: chars(text))
@@ -483,25 +494,28 @@ proc runPrompt*(reg: ToolRegistry, sess: SessionLog, agent: AgentKind,
   stderr.writeLine "session: " & sess.path
   var current = agent
   wireDelegate(reg, sess, writeOut, addr current)
-  gToolEcho = echoTool
   sess.appendMessage("user", agent, @[textBlock(prompt)])
   gBusy = true
+  subAgentAbort = ""
   let r = runTurn(reg, sess, agent, writeOut)
-  if r.stopReason == "cancelled": writeOut("[cancelled]\n")
+  if r.stopReason == "cancelled": writeOut(yellow("[cancelled]") & "\n")
   sess.close()
   if r.stopReason == "end_turn": 0 else: 1
 
 # ---------------------------------------------------------------------------
 # Interactive session: a plain line-based REPL.
 
-proc fmtTokens(n: int): string =
-  if n >= 1_000_000:
-    let m = n.float / 1e6
-    if m == m.int.float: $m.int & "M" else: &"{m:.1f}M"
-  elif n >= 1_000:
-    let k = n.float / 1e3
-    if k == k.int.float: $k.int & "k" else: &"{k:.1f}k"
-  else: $n
+proc fmtTokens*(n: int): string =
+  ## `999`, `1k`, `1.2k`, `12.3k`, `1M`, `1.5M`: one decimal, half up,
+  ## a trailing `.0` dropped.
+  proc oneDecimal(n, unit: int, suffix: string): string =
+    let tenths = (n * 10 + unit div 2) div unit
+    result = $(tenths div 10)
+    if tenths mod 10 != 0: result &= "." & $(tenths mod 10)
+    result &= suffix
+  if n < 1_000: $n
+  elif n < 1_000_000: oneDecimal(n, 1_000, "k")
+  else: oneDecimal(n, 1_000_000, "M")
 
 proc usedTokens(entries: seq[JsonNode], agent: AgentKind): int =
   ## in+out of the agent's most recent assistant message that has usage.
@@ -515,7 +529,7 @@ proc statusLine(sess: SessionLog, agent: AgentKind): string =
   let used = usedTokens(loadEntries(sess.path), agent)
   let parts = [homeShorten(sess.pwd), $agent, agentSpec(agent).model,
                fmtTokens(used) & "/" & fmtTokens(contextWindow())]
-  dim(parts.join(" · "))
+  gray(parts.join(" · "))
 
 proc printResumed(entries: seq[JsonNode]) =
   ## Replays a resumed session into the scrollback, in transcript format.
@@ -527,42 +541,54 @@ proc printResumed(entries: seq[JsonNode]) =
         if b{"type"}.getStr == "text": txt.add b{"text"}.getStr
       if txt.strip.len > 0:
         let prefix = if e{"role"}.getStr == "user": bold("> ")
-                     else: cyan("[" & e{"agent"}.getStr & "]") & " "
+                     else: agentTag(e{"agent"}.getStr) & " "
         writeOut(prefix & txt.strip & "\n")
     of "tool_use":
       if e{"name"}.getStr != "delegate":
-        writeOut(dim("  ⊙ " & e{"name"}.getStr & "(" &
-                     argSummary(e{"name"}.getStr, e{"input"}) & ")") & "\n")
+        writeOut(toolCallLine(e{"name"}.getStr, e{"input"}) & "\n")
     of "delegate_start":
-      writeOut(dim(delegateStartLine(e{"to"}.getStr, e{"brief"}.getStr)) & "\n")
+      writeOut(delegateStartLine(e{"to"}.getStr, e{"brief"}.getStr) & "\n")
     of "delegate_end":
-      writeOut(dim(delegateEndLine(e{"summary"}.getStr)) & "\n")
+      writeOut(delegateEndLine(chars(e{"summary"}.getStr)) & "\n")
     else: discard
 
-const helpText = """/help   list these commands
-/exit   exit (same as Ctrl-D)
-/quit   exit (same as Ctrl-D)
-"""
+const helpText = "/help\n/exit\n/quit\n"
 
 proc runInteractive*(reg: ToolRegistry, sess: SessionLog,
                      agent: AgentKind, resumed: bool) =
   ## One agent for the whole session; others are reached via `delegate`.
+  ## With a TTY on both ends the line editor reads the prompt; otherwise a
+  ## plain line read (pipes, the smoke test).
   var current = agent
   wireDelegate(reg, sess, writeOut, addr current)
-  gToolEcho = echoTool
   writeOut(statusLine(sess, agent) & "\n")   # always the first line
   if resumed: printResumed(loadEntries(sess.path))
-  var line = ""
+  let editor =
+    if isatty(STDIN_FILENO) == 1 and isatty(STDOUT_FILENO) == 1:
+      newEditor(proc(): string = statusLine(sess, agent))
+    else: nil
+  ttyEditor = editor != nil
+  proc finish(code: int) =
+    sess.close()
+    restoreTerminal()
+    quit(code)
   while true:
-    writeOut(bold("> "))
-    if not stdin.readLine(line):
-      writeOut("\n")
-      break
-    let input = line.strip
+    var input: string
+    if editor != nil:
+      let r = editor.readLine()
+      case r.kind
+      of rkEof: finish(0)
+      of rkLine: input = r.line
+    else:
+      writeOut(bold("> "))
+      if not stdin.readLine(input):
+        writeOut("\n")
+        finish(0)
+      input = input.strip
     if input.len == 0: continue
     if input.startsWith("/"):
       case input
-      of "/exit", "/quit": break
+      of "/exit", "/quit": finish(0)
       of "/help": writeOut(helpText)
       else: writeOut("unknown command: " & input & "  (try /help)\n")
       continue
@@ -570,14 +596,13 @@ proc runInteractive*(reg: ToolRegistry, sess: SessionLog,
     except MissingKeyError as e:
       # Nothing has been written yet: the session file is lazy.
       stderr.writeLine "error: " & e.msg
-      sess.close()
-      quit(2)
+      finish(2)
     sess.appendMessage("user", agent, @[textBlock(input)])
     gCancel = false
+    subAgentAbort = ""
     gBusy = true
     let r = runTurn(reg, sess, agent, writeOut)
     gBusy = false
     gCancel = false
-    if r.stopReason == "cancelled": writeOut(dim("[cancelled]") & "\n")
+    if r.stopReason == "cancelled": writeOut(yellow("[cancelled]") & "\n")
     writeOut(statusLine(sess, agent) & "\n")
-  sess.close()
