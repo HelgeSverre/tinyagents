@@ -1,3 +1,4 @@
+set dotenv-load
 # List all available commands
 default:
     @just --list

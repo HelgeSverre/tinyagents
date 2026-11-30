@@ -38,13 +38,13 @@ Each of the above is a clean extension point — v2 territory.
 
 ## Agents
 
-| Agent    | Model (default) | Purpose                                   | Tools                                                                 |
-| -------- | --------------- | ----------------------------------------- | --------------------------------------------------------------------- |
-| explorer | `<fast-model>`  | Fast, wide reconnaissance (read-only)     | `bash`, `grep`, `read`, `read_history`                                |
-| planner  | `<plan-model>`  | Design strategy, produce tasks (no edits) | `grep`, `read`, `read_history`, `task_*`, `delegate`                  |
-| coder    | `<code-model>`  | Implement and verify (default agent)      | `bash`, `grep`, `read`, `write`, `read_history`, `task_*`, `delegate` |
+| Agent    | Purpose                                   | Tools                                                                 |
+| -------- | ----------------------------------------- | --------------------------------------------------------------------- |
+| explorer | Fast, wide reconnaissance (read-only)     | `bash`, `grep`, `read`, `read_history`                                |
+| planner  | Design strategy, produce tasks (no edits) | `grep`, `read`, `read_history`, `task_*`, `delegate`                  |
+| coder    | Implement and verify (default agent)      | `bash`, `grep`, `read`, `write`, `read_history`, `task_*`, `delegate` |
 
-Suggested defaults: explorer → a cheap, fast chat model; planner & coder → a strong reasoning model. Exact model IDs are configuration, not spec.
+Each agent resolves its own provider and model (see [Providers](#providers)), so explorer can run on a cheap fast model while coder runs on a stronger one.
 
 **Agent vs. mode.** An _agent_ changes which LLM is on the wire. A _mode_ is a UI-level policy overlay. tinyagent ships only agents. If you want read-only, start in planner: `tinyagent --agent planner`.
 
@@ -179,9 +179,88 @@ user submit
 
 ### Configuration
 
-- `ANTHROPIC_API_KEY`, `GROQ_API_KEY` (or your provider's equivalents) from env. Fail fast at first use if missing.
-- Optional `~/.tinyagent/config.toml`: default agent, safe-buffer-ratio, model overrides.
+All configuration comes from environment variables (see [Providers](#providers)). Each `Justfile` loads the repo-root `.env` (just's `dotenv-load` searches parent directories), so one gitignored `.env` serves every track; `.env.example` lists the variables.
+
+- Optional `~/.tinyagent/config.toml`: default agent, safe-buffer-ratio, provider/model overrides. Environment variables win over the file.
 - Optional per-project `.tinyagent.toml` (future).
+
+---
+
+## Providers
+
+Two wire formats. Nothing else is provider-specific: any server that speaks one of them works by pointing its base URL at it (Groq, OpenRouter, Together, Ollama, vLLM, LM Studio, a proxy).
+
+| Provider    | Wire format                       | Endpoint                           | Key                 | Base URL default             |
+| ----------- | --------------------------------- | ---------------------------------- | ------------------- | ---------------------------- |
+| `openai`    | Chat Completions, SSE             | `POST {OPENAI_BASE_URL}/chat/completions` | `OPENAI_API_KEY`    | `https://api.openai.com/v1`  |
+| `anthropic` | Messages, SSE                     | `POST {ANTHROPIC_BASE_URL}/v1/messages`   | `ANTHROPIC_API_KEY` | `https://api.anthropic.com`  |
+
+Strip one trailing `/` from a base URL before appending the path.
+
+### Resolution
+
+For each agent (`EXPLORER`, `PLANNER`, `CODER`), first match wins:
+
+| Setting  | Lookup order                                                                                  |
+| -------- | --------------------------------------------------------------------------------------------- |
+| provider | `TINYAGENT_<AGENT>_PROVIDER` → `TINYAGENT_PROVIDER` → `openai`                                 |
+| model    | `TINYAGENT_<AGENT>_MODEL` → `TINYAGENT_MODEL` → the provider's default for that agent (below) |
+
+| Provider    | explorer           | planner           | coder             |
+| ----------- | ------------------ | ----------------- | ----------------- |
+| `openai`    | `gpt-6-luna`       | `gpt-6-luna`      | `gpt-6-luna`      |
+| `anthropic` | `claude-haiku-5-5` | `claude-opus-5-5` | `claude-opus-5-5` |
+
+- Read the key only for providers some agent actually resolves to. Missing key → fail fast with an error naming the variable, at the first request (not at startup, so `--help` and `--resume` replay work without keys).
+- An unknown provider value is a startup error.
+- `TINYAGENT_CONTEXT_WINDOW` (tokens, default `1000000`) sizes the safe buffer and the status line's budget.
+
+### `openai` — Chat Completions
+
+Request body:
+
+```jsonc
+{
+  "model": "gpt-6-luna",
+  "stream": true,
+  "stream_options": { "include_usage": true },
+  "max_completion_tokens": 32000,          // never "max_tokens": OpenAI rejects it for current models
+  "reasoning_effort": "none",              // from OPENAI_REASONING_EFFORT, default "none"; omit the field when the variable is set to ""
+  "messages": [
+    { "role": "system", "content": "<rendered prompt + task snapshot + history manifest>" },
+    { "role": "user", "content": "..." },
+    { "role": "assistant", "content": "text or null",
+      "tool_calls": [ { "id": "call_…", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"ls\"}" } } ] },
+    { "role": "tool", "tool_call_id": "call_…", "content": "..." }   // one message per tool result
+  ],
+  "tools": [ { "type": "function", "function": { "name": "bash", "description": "...", "parameters": { /* JSON Schema */ } } } ]
+}
+```
+
+- `reasoning_effort: "none"` is required, not a tuning knob: OpenAI's reasoning models (including `gpt-6-luna`) reject function tools on Chat Completions at any other effort. Servers that don't know the field: set `OPENAI_REASONING_EFFORT=` (empty) to omit it.
+- `function.arguments` is a JSON **string** on the wire, both directions.
+- Stream parsing (`data: {…}` lines; `data: [DONE]` ends the stream; there are no `event:` lines):
+  - `choices[0].delta.content` → `TextDelta`
+  - `choices[0].delta.tool_calls[]` — keyed by `index`. The first chunk for an index carries `id` + `function.name` → `ToolUseStart`; later chunks carry `function.arguments` fragments → `ToolUseDelta`. Concatenate fragments per index; parse once at the end.
+  - `choices[0].finish_reason`: `stop` → `end_turn`, `tool_calls` → `tool_use`, `length` → `max_tokens`. Anything else → `end_turn`.
+  - The final chunk (empty `choices`) carries `usage`: `prompt_tokens` → `in`, `completion_tokens` → `out`, `prompt_tokens_details.cached_tokens` → `cache_read`.
+  - An HTTP error or a `{"error":{…}}` body: show `error.message`, return to the prompt.
+
+### `anthropic` — Messages
+
+Headers `x-api-key`, `anthropic-version: 2023-06-01`. Body: `model`, `max_tokens`, `system`, `messages`, `tools` (`name`, `description`, `input_schema`), `stream: true`. Stream events: `content_block_start` / `content_block_delta` (`text_delta`, `input_json_delta`) / `message_delta` (`stop_reason`, usage) / `message_stop`. Usage: `input_tokens` → `in`, `output_tokens` → `out`, `cache_read_input_tokens` → `cache_read`.
+
+### JSONL stays provider-neutral
+
+The session log always stores Anthropic-shaped content blocks (`text`, `tool_use`, `tool_result`) as in [Data model](#data-model), whichever provider produced them. `call_id` is the id the provider returned (`call_…` or `toolu_…`). The request builder converts log entries into the active agent's wire format, so a session started on one provider resumes on the other, and a delegate on a different provider than its caller works.
+
+### `--debug-prompt`
+
+`tinyagent --debug-prompt "<text>"` sends one non-streaming request to the **coder's** resolved provider/model (with tools) and prints the raw response JSON to stderr. Exit 0 on success, 1 on transport/HTTP error, 2 on missing key.
+
+### `--prompt` (headless turn)
+
+`tinyagent --prompt "<text>" [--agent <kind>]` runs exactly one user turn through the full agent loop — streaming, tools, `delegate`, `read_history` — with output on stdout, writes the session JSONL as usual, prints the session file path to stderr as `session: <path>`, and exits. Exit 0 when the turn ends with `end_turn`, 1 on provider/transport error, 2 on missing key. No prompt line, no status line, no terminal mode changes. This is the smoke-test entrypoint; it must work with stdin not a TTY.
 
 ---
 
@@ -331,12 +410,12 @@ Anti-patterns:
 Eight steps, each independently verifiable. Ship after step 8 for v1.
 
 1. **Hello REPL** — single-binary build + a read-line/print loop with a hardcoded status line. Ctrl-D exits cleanly.
-2. **Provider client** — non-streaming message create with tool use; dump raw JSON responses.
+2. **Provider client** — the `openai` wire format (see [Providers](#providers)): non-streaming chat completion with tools; dump raw JSON responses.
 3. **Streaming** — SSE parser; render tokens inline as they arrive.
 4. **JSONL session log** — append-only writer + reader.
 5. **Tools** — `read`, `write`, `bash` (streaming stdout), `grep` (shell out to `rg`).
 6. **Agent loop** — build request → stream → on `tool_use` → execute → append → loop.
-7. **Second agent + `delegate`** — add a second provider client; wire explorer; implement `delegate` tool.
+7. **Second wire format + `delegate`** — add the `anthropic` wire format and per-agent provider/model resolution; wire explorer; implement `delegate` tool.
 8. **`read_history` + safe buffer + planner** — manifest construction; `read_history` returning rendered summaries; planner agent + `task_*` tools.
 
 ---
@@ -344,12 +423,12 @@ Eight steps, each independently verifiable. Ship after step 8 for v1.
 ## Verification (per step)
 
 - **Step 1:** status line prints with fake values; typing at the prompt echoes and submits; Ctrl-D exits cleanly; terminal not left in a bad state.
-- **Step 2:** `tinyagent --debug-prompt "hello"` prints raw provider response to stderr and exits 0.
+- **Step 2:** `tinyagent --debug-prompt "hello"` prints the raw `gpt-6-luna` response to stderr and exits 0.
 - **Step 3:** tokens appear character-by-character for 5-second prompts; Esc cancels the stream without crashing.
 - **Step 4:** after a session, `jq -c 'select(.type=="message")' <file>.jsonl` lists every turn; `--resume` replays into the scrollback.
 - **Step 5:** LLM-driven `bash("ls")`, `read("README.md")`, `write("/tmp/x","hi")`, `grep("foo","src/")` all succeed end-to-end.
 - **Step 6:** "create a file hello.txt with contents 'hi'" → coder calls `write`, verifies, reports success.
-- **Step 7:** "what's in this codebase?" → coder delegates to explorer → explorer summarizes → coder incorporates.
+- **Step 7:** "what's in this codebase?" → coder delegates to explorer → explorer summarizes → coder incorporates. Repeat with `TINYAGENT_PROVIDER=anthropic`, and with `TINYAGENT_EXPLORER_PROVIDER=anthropic` (mixed providers in one session).
 - **Step 8:** run a 50+ turn session, confirm safe-buffer drops old entries, ask "what did I ask you 40 turns ago?" and watch the agent call `read_history` to answer. Planner produces a task list for a real-world change request.
 
 End-to-end smoke: build a TODO app feature ("add dark mode toggle") in each implementation against the same toy codebase. Record tokens, wall clock, and ergonomics in each project's `JOURNAL.md`.

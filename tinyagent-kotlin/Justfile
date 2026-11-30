@@ -1,4 +1,5 @@
 set shell := ["bash", "-uc"]
+set dotenv-load
 
 bin_name := "tinyagent-kotlin"
 local_bin := env_var_or_default("LOCAL_BIN", env_var("HOME") + "/.local/bin")

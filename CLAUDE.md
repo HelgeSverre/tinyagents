@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this repo is
 
-`tinyagent` is an **experiment**: the same minimal AI coding agent, reimplemented in many languages, to compare how each language expresses the same problem. There is exactly **one** design contract (`SPECIFICATION.md`) and **N** independent implementations under `tinyagent-<lang>/`. Current tracks: OCaml, F#, Nim, Haxe, Kotlin, Swift, Sema.
+`tinyagent` is an **experiment**: the same minimal AI coding agent, reimplemented in many languages, to compare how each language expresses the same problem. There is exactly **one** design contract (`SPECIFICATION.md`) and **N** independent implementations under `tinyagent-<lang>/`. Current tracks: OCaml, F#, Nim, Dart (complete); Sema, Kotlin, Haxe, Swift (partial); PHP (started).
 
 Read `SPECIFICATION.md` before making any architectural change. It's the authoritative source for JSONL entry shapes, tool signatures, agent definitions, the safe-buffer/`read_history` mechanism, the prompt template shape, and the implementation sequence (steps 1–8). Do not modify `SPECIFICATION.md` casually — drift across N implementations is the expensive thing this repo is designed to avoid.
 
@@ -54,7 +54,7 @@ Every `tinyagent-<lang>/` contains:
 - `SPECIFICATION.md` — pointer to the root `SPECIFICATION.md` (authoritative)
 - source tree — language-native layout; each implementation picks what fits
 
-Most implementations organize modules along the same axes: `providers/` (Anthropic + Groq SSE clients), `tools/` (7 tools + registry), `session/` (JSONL log + meta), `agents/` (specs + loop), `tui` module, top-level runtime. The **layout should be idiomatic to the language** — don't port one implementation's structure into another.
+Most implementations organize modules along the same axes: `providers/` (OpenAI Chat Completions + Anthropic Messages SSE clients), `tools/` (7 tools + registry), `session/` (JSONL log + meta), `agents/` (specs + loop), `tui` module, top-level runtime. The **layout should be idiomatic to the language** — don't port one implementation's structure into another.
 
 ## Implementation spirit
 
@@ -73,10 +73,18 @@ When extending an implementation or adding a new one, lean into what the languag
 
 ## Provider + model defaults
 
-- explorer → Groq `meta-llama/llama-4-scout-17b-16e-instruct`
-- planner + coder → Anthropic `claude-opus-4-7`
+Two wire formats: `openai` (Chat Completions, default) and `anthropic` (Messages). No provider-specific clients — Groq, OpenRouter, Ollama etc. are reached via `OPENAI_BASE_URL`. Full contract: `SPECIFICATION.md` → Providers.
 
-Env: `ANTHROPIC_API_KEY`, `GROQ_API_KEY`. Fail fast at first use if unset.
+- Default: all three agents on `openai` / `gpt-6-luna`.
+- Override with `TINYAGENT_PROVIDER` / `TINYAGENT_MODEL`, or per agent `TINYAGENT_<AGENT>_PROVIDER` / `TINYAGENT_<AGENT>_MODEL`.
+- Keys: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` in the repo-root `.env` (gitignored; every Justfile has `set dotenv-load`). Template: `.env.example`. Fail fast at first request if the key for a resolved provider is unset.
+
+## Testing against real providers
+
+Smoke-test headless, never by driving a TTY. `just dev` loads `.env`; outside just, `set -a; source ../.env; set +a`.
+
+- **`gpt-6-luna` rejects function tools on Chat Completions unless `reasoning_effort` is `"none"`**, and rejects `max_tokens` (use `max_completion_tokens`). Both are 400s.
+- Run the step-6/7 checks once on the default (`openai`) and once with `TINYAGENT_PROVIDER=anthropic`.
 
 ## Gotchas worth remembering across implementations
 
@@ -89,4 +97,3 @@ Env: `ANTHROPIC_API_KEY`, `GROQ_API_KEY`. Fail fast at first use if unset.
 
 `tui/` (at repo root) contains reference shell scripts and an HTML design guide for the footer/scrollback pattern — useful if the inline-TUI idea needs prototyping in a new terminal emulator.
 
-Past conversation / design plan: `/Users/helge/.claude/plans/i-wanna-try-to-greedy-seal.md`.
