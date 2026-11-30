@@ -161,6 +161,7 @@ No compaction, ever. The message list sent to the provider is:
 ```
 
 - `safe_buffer_budget` = 30% of the model's context window (configurable). For a 1M-token model, that's 300k — almost never hit in practice.
+- Token count per entry (no tokenizer dependency): `ceil(utf8_bytes(entry JSON line) / 4)`. Walk from the newest entry backwards, adding entries while the running total stays within the budget; stop at the first entry that doesn't fit (never skip it to fit an older one).
 - When an entry falls out of the buffer, the manifest's range extends. The model knows exactly where to reach.
 - `read_history` returns **rendered summaries** of older entries (~200-char previews per entry, metadata included). `expand_index` fetches a single full entry.
 - Indexing is **message-index based**, not token or byte. JSONL line numbers map 1:1 to entry indices, stable across the session.
@@ -351,14 +352,74 @@ AgentSpec {
 A plain line-based REPL. No alternate screen buffer, no raw mode, no cursor repositioning, no footer.
 
 ```
-~/code/foo · coder · <model> · 12.3k/1M
+~/code/foo · coder · gpt-6-luna · 12.3k/1M
 > help me add OAuth login
-[coder] I'll start by exploring the auth surface...
+[coder] I'll start by exploring the auth surface.
   ∘ delegate(explorer, "map auth-related files")
-  ⊙ bash(rg -l oauth) → 4 files
+[explorer] Looking for auth code.
+  ⊙ bash(rg -l oauth)
+    → exit=0 · 4 lines
+  ∘ delegate → 312 chars
 [coder] Here's the plan...
+~/code/foo · coder · gpt-6-luna · 14.0k/1M
 >
 ```
+
+The first line a session prints is the status line — no banner, no session path (the path goes to stderr as `session: <path>` in `--prompt` mode only).
+
+### Transcript format
+
+This is the contract for every interactive and `--prompt` transcript, so tracks can be compared side by side and tested with the same script. `<…>` is a placeholder; everything else is literal. Each item is one line.
+
+| What | Format |
+| --- | --- |
+| Assistant text | `[<agent>] <text…>` — the prefix opens each assistant text block; continuation lines are printed as they stream, unprefixed. No prefix is printed for a turn with no text. |
+| Tool call | two spaces, `⊙ <tool>(<arg summary>)` |
+| Tool output (`bash` only, optional) | streamed lines, four spaces indent, dimmed on a TTY |
+| Tool result | four spaces, `→ <result summary>` |
+| Delegate start | two spaces, `∘ delegate(<agent>, "<brief, first 60 chars>")` |
+| Delegate end | two spaces, `∘ delegate → <n> chars` (length of the summary returned to the caller) |
+| Cancel | `[cancelled]` |
+| Provider error | `error: <message>` |
+
+Argument summary (truncate to 80 chars with `…`; newlines become spaces):
+
+| Tool | Summary |
+| --- | --- |
+| `bash` | the command |
+| `read`, `write` | the path |
+| `grep` | the pattern, then ` in <path>` when a path is given |
+| `read_history` | `expand <i>` when `expand_index` is set, else `<offset>+<limit>` |
+| `task_create` | the title |
+| `task_update` | `<id> <status or "text">` |
+| `task_list`, `task_get_active` | empty |
+
+Result summary:
+
+| Tool | Summary |
+| --- | --- |
+| `bash` | `exit=<n> · <k> lines`, or `killed after <n>s timeout` |
+| `read` | `<k> lines` |
+| `write` | `<n> bytes` |
+| `grep` | `<k> matches` (`no matches` for zero) |
+| `read_history` | `<k> entries` |
+| `task_*` | `ok` |
+| any tool, `is_error: true` | `error: <first line of content, 80 chars>` |
+| cancelled | `cancelled` |
+
+### Interactive commands
+
+A line starting with `/` is a command, never sent to the model. Matching is exact and case-sensitive.
+
+| Command | Effect |
+| --- | --- |
+| `/agent <explorer\|planner\|coder>` | Switch the active agent; the next turn uses that agent's prompt, tools, provider and model. Prints the new status line. Writes nothing to the log — the next `message`'s `agent` tag records it. |
+| `/agent` | Print `agent: <active>  (explorer, planner, coder)` |
+| `/help` | List these commands, one per line |
+| `/exit`, `/quit` | Exit `0` (same as Ctrl-D) |
+| any other `/…` | Print `unknown command: /…  (try /help)`; nothing is sent |
+
+No other commands are part of the contract.
 
 Required:
 
