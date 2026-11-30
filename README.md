@@ -1,7 +1,8 @@
 # tinyagents
 
 [![license](https://img.shields.io/badge/license-MIT-1a7f37?style=flat-square&labelColor=24292f)](LICENSE)
-[![implementations](https://img.shields.io/badge/implementations-7-8250df?style=flat-square&labelColor=24292f)](#implementations)
+[![complete](https://img.shields.io/badge/complete-4%20of%208-8250df?style=flat-square&labelColor=24292f)](#implementations)
+[![planned](https://img.shields.io/badge/planned-24-57606a?style=flat-square&labelColor=24292f)](#planned-languages)
 [![spec](https://img.shields.io/badge/spec-SPECIFICATION.md-9a6700?style=flat-square&labelColor=24292f)](SPECIFICATION.md)
 
 A minimal AI coding agent with an inline-TUI — specified once, reimplemented in many languages to compare how each language expresses the same problem.
@@ -12,31 +13,47 @@ One authoritative specification ([`SPECIFICATION.md`](SPECIFICATION.md)). Many p
 
 ## Implementations
 
-_The seven tracks. Each row links to the track directory; the toolchain column is a short fingerprint of what that implementation leans on._
+_Each row links to the track directory. Status counts the eight steps of [`SPECIFICATION.md` → Implementation sequence](SPECIFICATION.md#implementation-sequence); the toolchain column is a short fingerprint of what that implementation leans on._
 
-| Language | Badge                                                                                                  | Directory                                | Toolchain highlights                                                                                |
-| -------- | ------------------------------------------------------------------------------------------------------ | ---------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| OCaml    | [![OCaml](https://img.shields.io/badge/OCaml-EC6813?logo=ocaml&logoColor=white)](tinyagent-ocaml/)     | [`tinyagent-ocaml/`](tinyagent-ocaml/)   | **dune**, stdlib-only; `curl` shell-out for HTTP; hand-rolled SSE                                   |
-| F#       | [![F#](https://img.shields.io/badge/F%23-378BBA?logo=fsharp&logoColor=white)](tinyagent-fsharp/)       | [`tinyagent-fsharp/`](tinyagent-fsharp/) | **.NET 10**, `MailboxProcessor`, Spectre.Console                                                    |
-| Nim      | [![Nim](https://img.shields.io/badge/Nim-FFE953?logo=nim&logoColor=black)](tinyagent-nim/)             | [`tinyagent-nim/`](tinyagent-nim/)       | **Nim 2.2**, stdlib-only; `staticRead` prompts; direct ANSI                                         |
-| Haxe     | [![Haxe](https://img.shields.io/badge/Haxe-EA8220?logo=haxe&logoColor=white)](tinyagent-haxe/)         | [`tinyagent-haxe/`](tinyagent-haxe/)     | **Haxe 4.3 + hxcpp**; `haxe.Http` on worker threads; hand-rolled SSE                                |
-| Kotlin   | [![Kotlin](https://img.shields.io/badge/Kotlin-7F52FF?logo=kotlin&logoColor=white)](tinyagent-kotlin/) | [`tinyagent-kotlin/`](tinyagent-kotlin/) | **Kotlin 2.1 / JVM + GraalVM** native-image; Ktor SSE; Mordant                                      |
-| Swift    | [![Swift](https://img.shields.io/badge/Swift-F05138?logo=swift&logoColor=white)](tinyagent-swift/)     | [`tinyagent-swift/`](tinyagent-swift/)   | **Swift 6.2 + SwiftPM**; `URLSession` streaming; `swift-subprocess`                                 |
-| Sema     | [<img src="tinyagent-sema/assets/badge.svg" alt="Sema" height="20">](tinyagent-sema/)                  | [`tinyagent-sema/`](tinyagent-sema/)     | **Sema 1.13 VM** — a Lisp with first-class LLM primitives; native `llm/chat`, `deftool`, `defagent` |
+| Language | Badge                                                                                                  | Directory                                | Status                                                     | Toolchain highlights                                                                                |
+| -------- | ------------------------------------------------------------------------------------------------------ | ---------------------------------------- | ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| OCaml    | [![OCaml](https://img.shields.io/badge/OCaml-EC6813?logo=ocaml&logoColor=white)](tinyagent-ocaml/)     | [`tinyagent-ocaml/`](tinyagent-ocaml/)   | ✅ Complete (1–8) — reference                              | **dune**, stdlib-only; `curl` shell-out for HTTP; hand-rolled SSE                                   |
+| F#       | [![F#](https://img.shields.io/badge/F%23-378BBA?logo=fsharp&logoColor=white)](tinyagent-fsharp/)       | [`tinyagent-fsharp/`](tinyagent-fsharp/) | ✅ Complete (1–8)                                          | **.NET 10**, `MailboxProcessor`, Spectre.Console                                                    |
+| Nim      | [![Nim](https://img.shields.io/badge/Nim-FFE953?logo=nim&logoColor=black)](tinyagent-nim/)             | [`tinyagent-nim/`](tinyagent-nim/)       | ✅ Complete (1–8) — reference                              | **Nim 2.2**, stdlib-only; `staticRead` prompts; direct ANSI                                         |
+| Dart     | [![Dart](https://img.shields.io/badge/Dart-0175C2?logo=dart&logoColor=white)](tinyagent-dart/)         | [`tinyagent-dart/`](tinyagent-dart/)     | ✅ Complete (1–8)                                          | **Dart 3.11**, stdlib-only; `dart compile exe` AOT; evented TUI on raw stdin                        |
+| Sema     | [<img src="tinyagent-sema/assets/badge.svg" alt="Sema" height="20">](tinyagent-sema/)                  | [`tinyagent-sema/`](tinyagent-sema/)     | 🚧 Partial (1–6) — line-buffered TUI, no raw stdin in Sema | **Sema 1.13 VM** — a Lisp with first-class LLM primitives; native `llm/chat`, `deftool`, `defagent` |
+| Kotlin   | [![Kotlin](https://img.shields.io/badge/Kotlin-7F52FF?logo=kotlin&logoColor=white)](tinyagent-kotlin/) | [`tinyagent-kotlin/`](tinyagent-kotlin/) | 🚧 Partial (1–5) — agent loop in progress                  | **Kotlin 2.1 / JVM + GraalVM** native-image; Ktor SSE; Mordant                                      |
+| Haxe     | [![Haxe](https://img.shields.io/badge/Haxe-EA8220?logo=haxe&logoColor=white)](tinyagent-haxe/)         | [`tinyagent-haxe/`](tinyagent-haxe/)     | 🚧 Partial (1–5) — agent loop in progress                  | **Haxe 4.3 + hxcpp**; `haxe.Http` on worker threads; hand-rolled SSE                                |
+| Swift    | [![Swift](https://img.shields.io/badge/Swift-F05138?logo=swift&logoColor=white)](tinyagent-swift/)     | [`tinyagent-swift/`](tinyagent-swift/)   | 🚧 Partial (1–5)                                           | **Swift 6.2 + SwiftPM**; `URLSession` streaming; `swift-subprocess`                                 |
 
 Per-track detail — progress, build notes, deviations, tradeoffs — lives in each implementation's `README.md` and `JOURNAL.md`.
+
+### Planned languages
+
+_Not started. These get picked up once the spec and the reference tracks are tight enough that an agent can take one from an empty directory to a passing step 8 on its own._
+
+| Language        | Status         | Language       | Status         | Language           | Status         |
+| --------------- | -------------- | -------------- | -------------- | ------------------ | -------------- |
+| Rust            | ⬜ Not started | Go             | ⬜ Not started | Zig                | ⬜ Not started |
+| C               | ⬜ Not started | C++            | ⬜ Not started | Odin               | ⬜ Not started |
+| Gleam           | ⬜ Not started | Elixir         | ⬜ Not started | Erlang             | ⬜ Not started |
+| Haskell         | ⬜ Not started | Clojure        | ⬜ Not started | Common Lisp        | ⬜ Not started |
+| Racket          | ⬜ Not started | Crystal        | ⬜ Not started | Ruby               | ⬜ Not started |
+| Python          | ⬜ Not started | TypeScript/Bun | ⬜ Not started | PHP                | ⬜ Not started |
+| Lua             | ⬜ Not started | Java           | ⬜ Not started | C#                 | ⬜ Not started |
+| Scala           | ⬜ Not started | Julia          | ⬜ Not started | Roc                | ⬜ Not started |
 
 ---
 
 ## Quick start
 
-_Pick any track and run it. The command surface is identical across all seven._
+_Pick any track and run it. The command surface is identical across every complete track._
 
 ```sh
 export ANTHROPIC_API_KEY=sk-replace-with-your-key
 export GROQ_API_KEY=gsk_replace_with_your_key
 
-cd tinyagent-ocaml          # or -fsharp, -nim, -haxe, -kotlin, -swift, -sema
+cd tinyagent-ocaml          # or -fsharp, -nim, -dart
 just                        # list recipes
 just dev ~/code/my-project  # build and launch the agent in that directory
 ```
@@ -53,7 +70,7 @@ Modern AI coding agents — Claude Code, Cursor, Codex, and others — are full-
 
 > **What is the smallest thing that still qualifies as an agent you would actually use — and what does it look like in each language?**
 
-Every language has its own favoured shapes: discriminated unions, actor mailboxes, compile-time macros, effect rows, channels, traits. The spec is deliberately small so the implementation is where the interesting part happens. Running the same brief across seven tracks lets us compare, on equal footing:
+Every language has its own favoured shapes: discriminated unions, actor mailboxes, compile-time macros, effect rows, channels, traits. The spec is deliberately small so the implementation is where the interesting part happens. Running the same brief across every track lets us compare, on equal footing:
 
 - **Lines of code** required for the same feature set
 - **Cold-start latency** and release binary size
@@ -123,6 +140,7 @@ tinyagent/
 ├── tinyagent-ocaml/       – OCaml    · dune, stdlib-only
 ├── tinyagent-fsharp/      – F#       · .NET 10
 ├── tinyagent-nim/         – Nim      · stdlib-only
+├── tinyagent-dart/        – Dart     · stdlib-only, AOT
 ├── tinyagent-haxe/        – Haxe     · hxcpp
 ├── tinyagent-kotlin/      – Kotlin   · JVM + GraalVM native-image
 ├── tinyagent-swift/       – Swift    · SwiftPM
@@ -162,9 +180,9 @@ Override the install location with **`LOCAL_BIN=/path/to/bin`**.
 
 ## Adding a new language
 
-_The checklist for contributing an eighth track without breaking the contract._
+_The checklist for starting a planned track without breaking the contract._
 
-1. **Copy an existing `tinyagent-<lang>/`** as a skeleton.
+1. **Pick a language from [Planned languages](#planned-languages)** and copy a complete `tinyagent-<lang>/` as a skeleton.
 2. Replace the toolchain manifest and entrypoint stub.
 3. **Keep the `Justfile` target set identical** — tests may fail until later steps.
 4. Copy the `prompts/` directory **verbatim** — contents are identical across implementations.
