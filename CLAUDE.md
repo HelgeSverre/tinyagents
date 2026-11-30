@@ -88,10 +88,14 @@ Smoke-test headless, never by driving a TTY. `just dev` loads `.env`; outside ju
 
 ## Gotchas worth remembering across implementations
 
+**Read `SPECIFICATION.md` → Platform notes first** — process groups (no `setsid` on macOS), `bash` stdin, keys never on a `curl` command line, case-insensitive filesystems, ULID integer width. Those are requirements. The bullets below are the softer lessons.
+
+
 - **Anthropic request invariant**: don't duplicate `tool_use` IDs in the messages array, and don't interleave sub-agent entries between a `tool_use` and its matching `tool_result` — both produce 400s. Filter JSONL entries by `agent` when building per-agent requests.
 - **Anthropic content-block codecs**: the wire format is `{"type":"text",...}` (adjacent-tag). Most idiomatic DU/ADT codecs default to a different encoding; expect to hand-roll or configure the tag encoding.
 - **`bash` subprocess streaming** is the most common place to blow an afternoon. Languages have traps — pick the stdlib primitives that give you line-by-line output without blocking on stderr back-pressure.
 - **SSE parsing**: frames are delimited by `\n\n`, lines by `\n`. Parse `event:` and `data:` lines; everything else is metadata or comment. A worker thread + channel beats over-engineered async for step-3.
+- **Stop at the end of the stream, not at the first stop signal**: OpenAI sends usage after `finish_reason`; Anthropic sends output tokens in `message_delta`, before `message_stop`. Five of eight tracks lost usage this way.
 
 ## Reference material
 
