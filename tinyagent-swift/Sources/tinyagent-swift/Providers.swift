@@ -187,10 +187,6 @@ func encodeBlocksAsJsonArray(_ blocks: [ContentBlock]) -> String {
 struct Message: Sendable {
     var role: Role
     var blocks: [ContentBlock]
-
-    var hasToolBlocks: Bool {
-        blocks.contains { if case .text = $0 { false } else { true } }
-    }
 }
 
 struct ChatRequest: Sendable {
@@ -202,7 +198,8 @@ struct ChatRequest: Sendable {
 }
 
 /// Rebuild the conversation for `agent` from parsed JSONL entries, applying
-/// the SPEC's request repairs (the log itself is never rewritten):
+/// the SPEC's request repairs (the log itself is never rewritten). Rule 0
+/// (start at a user turn) is applied by `SafeBuffer.window` before this.
 ///
 /// - only `message` / `tool_result` entries tagged with `agent` are kept, and
 ///   everything between a `delegate_start` and its `delegate_end` issued by

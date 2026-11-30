@@ -78,6 +78,8 @@ enum Entry {
     case message(role: Role, agent: String, blocks: [ContentBlock], usage: TokenUsage?, stopReason: String?)
     case toolUse(agent: String, callId: String, name: String, inputJson: String)
     case toolResult(agent: String, callId: String, result: ToolResult)
+    case delegateStart(from: String, to: String, parentCallId: String, brief: String)
+    case delegateEnd(from: String, to: String, parentCallId: String, summary: String)
 
     func jsonLine(id: String, ts: String) -> String {
         var s = "{"
@@ -87,7 +89,7 @@ enum Entry {
             s += "\"type\":\"session_start\""
             field("id", jsonQuote(id)); field("ts", jsonQuote(ts))
             field("cwd", jsonQuote(cwd))
-            if let gitBranch { field("git_branch", jsonQuote(gitBranch)) }
+            field("git_branch", gitBranch.map(jsonQuote) ?? "null")
             field("agent", jsonQuote(agent)); field("model", jsonQuote(model))
         case let .message(role, agent, blocks, usage, stopReason):
             s += "\"type\":\"message\""
@@ -111,6 +113,16 @@ enum Entry {
             field("content", jsonQuote(r.content))
             field("truncated", r.truncated ? "true" : "false")
             field("original_bytes", String(r.originalBytes))
+        case let .delegateStart(from, to, parentCallId, brief):
+            s += "\"type\":\"delegate_start\""
+            field("id", jsonQuote(id)); field("ts", jsonQuote(ts))
+            field("from", jsonQuote(from)); field("to", jsonQuote(to))
+            field("parent_call_id", jsonQuote(parentCallId)); field("brief", jsonQuote(brief))
+        case let .delegateEnd(from, to, parentCallId, summary):
+            s += "\"type\":\"delegate_end\""
+            field("id", jsonQuote(id)); field("ts", jsonQuote(ts))
+            field("from", jsonQuote(from)); field("to", jsonQuote(to))
+            field("parent_call_id", jsonQuote(parentCallId)); field("summary", jsonQuote(summary))
         }
         return s + "}"
     }
@@ -234,10 +246,10 @@ func messageText(from obj: [String: Any]) -> String {
         .joined()
 }
 
-/// Context occupancy for the status line: `in + out` of the newest message
-/// that carries usage (derived from the log, not stored).
-func lastContextTokens(_ entries: [[String: Any]]) -> Int {
-    for obj in entries.reversed() {
+/// Context occupancy for the status line: `in + out` of `agent`'s newest
+/// assistant message that carries usage (derived from the log, not stored).
+func lastContextTokens(_ entries: [[String: Any]], agent: String) -> Int {
+    for obj in entries.reversed() where obj["agent"] as? String == agent {
         if let u = obj["usage"] as? [String: Any] {
             return (u["in"] as? Int ?? 0) + (u["out"] as? Int ?? 0)
         }

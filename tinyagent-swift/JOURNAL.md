@@ -358,9 +358,15 @@ Session JSONL file still gets created per `--stream-prompt` invocation (verified
 
 ### Step 6: Agent loop (tool_use → execute → continue)
 
+See the 2026-11-30 "Steps 6–8" entry below.
+
 ### Step 7: Second wire format + delegate
 
+The anthropic wire format landed with the provider realignment; `delegate` is in the "Steps 6–8" entry below.
+
 ### Step 8: read_history + safe buffer + planner
+
+See the 2026-11-30 "Steps 6–8" entry below.
 
 ### 2026-11-30: Provider layer realigned with the new spec (openai + anthropic)
 
@@ -454,3 +460,32 @@ SIGINT was driven through a fifo while the REPL streamed "numbers 1 to 400". The
 1. The spec puts `git_branch` in `session_start` (Session metadata section) but leaves it out of the example line. I write it when known and omit it otherwise.
 2. "Entries are written in order: … one standalone `tool_use` entry per call → the matching `tool_result`" could mean all `tool_use` entries first or interleaved per call. I interleave them (`tool_use`, `tool_result`, `tool_use`, …).
 3. Whether a *cancelled* reply may log its partial text isn't stated (only provider errors are excluded). I keep it when it is non-empty, with `stop_reason:"cancelled"` and no `usage`.
+
+### 2026-11-30: Steps 6–8: agent loop, delegate, safe buffer, planner, `--prompt`
+
+**Shape.** `Agent.swift` holds one `AgentRunner` per session (log, resolved providers, safe-buffer budget, cwd/branch captured once). `runLoop(agent)` rebuilds the request from the JSONL every round, streams it, logs the assistant message, then for each call writes the standalone `tool_use`, runs it, writes the `tool_result`, and loops until a round has no calls or 50 rounds pass (`loop_cap`). Tool calls run whatever the stop reason says. `delegate` is not a tool function: it re-enters `runLoop` for the target agent inline, inside the same task, between `delegate_start` and `delegate_end`. The sub-agent's brief is logged as a `user` message tagged with the sub-agent, so its next delegation rebuilds from its own entries and remembers earlier ones (verified: a resumed session's second delegation answered "Last time I listed one.txt and two.txt"). `delegate_end` is written on every path, cancellation included, because a missing end would make the caller's rebuild skip the rest of the log.
+
+**Tools as one enum.** The seven tools are `enum ToolKind: String, CaseIterable`: `schema`, `description`, `argSummary(_:)` for the transcript, and `AgentKind.tools` for the per-agent subsets are all exhaustive switches, so adding a tool fails to compile until every table handles it. `{{tools}}` is rendered from the agent's subset. Results carry an unlogged `summary` (`exit=0 · 3 lines`, `2 bytes`, `no matches`, `4 entries`) and `transcriptSummary` applies the spec's precedence: cancelled, then the tool's own summary (so a timed-out `bash` shows `killed after 2s timeout`, not `error: …`), then `error: <first line>`.
+
+**Cancellation is just task cancellation.** The REPL and `--prompt` run each turn in a `Task.detached` held by `InFlight`; the SIGINT dispatch source cancels it. That one flag reaches everything: the provider stream's `onTermination` cancels the `URLSession` task, and the synchronous `bash` poll loop checks `Task.isCancelled` (it runs on the task's thread), so it kills the process group, including when the `bash` belongs to a delegated explorer. `ActiveCommand` survives only for `--tool-test`. Before this, the REPL's handler cancelled the bash command *instead of* the turn, so the loop would have carried on to the next round.
+
+**Safe buffer.** `History.swift` reads the log as `LogLine`s (index = line number, raw text, parsed object). `SafeBuffer` walks the active agent's lines newest-first, summing `ceil(utf8 bytes / 4)`, stops at the first that doesn't fit, then `window` drops to the first user message (rule 0) and hands the rest to `conversation(from:)` for the other repairs. The system prompt gets a `# History manifest` line naming the session's index range and how many of the agent's entries fell out. Checked with `TINYAGENT_CONTEXT_WINDOW=1000` (300-token buffer) over a 7-turn session: asked for "the very first color I asked about", the coder called `read_history(role:user)`, then `read_history(expand 4)`, and answered "Blue".
+
+**Tasks.** `TaskStore` keeps `sessions/<ulid>/tasks-<uuid>.json`; `task_create` moves the old file to `sessions/<ulid>/tasks/archive/`, so the active list is simply the one `tasks-*.json` left at the top, with no `.active` pointer file. The file is written by hand in SPEC key order: `JSONEncoder` scrambled the keys. `{{task}}` renders the list as markdown (`- [>] t1: …`) or `none`.
+
+**Invalid tool JSON.** A model can emit unparseable `arguments` (or get cut off by `max_tokens` mid-call). The log line embeds `input` raw, so writing that text would corrupt the line and every later rebuild. `Call` logs `{}` instead and the tool returns `invalid JSON arguments: …`.
+
+**`--prompt`, `--agent`, `--resume`.** `--agent-prompt` and `--stream-prompt` are gone; `--prompt` is the headless path. `--resume` reads the session's agent from `session_start`; a different `--agent` exits 2 before any key check. `git_branch` is now written as `null` outside a repo, as the spec's data model says.
+
+**Results.** `scripts/smoke.sh <bin> full`: 23 passed, 0 failed on the first run, and again on the release binary. Planner: `--agent planner --prompt "Plan adding a --version flag to a CLI in 3 tasks using task_create"` wrote a three-item tasks file; a resumed turn then ran `task_update(t1 in_progress)` and `task_create(Second)`, which archived the first file. SIGINT, with the binary started through `perl -e '$SIG{INT}="DEFAULT"; exec @ARGV'` and fed from a fifo, sent while a delegated explorer ran `sleep 4177`: the sleep was gone within 3 s, the transcript showed `    → cancelled`, `  ∘ delegate → 19 chars`, `[cancelled]`, and the next line ("Reply with the single word alive.") got `[coder] alive`. In `--prompt` mode the same signal exits 1 with no orphan.
+
+**Testing trap.** Other tracks' agents share the scratchpad directory, and one of them `rm -rf`'d my `sig/` test dir mid-run. Separately, `pgrep -f "sleep 4127"` matched my own shell, whose command line contained the marker. Unique directory names, a script file, and anchored patterns (`^sleep N$`) fixed both.
+
+**LOC.** Swift sources 1,945 → 2,607 (+662): `Agent.swift` +323, `History.swift` +149, `Tasks.swift` +153, `Tools.swift` +152, `AgentHarness.swift` −94, `main.swift` −33. Release binary 684 KB; `--help` and an idle REPL start-and-quit both measure under 10 ms of wall-clock time (`time -p` rounds them to `0.00`).
+
+**Spec notes.**
+
+1. "archives the prior to `tasks/archive/`": the base directory isn't stated. I used `sessions/<ulid>/tasks/archive/`; OCaml and F# use `sessions/<ulid>/archive/`, while Nim and Dart rename in place (`*.archive.json`).
+2. The safe buffer's "stop at the first entry that doesn't fit" can drop the current user message when one turn exceeds the budget. I always keep the current turn.
+3. The transcript table has no tool-call line for a `delegate` that never starts (self-delegation, unknown agent). I print `  ⊙ delegate(<agent>, "<brief>")` plus `    → error: …`; `∘` lines only appear around a delegation that actually runs.
+4. Whether a non-zero `bash` exit is `is_error` isn't stated. It is here (as before), but the transcript still shows the `bash` summary (`exit=1 · 2 lines`), per the result table.

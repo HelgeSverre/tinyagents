@@ -1,15 +1,23 @@
-// Tools: read / write / bash / grep. Each is a plain function returning a
-// `ToolResult`; `dispatchTool` maps a name + decoded JSON input onto them.
+// Tools: the seven-tool catalog as one `ToolKind` enum (schema, transcript
+// argument summary, per-agent toolsets), and the file/process tools
+// (`read`, `write`, `bash`, `grep`). `read_history` lives in History.swift,
+// `task_*` in Tasks.swift; `delegate` is run by the agent loop itself
+// (Agent.swift), since it needs the loop.
 
 import Darwin
 import Foundation
 
-/// SPEC §Architectural contracts.
+/// SPEC §Architectural contracts. `summary` is the transcript's result
+/// summary (`exit=0 · 3 lines`, `2 bytes`, …); it is never logged.
 struct ToolResult: Sendable {
     var content: String
     var isError: Bool
     var truncated: Bool
     var originalBytes: Int
+    var summary: String? = nil
+
+    static let cancelledContent = "[cancelled by user]"
+    static let cancelled = ToolResult.error(cancelledContent)
 
     /// `--tool-test` output, keys in SPEC order.
     func jsonLine() -> String {
@@ -19,36 +27,61 @@ struct ToolResult: Sendable {
     static func error(_ message: String) -> ToolResult {
         ToolResult(content: message, isError: true, truncated: false, originalBytes: 0)
     }
+
+    static func ok(_ content: String, summary: String? = nil) -> ToolResult {
+        ToolResult(content: content, isError: false, truncated: false,
+                   originalBytes: content.utf8.count, summary: summary)
+    }
+
+    /// The `    → <summary>` part of the transcript.
+    var transcriptSummary: String {
+        if content == Self.cancelledContent { return "cancelled" }
+        if let summary { return summary }
+        if isError {
+            let first = content.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init) ?? ""
+            return "error: " + truncateDisplay(first, 80)
+        }
+        return "ok"
+    }
+}
+
+/// Collapse newlines to spaces and cut to `max` characters with `…`.
+func truncateDisplay(_ s: String, _ max: Int) -> String {
+    let flat = s.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " ")
+    return flat.count > max ? String(flat.prefix(max)) + "…" : flat
 }
 
 // MARK: - Schemas
 
 struct ToolProperty: Encodable, Sendable {
+    struct Items: Encodable, Sendable { let type: String }
+
     let type: String
     let description: String?
-    let `default`: PropertyDefault?
+    let items: Items?
+    let enumValues: [String]?
 
-    enum PropertyDefault: Encodable, Sendable {
-        case int(Int)
-        case bool(Bool)
-        func encode(to encoder: Encoder) throws {
-            var c = encoder.singleValueContainer()
-            switch self {
-            case .int(let i): try c.encode(i)
-            case .bool(let b): try c.encode(b)
-            }
-        }
+    enum CodingKeys: String, CodingKey {
+        case type, description, items
+        case enumValues = "enum"
     }
 
-    init(type: String, description: String? = nil, default defaultValue: PropertyDefault? = nil) {
-        self.type = type
-        self.description = description
-        self.default = defaultValue
+    static func string(_ description: String, oneOf values: [String]? = nil) -> ToolProperty {
+        ToolProperty(type: "string", description: description, items: nil, enumValues: values)
+    }
+    static func integer(_ description: String) -> ToolProperty {
+        ToolProperty(type: "integer", description: description, items: nil, enumValues: nil)
+    }
+    static func boolean(_ description: String) -> ToolProperty {
+        ToolProperty(type: "boolean", description: description, items: nil, enumValues: nil)
+    }
+    static func strings(_ description: String) -> ToolProperty {
+        ToolProperty(type: "array", description: description, items: Items(type: "string"), enumValues: nil)
     }
 }
 
 struct ToolInputSchema: Encodable, Sendable {
-    let type: String
+    var type = "object"
     let properties: [String: ToolProperty]
     let required: [String]
 }
@@ -59,59 +92,137 @@ struct ToolSchema: Encodable, Sendable {
     let input_schema: ToolInputSchema
 }
 
-enum ToolCatalog {
-    static let all: [ToolSchema] = [bash, grep, read, write]
+// MARK: - Catalog
 
-    static let read = ToolSchema(
-        name: "read",
-        description: "Read a UTF-8 text file from disk. Optional line-based offset/limit. Binary files are rejected with a clear error.",
-        input_schema: ToolInputSchema(
-            type: "object",
-            properties: [
-                "path": ToolProperty(type: "string", description: "Path to the file to read."),
-                "offset": ToolProperty(type: "integer", description: "0-indexed line offset into the file."),
-                "limit": ToolProperty(type: "integer", description: "Maximum lines to return.", default: .int(2000)),
-            ],
-            required: ["path"]))
+enum ToolKind: String, CaseIterable, Sendable {
+    case bash, grep, read, write
+    case readHistory = "read_history"
+    case taskCreate = "task_create"
+    case taskUpdate = "task_update"
+    case taskList = "task_list"
+    case taskGetActive = "task_get_active"
+    case delegate
 
-    static let write = ToolSchema(
-        name: "write",
-        description: "Write a UTF-8 string to a file. Creates parent directories. Overwrites freely. Returns bytes_written.",
-        input_schema: ToolInputSchema(
-            type: "object",
-            properties: [
-                "path": ToolProperty(type: "string", description: "Path to the file to write."),
-                "content": ToolProperty(type: "string", description: "UTF-8 content to write."),
-            ],
-            required: ["path", "content"]))
+    static let taskTools: [ToolKind] = [.taskCreate, .taskUpdate, .taskList, .taskGetActive]
 
-    static let bash = ToolSchema(
-        name: "bash",
-        description: "Run a shell command with bash -c (stdin is /dev/null). stdout+stderr are merged. Output truncated at 100KB / 2000 lines. The process group is killed on timeout.",
-        input_schema: ToolInputSchema(
-            type: "object",
-            properties: [
-                "command": ToolProperty(type: "string", description: "Shell command to execute."),
-                "timeout_s": ToolProperty(type: "integer", description: "Timeout in seconds.", default: .int(120)),
-            ],
-            required: ["command"]))
+    var schema: ToolSchema {
+        ToolSchema(name: rawValue, description: description, input_schema: inputSchema)
+    }
 
-    static let grep = ToolSchema(
-        name: "grep",
-        description: "Search files for a pattern. Uses ripgrep (respects .gitignore); falls back to grep -rn if rg is missing.",
-        input_schema: ToolInputSchema(
-            type: "object",
-            properties: [
-                "pattern": ToolProperty(type: "string", description: "Regex pattern to search for."),
-                "path": ToolProperty(type: "string", description: "File or directory to search. Defaults to the current directory."),
-                "glob": ToolProperty(type: "string", description: "Glob filter (rg only)."),
-                "case_insensitive": ToolProperty(type: "boolean", description: "Case-insensitive match.", default: .bool(false)),
-            ],
-            required: ["pattern"]))
+    var description: String {
+        switch self {
+        case .bash:
+            "Run a shell command with bash -c (stdin is /dev/null). stdout+stderr are merged. Output truncated at 100KB / 2000 lines. The process group is killed on timeout."
+        case .grep:
+            "Search files for a regex. Uses ripgrep (respects .gitignore); falls back to grep -rn if rg is missing."
+        case .read:
+            "Read a UTF-8 text file. Optional line-based offset/limit. Binary files are rejected."
+        case .write:
+            "Write a UTF-8 string to a file. Creates parent directories. Overwrites freely. Returns bytes_written."
+        case .readHistory:
+            "Read older entries of this session's log by index: rendered ~200-char summaries, filterable by type/role/text, or one full entry with expand_index."
+        case .taskCreate:
+            "Create the session's task list (archives any previous list). Items start as pending, with ids t1, t2, …"
+        case .taskUpdate:
+            "Update one task item by id: set status (pending | in_progress | done | skipped) and/or replace its text."
+        case .taskList:
+            "Show the active task list as markdown."
+        case .taskGetActive:
+            "Return the active task list as raw JSON."
+        case .delegate:
+            "Run a sub-agent (explorer or planner) on a brief and return its final text. Serial; the sub-agent sees only the brief and its own earlier work in this session. You cannot delegate to yourself."
+        }
+    }
 
-    /// `{{tools}}` in the prompt templates.
-    static var markdownList: String {
-        all.map { "- `\($0.name)` — \($0.description)" }.joined(separator: "\n")
+    private var inputSchema: ToolInputSchema {
+        switch self {
+        case .bash:
+            ToolInputSchema(properties: [
+                "command": .string("Shell command to execute."),
+                "timeout_s": .integer("Timeout in seconds (default 120)."),
+            ], required: ["command"])
+        case .grep:
+            ToolInputSchema(properties: [
+                "pattern": .string("Regex pattern to search for."),
+                "path": .string("File or directory to search (default: current directory)."),
+                "glob": .string("Glob filter (rg only)."),
+                "case_insensitive": .boolean("Case-insensitive match (default false)."),
+            ], required: ["pattern"])
+        case .read:
+            ToolInputSchema(properties: [
+                "path": .string("Path to the file to read."),
+                "offset": .integer("0-indexed line offset."),
+                "limit": .integer("Maximum lines to return (default 2000)."),
+            ], required: ["path"])
+        case .write:
+            ToolInputSchema(properties: [
+                "path": .string("Path to the file to write."),
+                "content": .string("UTF-8 content to write."),
+            ], required: ["path", "content"])
+        case .readHistory:
+            ToolInputSchema(properties: [
+                "offset": .integer("First entry index to consider (default 0)."),
+                "limit": .integer("Maximum entries to return (default 20)."),
+                "types": .strings("Only these entry types (session_start, message, tool_use, tool_result, delegate_start, delegate_end)."),
+                "role": .string("Only messages with this role (user | assistant)."),
+                "query": .string("Case-insensitive substring the entry must contain."),
+                "expand_index": .integer("Return this one entry in full instead of summaries."),
+            ], required: [])
+        case .taskCreate:
+            ToolInputSchema(properties: [
+                "title": .string("Title of the task list."),
+                "items": .strings("Task texts, in order; each one concrete and verifiable."),
+            ], required: ["title", "items"])
+        case .taskUpdate:
+            ToolInputSchema(properties: [
+                "id": .string("Task item id, e.g. t2."),
+                "status": .string("New status.", oneOf: TaskStatus.allCases.map(\.rawValue)),
+                "text": .string("Replacement text."),
+            ], required: ["id"])
+        case .taskList, .taskGetActive:
+            ToolInputSchema(properties: [:], required: [])
+        case .delegate:
+            ToolInputSchema(properties: [
+                "agent": .string("Sub-agent to run.", oneOf: ["explorer", "planner"]),
+                "brief": .string("Self-contained task description for the sub-agent."),
+            ], required: ["agent", "brief"])
+        }
+    }
+
+    /// The `⊙ <tool>(<arg summary>)` part of the transcript (before truncation).
+    func argSummary(_ input: [String: Any]) -> String {
+        func s(_ key: String) -> String { input[key] as? String ?? "" }
+        switch self {
+        case .bash: return s("command")
+        case .read, .write: return s("path")
+        case .grep:
+            let path = s("path")
+            return path.isEmpty ? s("pattern") : "\(s("pattern")) in \(path)"
+        case .readHistory:
+            if let i = input["expand_index"] as? Int { return "expand \(i)" }
+            return "\(input["offset"] as? Int ?? 0)+\(input["limit"] as? Int ?? 20)"
+        case .taskCreate: return s("title")
+        case .taskUpdate:
+            return "\(s("id")) \(input["status"] as? String ?? "text")"
+        case .taskList, .taskGetActive: return ""
+        case .delegate: return "\(s("agent")), \"\(truncateDisplay(s("brief"), 60))\""
+        }
+    }
+}
+
+extension AgentKind {
+    /// SPEC §Agents. Behaviour differences beyond this are prompt-only.
+    var tools: [ToolKind] {
+        switch self {
+        case .explorer: [.bash, .grep, .read, .readHistory]
+        case .planner: [.grep, .read, .readHistory] + ToolKind.taskTools + [.delegate]
+        case .coder: [.bash, .grep, .read, .write, .readHistory] + ToolKind.taskTools + [.delegate]
+        }
+    }
+
+    /// `{{tools}}` in the prompt template.
+    var toolsMarkdown: String {
+        tools.map { "- `\($0.rawValue)` — \($0.description)" }.joined(separator: "\n")
     }
 }
 
@@ -132,6 +243,13 @@ func truncateOutput(_ s: String) -> (String, Bool) {
     return (working, truncated)
 }
 
+/// Lines in `s`, counting a final line without `\n`.
+func lineCount(_ s: String) -> Int {
+    guard !s.isEmpty else { return 0 }
+    let newlines = s.utf8.reduce(0) { $1 == 0x0A ? $0 + 1 : $0 }
+    return s.hasSuffix("\n") ? newlines : newlines + 1
+}
+
 // MARK: - read
 
 func runReadTool(path: String, offset: Int = 0, limit: Int = 2000) -> ToolResult {
@@ -150,7 +268,8 @@ func runReadTool(path: String, offset: Int = 0, limit: Int = 2000) -> ToolResult
     let end = min(lines.count, start + max(0, limit))
     let slice = lines[start..<end]
     return ToolResult(content: slice.joined(separator: "\n"), isError: false,
-                      truncated: slice.count < lines.count, originalBytes: data.count)
+                      truncated: slice.count < lines.count, originalBytes: data.count,
+                      summary: "\(slice.count) lines")
 }
 
 // MARK: - write
@@ -166,7 +285,7 @@ func runWriteTool(path: String, content: String) -> ToolResult {
         return .error("write: \(error.localizedDescription)")
     }
     return ToolResult(content: "{\"bytes_written\":\(data.count)}", isError: false,
-                      truncated: false, originalBytes: data.count)
+                      truncated: false, originalBytes: data.count, summary: "\(data.count) bytes")
 }
 
 // MARK: - bash
@@ -180,9 +299,11 @@ func runWriteTool(path: String, content: String) -> ToolResult {
 //     leaks into the command;
 //   - SETSIGDEF: the REPL ignores SIGINT, and ignored signals survive exec.
 // One poll loop drains the pipe, reaps the child, and enforces the timeout:
-// SIGTERM to the group, SIGKILL to the group 2 s later.
+// SIGTERM to the group, SIGKILL to the group 2 s later. Cancellation comes
+// from the calling task (`Task.isCancelled`, set by the SIGINT handler) or,
+// for `--tool-test`, from `ActiveCommand`.
 
-/// The bash call in flight, so a SIGINT handler can kill its group.
+/// The `--tool-test` bash call in flight, so its SIGINT handler can kill it.
 final class ActiveCommand: @unchecked Sendable {
     static let shared = ActiveCommand()
     private let lock = NSLock()
@@ -258,7 +379,8 @@ func runBashTool(command: String, timeoutSec: Int = 120,
     var pipeOpen = true
     var reaped = false
     var waitStatus: Int32 = 0
-    let deadline = Date().addingTimeInterval(TimeInterval(max(1, timeoutSec)))
+    let timeout = max(1, timeoutSec)
+    let deadline = Date().addingTimeInterval(TimeInterval(timeout))
 
     func groupAlive() -> Bool { kill(-pid, 0) == 0 || errno == EPERM }
 
@@ -271,7 +393,8 @@ func runBashTool(command: String, timeoutSec: Int = 120,
                 let chunk = Data(buffer[0..<n])
                 output.append(chunk)
                 onOutput?(String(decoding: chunk, as: UTF8.self))
-                continue
+                if ending == .running, !(Task.isCancelled || ActiveCommand.shared.isCancelled),
+                   Date() < deadline { continue }
             }
             if n == 0 { pipeOpen = false }
         }
@@ -284,7 +407,7 @@ func runBashTool(command: String, timeoutSec: Int = 120,
             // Normal end: the shell exited and nothing more is buffered. A
             // background job may still hold the pipe; don't wait on it.
             if reaped { break }
-            if ActiveCommand.shared.isCancelled { ending = .cancelled }
+            if Task.isCancelled || ActiveCommand.shared.isCancelled { ending = .cancelled }
             else if Date() >= deadline { ending = .timedOut }
             if ending != .running {
                 kill(-pid, SIGTERM)
@@ -300,18 +423,25 @@ func runBashTool(command: String, timeoutSec: Int = 120,
         }
     }
 
-    let (capped, truncated) = truncateOutput(String(decoding: output, as: UTF8.self))
+    if ending == .cancelled { return .cancelled }
+    let text = String(decoding: output, as: UTF8.self)
+    let lines = lineCount(text)
+    let (capped, truncated) = truncateOutput(text)
     var body = capped
     if !body.isEmpty && !body.hasSuffix("\n") { body += "\n" }
     let signal = waitStatus & 0x7F
     let code = signal == 0 ? (waitStatus >> 8) & 0xFF : 128 + signal
+    let summary: String
     switch ending {
-    case .running: body += "exit=\(code)"
-    case .timedOut: body += "killed after \(timeoutSec)s timeout"
-    case .cancelled: body += "cancelled: process group killed"
+    case .timedOut:
+        summary = "killed after \(timeout)s timeout"
+        body += summary
+    default:
+        summary = "exit=\(code) · \(lines) lines"
+        body += "exit=\(code)"
     }
     return ToolResult(content: body, isError: ending != .running || code != 0,
-                      truncated: truncated, originalBytes: output.count)
+                      truncated: truncated, originalBytes: output.count, summary: summary)
 }
 
 // MARK: - grep
@@ -358,50 +488,72 @@ func runGrepTool(pattern: String, path: String? = nil, glob: String? = nil,
 
     // 0 = matches, 1 = none, >1 = error (rg and grep agree).
     let code = process.terminationStatus
-    var content = String(decoding: outData, as: UTF8.self)
+    let matches = String(decoding: outData, as: UTF8.self)
+    var content = matches
     if code > 1 { content += String(decoding: errData, as: UTF8.self) }
     let (capped, truncated) = truncateOutput(content)
-    return ToolResult(content: capped, isError: code > 1, truncated: truncated,
-                      originalBytes: outData.count + errData.count)
+    let count = lineCount(matches)
+    return ToolResult(content: capped.isEmpty ? "no matches" : capped, isError: code > 1, truncated: truncated,
+                      originalBytes: outData.count + errData.count,
+                      summary: count == 0 ? "no matches" : "\(count) matches")
 }
 
 // MARK: - Dispatch
 
-enum ToolDispatchError: Error, CustomStringConvertible {
-    case unknownTool(String)
-    case badArgs(String)
-
-    var description: String {
-        switch self {
-        case .unknownTool(let n): "unknown tool: \(n)"
-        case .badArgs(let msg): "bad args: \(msg)"
-        }
-    }
+/// What a tool may need beyond its input: the session it runs in (for
+/// `read_history` / `task_*`) and a sink for `bash`'s streamed output.
+struct ToolContext {
+    var session: (id: String, path: String)?
+    var onOutput: ((String) -> Void)?
 }
 
-func dispatchTool(name: String, input: [String: Any],
-                  onOutput: ((String) -> Void)? = nil) throws(ToolDispatchError) -> ToolResult {
-    func string(_ key: String) throws(ToolDispatchError) -> String {
-        guard let v = input[key] as? String else { throw .badArgs("\(name): missing '\(key)' (string)") }
+/// Typed argument access with uniform error messages.
+struct ToolInput {
+    let tool: ToolKind
+    let raw: [String: Any]
+
+    struct Missing: Error { let message: String }
+
+    func string(_ key: String) throws(Missing) -> String {
+        guard let v = raw[key] as? String else { throw Missing(message: "\(tool.rawValue): missing '\(key)' (string)") }
         return v
     }
-    switch name {
-    case "read":
-        return runReadTool(path: try string("path"),
-                           offset: input["offset"] as? Int ?? 0,
-                           limit: input["limit"] as? Int ?? 2000)
-    case "write":
-        return runWriteTool(path: try string("path"), content: try string("content"))
-    case "bash":
-        return runBashTool(command: try string("command"),
-                           timeoutSec: input["timeout_s"] as? Int ?? 120,
-                           onOutput: onOutput)
-    case "grep":
-        return runGrepTool(pattern: try string("pattern"),
-                           path: input["path"] as? String,
-                           glob: input["glob"] as? String,
-                           caseInsensitive: input["case_insensitive"] as? Bool ?? false)
-    default:
-        throw .unknownTool(name)
+    func optionalString(_ key: String) -> String? { raw[key] as? String }
+    func int(_ key: String) -> Int? { raw[key] as? Int }
+    func bool(_ key: String) -> Bool? { raw[key] as? Bool }
+    func strings(_ key: String) -> [String]? { raw[key] as? [String] }
+}
+
+/// Run every tool except `delegate` (the agent loop owns that one).
+func runTool(_ tool: ToolKind, input raw: [String: Any], context: ToolContext) -> ToolResult {
+    let input = ToolInput(tool: tool, raw: raw)
+    do {
+        switch tool {
+        case .read:
+            return runReadTool(path: try input.string("path"),
+                               offset: input.int("offset") ?? 0,
+                               limit: input.int("limit") ?? 2000)
+        case .write:
+            return runWriteTool(path: try input.string("path"), content: try input.string("content"))
+        case .bash:
+            return runBashTool(command: try input.string("command"),
+                               timeoutSec: input.int("timeout_s") ?? 120,
+                               onOutput: context.onOutput)
+        case .grep:
+            return runGrepTool(pattern: try input.string("pattern"),
+                               path: input.optionalString("path"),
+                               glob: input.optionalString("glob"),
+                               caseInsensitive: input.bool("case_insensitive") ?? false)
+        case .readHistory:
+            guard let session = context.session else { return .error("read_history: no session") }
+            return runReadHistory(path: session.path, input: input)
+        case .taskCreate, .taskUpdate, .taskList, .taskGetActive:
+            guard let session = context.session else { return .error("\(tool.rawValue): no session") }
+            return TaskStore(sessionId: session.id).run(tool, input: input)
+        case .delegate:
+            return .error("delegate: only available inside an agent loop")
+        }
+    } catch {
+        return .error("bad args: \(error.message)")
     }
 }

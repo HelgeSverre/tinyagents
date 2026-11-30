@@ -14,7 +14,7 @@ enum UsageError: Error, CustomStringConvertible {
 }
 
 /// `TINYAGENT_CONTEXT_WINDOW` (tokens, default 1,000,000): the status line's
-/// budget now, the safe buffer's base once step 8 lands.
+/// budget and the safe buffer's base.
 func contextWindow() throws(UsageError) -> Int {
     guard let raw = env("TINYAGENT_CONTEXT_WINDOW") else { return 1_000_000 }
     guard let n = Int(raw), n > 0 else {
@@ -53,15 +53,18 @@ extension AgentKind {
     }
 
     /// The system prompt with every template variable substituted.
-    func systemPrompt(model: String, pwd: String = FileManager.default.currentDirectoryPath) -> String {
-        let date = ISOTime.now().prefix(10)
+    func systemPrompt(model: String,
+                      pwd: String = FileManager.default.currentDirectoryPath,
+                      gitBranch: String?? = nil,
+                      task: String = "none") -> String {
+        let branch = gitBranch ?? gitCurrentBranch(pwd: pwd)
         let values: [(String, String)] = [
             ("{{pwd}}", pwd),
-            ("{{git_branch}}", gitCurrentBranch(pwd: pwd) ?? "no git branch"),
-            ("{{date}}", String(date)),
+            ("{{git_branch}}", branch ?? "no git branch"),
+            ("{{date}}", String(ISOTime.now().prefix(10))),
             ("{{model}}", model),
-            ("{{tools}}", ToolCatalog.markdownList),
-            ("{{task}}", "none"),
+            ("{{tools}}", toolsMarkdown),
+            ("{{task}}", task),
             ("{{observations}}", ""),
         ]
         return values.reduce(template) { $0.replacingOccurrences(of: $1.0, with: $1.1) }
