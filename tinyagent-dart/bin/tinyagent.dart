@@ -17,7 +17,7 @@ tinyagent — minimal AI coding agent (Dart)
   tinyagent-dart --agent <kind>     Start in a specific agent (coder|planner|explorer).
   tinyagent-dart --resume <id|last> Resume a prior session (last = most recent).
   tinyagent-dart --debug-prompt "…" Non-streaming one-shot; dumps raw JSON to stderr.
-  tinyagent-dart --batch "…"        Headless single-turn run.
+  tinyagent-dart --prompt "…"       Headless single turn; prints `session: <path>` to stderr.
   tinyagent-dart -h | --help        Show this help.
 ''');
 }
@@ -55,10 +55,10 @@ List<Map<String, dynamic>> buildMessages(
           });
           pendingToolResults.clear();
         }
-        messages.add({
-          'role': stringValue(entry['role']),
-          'content': asList(entry['content']).map(asMap).toList(),
-        });
+        final content = asList(entry['content']).map(asMap).toList();
+        if (content.isNotEmpty) {
+          messages.add({'role': stringValue(entry['role']), 'content': content});
+        }
       case 'tool_use':
         break;
       case 'tool_result':
@@ -90,7 +90,7 @@ List<Map<String, dynamic>> buildMessages(
     }
     units.add([current]);
   }
-  final budget = (safeBufferRatio * defaultContextWindow * 4).toInt();
+  final budget = (safeBufferRatio * contextWindow * 4).toInt();
   var size = 0;
   var start = units.length;
   for (var index = units.length - 1; index >= 0; index--) {
@@ -157,60 +157,54 @@ String renderSystem(
   return manifest.isEmpty ? prompt : '$prompt\n$manifest';
 }
 
-AnthropicRequest buildAnthropicRequest(
+ProviderRequest buildRequest(
   ToolRegistry registry,
   AgentSpec spec,
   SessionLog session,
   List<Map<String, dynamic>> entries,
   String manifest,
-) {
-  return AnthropicRequest(
-    model: spec.model,
-    systemPrompt: renderSystem(registry, spec, session, manifest),
-    messages: buildMessages(entries, spec.kind),
-    tools: registry.toolsJson(spec.toolNames),
-    maxTokens: 4096,
-  );
-}
+) =>
+    ProviderRequest(
+      model: spec.model,
+      systemPrompt: renderSystem(registry, spec, session, manifest),
+      messages: buildMessages(entries, spec.kind),
+      tools: registry.toolsJson(spec.toolNames),
+    );
 
-GroqRequest buildGroqRequest(
-  ToolRegistry registry,
-  AgentSpec spec,
-  SessionLog session,
-  List<Map<String, dynamic>> entries,
-  String manifest,
-) {
-  return GroqRequest(
+/// One non-streaming request to the coder's provider/model, with tools.
+/// Returns the process exit code: 0 ok, 1 transport/HTTP error, 2 missing key.
+Future<int> debugPrompt(ToolRegistry registry, String prompt) async {
+  final spec = agentSpec(AgentKind.coder);
+  final cwd = Directory.current.path;
+  final request = ProviderRequest(
     model: spec.model,
-    systemPrompt: renderSystem(registry, spec, session, manifest),
-    messages: buildMessages(entries, spec.kind),
-    tools: registry.toolsJson(spec.toolNames),
-    maxTokens: 4096,
-  );
-}
-
-Future<void> debugPrompt(String prompt) async {
-  final request = AnthropicRequest(
-    model: defaultCoderModel,
-    systemPrompt: '',
+    systemPrompt: renderPrompt(
+      spec.promptTemplate,
+      cwd,
+      gitBranchOf(cwd),
+      spec.model,
+      '',
+      renderToolsMarkdown(registry, spec.toolNames),
+    ),
     messages: [
       {
         'role': 'user',
-        'content': [
-          {'type': 'text', 'text': prompt}
-        ],
-      }
+        'content': [TextBlock(prompt).toJson()],
+      },
     ],
-    tools: const <Map<String, dynamic>>[],
-    maxTokens: 1024,
+    tools: registry.toolsJson(spec.toolNames),
+    maxTokens: 4096,
   );
-  final response = await callAnthropicOnce(request);
-  stderr.write('${jsonEncode(response.raw)}\n');
-  stderr.flush();
-  for (final block in response.blocks) {
-    if (block.kind == BlockKind.text) {
-      stdout.writeln(block.text);
-    }
+  try {
+    final raw = await spec.provider.callOnce(request);
+    stderr.writeln(jsonEncode(raw));
+    return 0;
+  } on MissingKeyError catch (error) {
+    stderr.writeln('error: $error');
+    return 2;
+  } on Exception catch (error) {
+    stderr.writeln('error: $error');
+    return 1;
   }
 }
 
@@ -225,73 +219,66 @@ Future<StreamOutcome> runStreamLoop(
   final currentText = StringBuffer();
   final usage = Usage();
   var stopReason = 'end_turn';
+  int max(int a, int b) => a > b ? a : b;
   await for (final delta in stream) {
-    switch (delta.kind) {
-      case DeltaKind.text:
-        currentText.write(delta.text);
-        emit(delta.text);
-      case DeltaKind.toolUseStart:
+    switch (delta) {
+      case TextDelta(:final text):
+        currentText.write(text);
+        emit(text);
+      case ToolUseStart(:final callId, :final name):
         if (currentText.isNotEmpty) {
-          blocks.add(ContentBlock.text(currentText.toString()));
+          blocks.add(TextBlock(currentText.toString()));
           currentText.clear();
         }
-        toolNames[delta.callId] = delta.toolName;
-        toolInputs[delta.callId] = StringBuffer();
-        toolIndices[delta.callId] = blocks.length;
-        blocks.add(ContentBlock.toolUse(delta.callId, delta.toolName, const <String, dynamic>{}));
-        emit('\n${dim('◦ ')}${yellow(delta.toolName)}${dim('(…)\n')}');
-      case DeltaKind.toolUseDelta:
-        toolInputs.putIfAbsent(delta.callId, StringBuffer.new).write(delta.chunk);
-      case DeltaKind.thinking:
+        toolNames[callId] = name;
+        toolInputs[callId] = StringBuffer();
+        toolIndices[callId] = blocks.length;
+        blocks.add(ToolUseBlock(callId, name, const <String, dynamic>{}));
+        emit('\n${dim('◦ ')}${yellow(name)}${dim('(…)\n')}');
+      case ToolUseDelta(:final callId, :final chunk):
+        toolInputs.putIfAbsent(callId, StringBuffer.new).write(chunk);
+      case ThinkingDelta():
         break;
-      case DeltaKind.usage:
-        usage.inTokens = usage.usageMax(delta.usage?.inTokens ?? 0, usage.inTokens);
-        usage.outTokens = usage.usageMax(delta.usage?.outTokens ?? 0, usage.outTokens);
-        usage.cacheRead = usage.usageMax(delta.usage?.cacheRead ?? 0, usage.cacheRead);
-      case DeltaKind.error:
-        emit('\n${red('[provider error] ${delta.message}')}\n');
-      case DeltaKind.stop:
-        stopReason = delta.reason;
-        break;
+      case UsageDelta(usage: final u):
+        usage
+          ..inTokens = max(u.inTokens, usage.inTokens)
+          ..outTokens = max(u.outTokens, usage.outTokens)
+          ..cacheRead = max(u.cacheRead, usage.cacheRead);
+      case ErrorDelta(:final message):
+        emit('\n${red('[provider error] $message')}\n');
+      case Stop(:final reason):
+        stopReason = reason;
     }
-    if (delta.kind == DeltaKind.stop) {
+    if (delta is Stop) {
       break;
     }
   }
   if (currentText.isNotEmpty) {
-    blocks.add(ContentBlock.text(currentText.toString()));
+    blocks.add(TextBlock(currentText.toString()));
   }
-  for (final entry in toolIndices.entries) {
-    final callId = entry.key;
-    Map<String, dynamic> input = <String, dynamic>{};
+  for (final MapEntry(key: callId, value: index) in toolIndices.entries) {
+    var input = <String, dynamic>{};
     final raw = toolInputs[callId]?.toString() ?? '';
     if (raw.isNotEmpty) {
       try {
         input = asMap(jsonDecode(raw));
-      } catch (_) {
-        input = <String, dynamic>{};
-      }
+      } catch (_) {}
     }
-    blocks[entry.value] = ContentBlock.toolUse(callId, toolNames[callId] ?? '', input);
+    blocks[index] = ToolUseBlock(callId, toolNames[callId] ?? '', input);
   }
   return StreamOutcome(blocks: blocks, stopReason: stopReason, usage: usage);
 }
 
-extension on Usage {
-  int usageMax(int left, int right) => left > right ? left : right;
-}
+String extractText(List<ContentBlock> blocks) => [
+      for (final block in blocks)
+        if (block case TextBlock(:final value)) value,
+    ].join();
 
-String extractText(List<ContentBlock> blocks) {
-  final buffer = StringBuffer();
-  for (final block in blocks) {
-    if (block.kind == BlockKind.text) {
-      buffer.write(block.text);
-    }
-  }
-  return buffer.toString();
-}
+/// How a turn ended: the agent's final text plus the last stop reason
+/// (`end_turn`, `error`, `canceled`, `max_tokens`, `loop_limit`, ...).
+typedef TurnResult = ({String text, String stopReason});
 
-Future<String> runTurn(
+Future<TurnResult> runTurn(
   ToolRegistry registry,
   SessionLog session,
   AgentKind agent, {
@@ -303,11 +290,13 @@ Future<String> runTurn(
 }) async {
   final spec = agentSpec(agent);
   var finalText = '';
+  var stopReason = 'end_turn';
   var loopCount = 0;
   while (true) {
     loopCount += 1;
     if (loopCount > 24) {
       emit('\n${red('[safety] max tool loops reached')}\n');
+      stopReason = 'loop_limit';
       break;
     }
     final entries = loadEntries(session.path);
@@ -318,19 +307,18 @@ Future<String> runTurn(
       footer.agent = agentName(agent);
       renderFooter?.call();
     }
-    final stream = switch (spec.provider) {
-      ProviderKind.anthropic => streamAnthropic(
-          buildAnthropicRequest(registry, spec, session, entries, manifest),
-          cancelToken,
-        ),
-      ProviderKind.groq => streamGroq(
-          buildGroqRequest(registry, spec, session, entries, manifest),
-          cancelToken,
-        ),
-    };
-    final outcome = await runStreamLoop(stream, emit);
-    if (cancelToken.cancelled || outcome.stopReason == 'canceled') {
+    final outcome = await runStreamLoop(
+      spec.provider.stream(buildRequest(registry, spec, session, entries, manifest), cancelToken),
+      emit,
+    );
+    stopReason = outcome.stopReason;
+    if (cancelToken.cancelled || stopReason == 'canceled') {
       emit('\n${dim('[canceled]')}\n');
+      stopReason = 'canceled';
+      break;
+    }
+    if (stopReason == 'error') {
+      // Nothing usable came back; don't log an empty assistant message.
       break;
     }
     session.appendMessage(
@@ -338,38 +326,27 @@ Future<String> runTurn(
       agent,
       outcome.blocks,
       usage: outcome.usage,
-      stopReason: outcome.stopReason,
+      stopReason: stopReason,
     );
     if (footer != null) {
       footer.ctxUsed = session.tokens.inTokens + session.tokens.outTokens;
-      footer.ctxBudget = defaultContextWindow;
+      footer.ctxBudget = contextWindow;
       renderFooter?.call();
     }
     finalText = extractText(outcome.blocks);
-    final toolUses = [
-      for (final block in outcome.blocks)
-        if (block.kind == BlockKind.toolUse) block,
-    ];
-    if (toolUses.isEmpty &&
-        const <String>{
-          'end_turn',
-          'stop',
-          'max_tokens',
-          'stop_sequence',
-          'canceled',
-          'error',
-        }.contains(outcome.stopReason)) {
+    final toolUses = outcome.blocks.whereType<ToolUseBlock>().toList();
+    if (toolUses.isEmpty) {
       break;
     }
     for (final toolUse in toolUses) {
-      emit('\n${cyan('• running ')}${yellow(toolUse.toolName)}\n');
-      session.appendToolUse(toolUse.callId, toolUse.toolName, toolUse.input, agent);
+      emit('\n${cyan('• running ')}${yellow(toolUse.name)}\n');
+      session.appendToolUse(toolUse.callId, toolUse.name, toolUse.input, agent);
       if (footer != null) {
-        footer.activity = 'tool: ${toolUse.toolName}';
+        footer.activity = 'tool: ${toolUse.name}';
         renderFooter?.call();
       }
       final result = await registry.dispatch(
-        toolUse.toolName,
+        toolUse.name,
         toolUse.input,
         ToolExecutionContext(
           sessionPath: session.path,
@@ -381,8 +358,8 @@ Future<String> runTurn(
           cancelToken: cancelToken,
           runDelegate: (target, brief) async {
             session.appendDelegateStart(agent, target, brief);
-            session.appendMessage('user', target, [ContentBlock.text(brief)]);
-            final summary = await runTurn(
+            session.appendMessage('user', target, [TextBlock(brief)]);
+            final sub = await runTurn(
               registry,
               session,
               target,
@@ -392,7 +369,10 @@ Future<String> runTurn(
               renderFooter: renderFooter,
               depth: depth + 1,
             );
-            session.appendDelegateEnd('', summary);
+            final summary = sub.stopReason == 'error' && sub.text.isEmpty
+                ? '[${agentName(target)} failed: provider error]'
+                : sub.text;
+            session.appendDelegateEnd(toolUse.callId, summary);
             return summary;
           },
         ),
@@ -409,29 +389,36 @@ Future<String> runTurn(
     renderFooter?.call();
   }
   session.writeMeta();
-  return finalText;
+  return (text: finalText, stopReason: stopReason);
 }
 
-Future<void> runBatch(
+/// Headless `--prompt`: one user turn, then exit.
+/// Returns 0 on end_turn, 1 on provider/transport error (or any other stop),
+/// 2 on a missing API key.
+Future<int> runPrompt(
   ToolRegistry registry,
   SessionLog session,
   AgentKind agent,
   String prompt,
 ) async {
-  final cancelToken = CancelToken();
-  session.appendMessage('user', agent, [ContentBlock.text(prompt)]);
-  await runTurn(
-    registry,
-    session,
-    agent,
-    emit: (text) {
-      stdout.write(text);
-      stdout.flush();
-    },
-    cancelToken: cancelToken,
-  );
-  stdout.write('\n');
-  session.close();
+  stderr.writeln('session: ${session.path}');
+  session.appendMessage('user', agent, [TextBlock(prompt)]);
+  try {
+    final result = await runTurn(
+      registry,
+      session,
+      agent,
+      emit: stdout.write,
+      cancelToken: CancelToken(),
+    );
+    stdout.write('\n');
+    return result.stopReason == 'end_turn' ? 0 : 1;
+  } on MissingKeyError catch (error) {
+    stderr.writeln('error: $error');
+    return 2;
+  } finally {
+    session.close();
+  }
 }
 
 void printResumed(
@@ -473,7 +460,7 @@ Future<void> runInteractive(
     agent: agentName(startAgent),
     model: agentSpec(startAgent).model,
     ctxUsed: session.tokens.inTokens + session.tokens.outTokens,
-    ctxBudget: defaultContextWindow,
+    ctxBudget: contextWindow,
   );
   final terminal = TinyTerminal(footer);
   terminal.enterRawMode();
@@ -491,7 +478,7 @@ Future<void> runInteractive(
 
   Future<void> startTurn(String prompt) async {
     terminal.writeInlineNoNewline('${bold('> ')}$prompt\n');
-    session.appendMessage('user', currentAgent, [ContentBlock.text(prompt)]);
+    session.appendMessage('user', currentAgent, [TextBlock(prompt)]);
     final token = CancelToken();
     activeCancel = token;
     activeRun = (() async {
@@ -600,7 +587,7 @@ Future<void> runInteractive(
 
 Future<void> main(List<String> args) async {
   var debugPromptArg = '';
-  var batchPromptArg = '';
+  var promptArg = '';
   var agentArg = 'coder';
   var resumeArg = '';
   var wantHelp = false;
@@ -620,10 +607,10 @@ Future<void> main(List<String> args) async {
       debugPromptArg = nextValue();
     } else if (arg.startsWith('--debug-prompt=')) {
       debugPromptArg = arg.substring('--debug-prompt='.length);
-    } else if (arg == '--batch') {
-      batchPromptArg = nextValue();
-    } else if (arg.startsWith('--batch=')) {
-      batchPromptArg = arg.substring('--batch='.length);
+    } else if (arg == '--prompt' || arg == '--batch') {
+      promptArg = nextValue();
+    } else if (arg.startsWith('--prompt=')) {
+      promptArg = arg.substring('--prompt='.length);
     } else if (arg == '--agent' || arg == '-a') {
       agentArg = nextValue();
       agentExplicit = true;
@@ -640,15 +627,23 @@ Future<void> main(List<String> args) async {
       positional.add(arg);
     }
   }
-  if (batchPromptArg.isEmpty && positional.isNotEmpty) {
-    batchPromptArg = positional.join(' ');
+  if (promptArg.isEmpty && positional.isNotEmpty) {
+    promptArg = positional.join(' ');
   }
   if (wantHelp) {
     usage();
     return;
   }
+  try {
+    validateAgentConfig();
+  } on ConfigError catch (error) {
+    stderr.writeln('error: $error');
+    exitCode = 2;
+    return;
+  }
+  final registry = makeRegistry();
   if (debugPromptArg.isNotEmpty) {
-    await debugPrompt(debugPromptArg);
+    exitCode = await debugPrompt(registry, debugPromptArg);
     return;
   }
   late AgentKind agent;
@@ -679,9 +674,8 @@ Future<void> main(List<String> args) async {
   if (!resumed) {
     session.appendSessionStart(agent, agentSpec(agent).model);
   }
-  final registry = makeRegistry();
-  if (batchPromptArg.isNotEmpty) {
-    await runBatch(registry, session, agent, batchPromptArg);
+  if (promptArg.isNotEmpty) {
+    exitCode = await runPrompt(registry, session, agent, promptArg);
     return;
   }
   await runInteractive(registry, session, agent, resumed);

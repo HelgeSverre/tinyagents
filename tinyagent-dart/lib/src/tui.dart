@@ -15,12 +15,14 @@ const _escResetScrollRegion = '\x1b[r';
 
 String escGoto(int row, int col) => '\x1b[${row};${col}H';
 String escScrollRegion(int top, int bottom) => '\x1b[${top};${bottom}r';
-String dim(String value) => '\x1b[2m$value\x1b[0m';
-String bold(String value) => '\x1b[1m$value\x1b[0m';
-String cyan(String value) => '\x1b[36m$value\x1b[0m';
-String green(String value) => '\x1b[32m$value\x1b[0m';
-String yellow(String value) => '\x1b[33m$value\x1b[0m';
-String red(String value) => '\x1b[31m$value\x1b[0m';
+final bool _color = stdout.hasTerminal && stdout.supportsAnsiEscapes;
+String _sgr(String code, String value) => _color ? '\x1b[${code}m$value\x1b[0m' : value;
+String dim(String value) => _sgr('2', value);
+String bold(String value) => _sgr('1', value);
+String cyan(String value) => _sgr('36', value);
+String green(String value) => _sgr('32', value);
+String yellow(String value) => _sgr('33', value);
+String red(String value) => _sgr('31', value);
 
 enum TerminalEventKind { char, backspace, enter, exit, esc, resize }
 

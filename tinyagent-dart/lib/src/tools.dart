@@ -444,25 +444,26 @@ ToolRegistry makeRegistry() {
       var killed = false;
       Process? process;
       Timer? timer;
+      final setsid = _setsidPath;
       try {
-        process = await Process.start(
-          '/usr/bin/env',
-          ['setsid', '/bin/bash', '-lc', '$command 2>&1'],
-        );
-      } catch (_) {
-        try {
-          process = await Process.start('/bin/bash', ['-lc', '$command 2>&1']);
-        } catch (spawnError) {
-          return ToolResult(content: 'spawn failed: $spawnError', isError: true);
-        }
+        process = setsid == null
+            ? await Process.start('/bin/bash', ['-lc', '$command 2>&1'])
+            : await Process.start(setsid, ['/bin/bash', '-lc', '$command 2>&1']);
+      } catch (spawnError) {
+        return ToolResult(content: 'spawn failed: $spawnError', isError: true);
       }
+      final pid = process.pid;
       timer = Timer(Duration(seconds: timeout), () async {
         killed = true;
-        try {
-          await Process.run('kill', ['-KILL', '-${process!.pid}']);
-        } catch (_) {
-          process?.kill(ProcessSignal.sigkill);
+        // With setsid the shell leads its own process group; without it
+        // (macOS has no setsid) kill the direct children, then the shell.
+        final ignore = (Object _) => ProcessResult(0, 1, '', '');
+        if (setsid == null) {
+          await Process.run('kill', ['-STOP', '$pid']).catchError(ignore);
+          await Process.run('pkill', ['-KILL', '-P', '$pid']).catchError(ignore);
         }
+        await Process.run('kill', ['-KILL', setsid == null ? '$pid' : '-$pid']).catchError(ignore);
+        process?.kill(ProcessSignal.sigkill);
       });
       final stdoutDone = process.stdout.transform(utf8.decoder).listen((chunk) {
         output.write(chunk);
@@ -725,3 +726,11 @@ ToolRegistry makeRegistry() {
 
   return registry;
 }
+
+/// `setsid` lives in util-linux; macOS doesn't ship it.
+final String? _setsidPath = const [
+  '/usr/bin/setsid',
+  '/bin/setsid',
+  '/usr/local/bin/setsid',
+  '/opt/homebrew/bin/setsid',
+].where((candidate) => File(candidate).existsSync()).firstOrNull;

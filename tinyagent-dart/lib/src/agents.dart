@@ -1,11 +1,8 @@
+import 'dart:io';
+
 import 'core.dart';
 import 'embedded_prompts.dart';
-
-enum ProviderKind { anthropic, groq }
-
-const defaultExplorerModel = 'meta-llama/llama-4-scout-17b-16e-instruct';
-const defaultPlannerModel = 'claude-opus-4-7';
-const defaultCoderModel = 'claude-opus-4-7';
+import 'providers.dart';
 
 class AgentSpec {
   const AgentSpec({
@@ -17,55 +14,61 @@ class AgentSpec {
   });
 
   final AgentKind kind;
-  final ProviderKind provider;
+  final Provider provider;
   final String model;
   final List<String> toolNames;
   final String promptTemplate;
 }
 
-AgentSpec agentSpec(AgentKind kind) => switch (kind) {
-      AgentKind.explorer => const AgentSpec(
-          kind: AgentKind.explorer,
-          provider: ProviderKind.groq,
-          model: defaultExplorerModel,
-          toolNames: ['bash', 'grep', 'read', 'read_history'],
-          promptTemplate: promptExplorer,
-        ),
-      AgentKind.planner => const AgentSpec(
-          kind: AgentKind.planner,
-          provider: ProviderKind.anthropic,
-          model: defaultPlannerModel,
-          toolNames: [
-            'grep',
-            'read',
-            'read_history',
-            'task_create',
-            'task_update',
-            'task_list',
-            'task_get_active',
-            'delegate',
-          ],
-          promptTemplate: promptPlanner,
-        ),
-      AgentKind.coder => const AgentSpec(
-          kind: AgentKind.coder,
-          provider: ProviderKind.anthropic,
-          model: defaultCoderModel,
-          toolNames: [
-            'bash',
-            'grep',
-            'read',
-            'write',
-            'read_history',
-            'task_create',
-            'task_update',
-            'task_list',
-            'task_get_active',
-            'delegate',
-          ],
-          promptTemplate: promptCoder,
-        ),
+String defaultModel(ProviderKind provider, AgentKind agent) => switch ((provider, agent)) {
+      (ProviderKind.openai, _) => 'gpt-6-luna',
+      (ProviderKind.anthropic, AgentKind.explorer) => 'claude-haiku-5-5',
+      (ProviderKind.anthropic, AgentKind.planner || AgentKind.coder) => 'claude-opus-5-5',
     };
+
+const _taskTools = ['task_create', 'task_update', 'task_list', 'task_get_active'];
+
+/// Provider: `TINYAGENT_<AGENT>_PROVIDER` → `TINYAGENT_PROVIDER` → openai.
+/// Model: `TINYAGENT_<AGENT>_MODEL` → `TINYAGENT_MODEL` → provider default.
+/// Throws [ConfigError] on an unknown provider value.
+AgentSpec resolveAgent(AgentKind kind, Map<String, String> env) {
+  String? lookup(String suffix) {
+    for (final name in ['TINYAGENT_${agentName(kind).toUpperCase()}_$suffix', 'TINYAGENT_$suffix']) {
+      final value = env[name] ?? '';
+      if (value.isNotEmpty) {
+        return value;
+      }
+    }
+    return null;
+  }
+
+  final providerKind = ProviderKind.parse(lookup('PROVIDER') ?? 'openai');
+  return AgentSpec(
+    kind: kind,
+    provider: Provider.of(providerKind, env),
+    model: lookup('MODEL') ?? defaultModel(providerKind, kind),
+    toolNames: switch (kind) {
+      AgentKind.explorer => const ['bash', 'grep', 'read', 'read_history'],
+      AgentKind.planner => const ['grep', 'read', 'read_history', ..._taskTools, 'delegate'],
+      AgentKind.coder => const ['bash', 'grep', 'read', 'write', 'read_history', ..._taskTools, 'delegate'],
+    },
+    promptTemplate: switch (kind) {
+      AgentKind.explorer => promptExplorer,
+      AgentKind.planner => promptPlanner,
+      AgentKind.coder => promptCoder,
+    },
+  );
+}
+
+/// Resolved once from the process environment (lazily, on first use).
+final Map<AgentKind, AgentSpec> _roster = {
+  for (final kind in AgentKind.values) kind: resolveAgent(kind, Platform.environment),
+};
+
+AgentSpec agentSpec(AgentKind kind) => _roster[kind]!;
+
+/// Forces resolution so an unknown provider fails at startup.
+void validateAgentConfig() => _roster;
 
 String renderPrompt(
   String template,

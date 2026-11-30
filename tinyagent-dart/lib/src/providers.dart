@@ -4,69 +4,71 @@ import 'dart:io';
 
 import 'core.dart';
 
-const anthropicUrl = 'https://api.anthropic.com/v1/messages';
 const anthropicVersion = '2023-06-01';
-const groqUrl = 'https://api.groq.com/openai/v1/chat/completions';
 
-enum DeltaKind {
-  text,
-  toolUseStart,
-  toolUseDelta,
-  thinking,
-  stop,
-  usage,
-  error,
+/// Provider stream deltas, straight from the spec's `Delta` sum type plus the
+/// two bookkeeping variants (usage, error) the loop needs.
+sealed class Delta {
+  const Delta();
 }
 
-class Delta {
-  const Delta._({
-    required this.kind,
-    this.text = '',
-    this.callId = '',
-    this.toolName = '',
-    this.chunk = '',
-    this.thinking = '',
-    this.reason = '',
-    this.usage,
-    this.message = '',
-  });
-
-  final DeltaKind kind;
+final class TextDelta extends Delta {
+  const TextDelta(this.text);
   final String text;
-  final String callId;
-  final String toolName;
-  final String chunk;
-  final String thinking;
-  final String reason;
-  final Usage? usage;
-  final String message;
-
-  factory Delta.text(String text) => Delta._(kind: DeltaKind.text, text: text);
-  factory Delta.toolUseStart(String callId, String toolName) =>
-      Delta._(kind: DeltaKind.toolUseStart, callId: callId, toolName: toolName);
-  factory Delta.toolUseDelta(String callId, String chunk) =>
-      Delta._(kind: DeltaKind.toolUseDelta, callId: callId, chunk: chunk);
-  factory Delta.thinking(String value) =>
-      Delta._(kind: DeltaKind.thinking, thinking: value);
-  factory Delta.stop(String reason) =>
-      Delta._(kind: DeltaKind.stop, reason: reason);
-  factory Delta.usage(Usage usage) => Delta._(kind: DeltaKind.usage, usage: usage);
-  factory Delta.error(String message) =>
-      Delta._(kind: DeltaKind.error, message: message);
 }
 
-class NonStreamResult {
-  NonStreamResult({
-    required this.blocks,
-    required this.usage,
-    required this.stopReason,
-    required this.raw,
-  });
+final class ToolUseStart extends Delta {
+  const ToolUseStart(this.callId, this.name);
+  final String callId;
+  final String name;
+}
 
-  final List<ContentBlock> blocks;
+final class ToolUseDelta extends Delta {
+  const ToolUseDelta(this.callId, this.chunk);
+  final String callId;
+  final String chunk;
+}
+
+final class ThinkingDelta extends Delta {
+  const ThinkingDelta(this.text);
+  final String text;
+}
+
+final class UsageDelta extends Delta {
+  const UsageDelta(this.usage);
   final Usage usage;
-  final String stopReason;
-  final Map<String, dynamic> raw;
+}
+
+final class ErrorDelta extends Delta {
+  const ErrorDelta(this.message);
+  final String message;
+}
+
+final class Stop extends Delta {
+  const Stop(this.reason);
+  final String reason;
+}
+
+final class ConfigError implements Exception {
+  const ConfigError(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
+final class MissingKeyError implements Exception {
+  const MissingKeyError(this.variable);
+  final String variable;
+  @override
+  String toString() => '$variable is not set';
+}
+
+final class ProviderHttpError implements Exception {
+  const ProviderHttpError(this.status, this.message);
+  final int status;
+  final String message;
+  @override
+  String toString() => 'http $status: $message';
 }
 
 class CancelToken {
@@ -95,13 +97,15 @@ class CancelToken {
   }
 }
 
-class AnthropicRequest {
-  const AnthropicRequest({
+/// Provider-neutral request: `messages` and `tools` are Anthropic-shaped, as
+/// stored in the JSONL log. Each provider converts to its own wire format.
+class ProviderRequest {
+  const ProviderRequest({
     required this.model,
     required this.systemPrompt,
     required this.messages,
     required this.tools,
-    required this.maxTokens,
+    this.maxTokens = 32000,
   });
 
   final String model;
@@ -111,564 +115,429 @@ class AnthropicRequest {
   final int maxTokens;
 }
 
-class GroqRequest {
-  const GroqRequest({
-    required this.model,
-    required this.systemPrompt,
-    required this.messages,
-    required this.tools,
-    required this.maxTokens,
-  });
+enum ProviderKind {
+  openai,
+  anthropic;
 
-  final String model;
-  final String systemPrompt;
-  final List<Map<String, dynamic>> messages;
-  final List<Map<String, dynamic>> tools;
-  final int maxTokens;
+  static ProviderKind parse(String value) => switch (value.trim().toLowerCase()) {
+        'openai' => ProviderKind.openai,
+        'anthropic' => ProviderKind.anthropic,
+        _ => throw ConfigError('unknown provider: "$value" (expected openai|anthropic)'),
+      };
 }
 
-String _anthropicApiKey() {
-  final key = Platform.environment['ANTHROPIC_API_KEY'] ?? '';
-  if (key.isEmpty) {
-    throw const HttpException('ANTHROPIC_API_KEY not set');
-  }
-  return key;
+String _stripSlash(String url) => url.endsWith('/') ? url.substring(0, url.length - 1) : url;
+
+String _envOr(Map<String, String> env, String name, String fallback) {
+  final value = env[name] ?? '';
+  return value.isEmpty ? fallback : value;
 }
 
-String _groqApiKey() {
-  final key = Platform.environment['GROQ_API_KEY'] ?? '';
-  if (key.isEmpty) {
-    throw const HttpException('GROQ_API_KEY not set');
-  }
-  return key;
-}
+/// One value per wire format. Everything provider-specific lives behind this.
+sealed class Provider {
+  const Provider(this.env);
 
-Map<String, dynamic> _buildAnthropicBody(AnthropicRequest request, {required bool stream}) {
-  final body = <String, dynamic>{
-    'model': request.model,
-    'max_tokens': request.maxTokens <= 0 ? 4096 : request.maxTokens,
-    'messages': request.messages,
-  };
-  if (request.systemPrompt.isNotEmpty) {
-    body['system'] = request.systemPrompt;
-  }
-  if (request.tools.isNotEmpty) {
-    body['tools'] = request.tools;
-  }
-  if (stream) {
-    body['stream'] = true;
-  }
-  return body;
-}
+  factory Provider.of(ProviderKind kind, Map<String, String> env) => switch (kind) {
+        ProviderKind.openai => OpenAIProvider(env),
+        ProviderKind.anthropic => AnthropicProvider(env),
+      };
 
-Future<NonStreamResult> callAnthropicOnce(AnthropicRequest request) async {
-  final client = HttpClient();
-  try {
-    final httpRequest = await client.postUrl(Uri.parse(anthropicUrl));
-    httpRequest.headers.set('x-api-key', _anthropicApiKey());
-    httpRequest.headers.set('anthropic-version', anthropicVersion);
-    httpRequest.headers.contentType = ContentType.json;
-    httpRequest.add(utf8.encode(jsonEncode(_buildAnthropicBody(request, stream: false))));
-    final response = await httpRequest.close();
-    final rawBody = await utf8.decoder.bind(response).join();
-    if (response.statusCode != 200) {
-      throw HttpException('anthropic http ${response.statusCode}: $rawBody');
+  final Map<String, String> env;
+
+  String get keyVar;
+  Uri get endpoint;
+  void setHeaders(HttpHeaders headers, String key);
+  Map<String, dynamic> body(ProviderRequest request, {required bool stream});
+  _SseDecoder decoder();
+
+  String apiKey() {
+    final key = env[keyVar] ?? '';
+    if (key.isEmpty) {
+      throw MissingKeyError(keyVar);
     }
-    final raw = asMap(jsonDecode(rawBody));
-    final blocks = <ContentBlock>[
-      for (final block in asList(raw['content'])) ContentBlock.fromJson(block),
-    ];
-    final usageMap = asMap(raw['usage']);
-    return NonStreamResult(
-      blocks: blocks,
-      usage: Usage(
-        inTokens: intValue(usageMap['input_tokens']),
-        outTokens: intValue(usageMap['output_tokens']),
-        cacheRead: intValue(usageMap['cache_read_input_tokens']),
-      ),
-      stopReason: stringValue(raw['stop_reason']),
-      raw: raw,
-    );
-  } finally {
-    client.close(force: true);
+    return key;
   }
-}
 
-class _AnthropicBlockAcc {
-  _AnthropicBlockAcc({
-    this.kind = 'other',
-    this.toolName = '',
-    this.toolCallId = '',
-    String? inputBuf,
-  }) : inputBuf = inputBuf ?? '';
-
-  String kind;
-  String toolName;
-  String toolCallId;
-  String inputBuf;
-}
-
-List<Delta> _handleAnthropicSseData(
-  String data,
-  Map<int, _AnthropicBlockAcc> blocks,
-) {
-  if (data.isEmpty) {
-    return const <Delta>[];
-  }
-  Map<String, dynamic> json;
-  try {
-    json = asMap(jsonDecode(data));
-  } catch (_) {
-    return const <Delta>[];
-  }
-  final type = stringValue(json['type']);
-  switch (type) {
-    case 'content_block_start':
-      final index = intValue(json['index']);
-      final contentBlock = asMap(json['content_block']);
-      final blockType = stringValue(contentBlock['type']);
-      if (blockType == 'tool_use') {
-        final acc = _AnthropicBlockAcc(
-          kind: 'tool_use',
-          toolName: stringValue(contentBlock['name']),
-          toolCallId: stringValue(contentBlock['id']),
-        );
-        blocks[index] = acc;
-        return [Delta.toolUseStart(acc.toolCallId, acc.toolName)];
-      }
-      blocks[index] = _AnthropicBlockAcc(kind: blockType);
-      return const <Delta>[];
-    case 'content_block_delta':
-      final index = intValue(json['index']);
-      final delta = asMap(json['delta']);
-      final deltaType = stringValue(delta['type']);
-      if (deltaType == 'text_delta') {
-        return [Delta.text(stringValue(delta['text']))];
-      }
-      if (deltaType == 'input_json_delta') {
-        final chunk = stringValue(delta['partial_json']);
-        final acc = blocks[index];
-        if (acc != null) {
-          acc.inputBuf += chunk;
-          return [Delta.toolUseDelta(acc.toolCallId, chunk)];
-        }
-      }
-      if (deltaType == 'thinking_delta') {
-        return [Delta.thinking(stringValue(delta['thinking']))];
-      }
-      return const <Delta>[];
-    case 'message_start':
-      final message = asMap(json['message']);
-      final usageMap = asMap(message['usage']);
-      return [
-        Delta.usage(
-          Usage(
-            inTokens: intValue(usageMap['input_tokens']),
-            outTokens: intValue(usageMap['output_tokens']),
-            cacheRead: intValue(usageMap['cache_read_input_tokens']),
-          ),
-        ),
-      ];
-    case 'message_delta':
-      final deltas = <Delta>[];
-      final delta = asMap(json['delta']);
-      final stopReason = stringValue(delta['stop_reason']);
-      if (stopReason.isNotEmpty) {
-        deltas.add(Delta.stop(stopReason));
-      }
-      final usageMap = asMap(json['usage']);
-      if (usageMap.isNotEmpty) {
-        deltas.add(
-          Delta.usage(
-            Usage(
-              inTokens: intValue(usageMap['input_tokens']),
-              outTokens: intValue(usageMap['output_tokens']),
-              cacheRead: intValue(usageMap['cache_read_input_tokens']),
-            ),
-          ),
-        );
-      }
-      return deltas;
-    case 'error':
-      return [Delta.error(jsonEncode(json))];
-    default:
-      return const <Delta>[];
-  }
-}
-
-Stream<Delta> streamAnthropic(AnthropicRequest request, CancelToken token) async* {
-  final client = HttpClient();
-  token.onCancel(() => client.close(force: true));
-  try {
-    final httpRequest = await client.postUrl(Uri.parse(anthropicUrl));
-    httpRequest.headers.set('x-api-key', _anthropicApiKey());
-    httpRequest.headers.set('anthropic-version', anthropicVersion);
-    httpRequest.headers.set('accept', 'text/event-stream');
-    httpRequest.headers.contentType = ContentType.json;
-    httpRequest.add(utf8.encode(jsonEncode(_buildAnthropicBody(request, stream: true))));
-    final response = await httpRequest.close();
-    if (response.statusCode != 200) {
-      final rawBody = await utf8.decoder.bind(response).join();
-      yield Delta.error('http ${response.statusCode} $rawBody');
-      yield Delta.stop('error');
-      return;
+  Future<HttpClientResponse> _post(
+    HttpClient client,
+    String key,
+    Map<String, dynamic> payload, {
+    bool sse = false,
+  }) async {
+    final request = await client.postUrl(endpoint);
+    setHeaders(request.headers, key);
+    if (sse) {
+      request.headers.set('accept', 'text/event-stream');
     }
-    final blocks = <int, _AnthropicBlockAcc>{};
-    var dataBuf = StringBuffer();
-    await for (final rawLine in response.transform(utf8.decoder).transform(const LineSplitter())) {
-      if (token.cancelled) {
-        yield Delta.stop('canceled');
+    request.headers.contentType = ContentType.json;
+    request.add(utf8.encode(jsonEncode(payload)));
+    return request.close();
+  }
+
+  /// One non-streaming request; returns the raw response JSON.
+  Future<Map<String, dynamic>> callOnce(ProviderRequest request) async {
+    final key = apiKey();
+    final client = HttpClient();
+    try {
+      final response = await _post(client, key, body(request, stream: false));
+      final raw = await utf8.decoder.bind(response).join();
+      if (response.statusCode != 200) {
+        throw ProviderHttpError(response.statusCode, errorMessage(raw));
+      }
+      return asMap(jsonDecode(raw));
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// Streams deltas. The key is read eagerly so a missing key throws
+  /// [MissingKeyError] here rather than surfacing as a stream error.
+  Stream<Delta> stream(ProviderRequest request, CancelToken token) =>
+      _stream(apiKey(), request, token);
+
+  Stream<Delta> _stream(String key, ProviderRequest request, CancelToken token) async* {
+    final client = HttpClient();
+    token.onCancel(() => client.close(force: true));
+    try {
+      final response = await _post(client, key, body(request, stream: true), sse: true);
+      if (response.statusCode != 200) {
+        final raw = await utf8.decoder.bind(response).join();
+        yield ErrorDelta('http ${response.statusCode}: ${errorMessage(raw)}');
+        yield const Stop('error');
         return;
       }
-      final line = rawLine.endsWith('\r')
-          ? rawLine.substring(0, rawLine.length - 1)
-          : rawLine;
-      if (line.isEmpty) {
-        final payload = dataBuf.toString();
-        dataBuf = StringBuffer();
-        for (final delta in _handleAnthropicSseData(payload, blocks)) {
+      final decode = decoder();
+      final frame = StringBuffer();
+      await for (final rawLine
+          in response.transform(utf8.decoder).transform(const LineSplitter())) {
+        if (token.cancelled) {
+          yield const Stop('canceled');
+          return;
+        }
+        final line = rawLine.endsWith('\r') ? rawLine.substring(0, rawLine.length - 1) : rawLine;
+        if (line.startsWith('data:')) {
+          final payload = line.substring(5);
+          frame.write(payload.startsWith(' ') ? payload.substring(1) : payload);
+          continue;
+        }
+        if (line.isNotEmpty || frame.isEmpty) {
+          continue;
+        }
+        final data = frame.toString();
+        frame.clear();
+        for (final delta in decode.frame(data)) {
           yield delta;
-          if (delta.kind == DeltaKind.stop) {
+          if (delta is Stop) {
             return;
           }
         }
-        continue;
       }
-      if (line.startsWith('data:')) {
-        var payload = line.substring(5);
-        if (payload.startsWith(' ')) {
-          payload = payload.substring(1);
-        }
-        dataBuf.write(payload);
-      }
-    }
-    if (!token.cancelled && dataBuf.isNotEmpty) {
-      for (final delta in _handleAnthropicSseData(dataBuf.toString(), blocks)) {
-        yield delta;
-        if (delta.kind == DeltaKind.stop) {
-          return;
+      if (frame.isNotEmpty) {
+        for (final delta in decode.frame(frame.toString())) {
+          yield delta;
+          if (delta is Stop) {
+            return;
+          }
         }
       }
+      yield* Stream.fromIterable(decode.end());
+    } catch (error) {
+      if (token.cancelled) {
+        yield const Stop('canceled');
+        return;
+      }
+      yield ErrorDelta(error.toString());
+      yield const Stop('error');
+    } finally {
+      client.close(force: true);
     }
-    yield Delta.stop('end_turn');
-  } catch (error) {
-    if (token.cancelled) {
-      yield Delta.stop('canceled');
-      return;
-    }
-    yield Delta.error(error.toString());
-    yield Delta.stop('error');
-  } finally {
-    client.close(force: true);
   }
 }
 
-List<Map<String, dynamic>> anthropicToolsToOpenAI(List<Map<String, dynamic>> tools) {
-  return [
-    for (final tool in tools)
-      {
-        'type': 'function',
-        'function': {
-          'name': stringValue(tool['name']),
-          'description': stringValue(tool['description']),
-          'parameters': asMap(tool['input_schema']),
-        },
-      },
-  ];
+/// Pulls `error.message` out of an error body, falling back to the raw text.
+String errorMessage(String raw) {
+  try {
+    final message = stringValue(asMap(asMap(jsonDecode(raw))['error'])['message']);
+    if (message.isNotEmpty) {
+      return message;
+    }
+  } catch (_) {}
+  return raw.trim();
 }
 
-List<Map<String, dynamic>> anthropicMessagesToOpenAI(
+sealed class _SseDecoder {
+  Iterable<Delta> frame(String data);
+  Iterable<Delta> end();
+}
+
+// ---------------------------------------------------------------- openai ---
+
+final class OpenAIProvider extends Provider {
+  const OpenAIProvider(super.env);
+
+  @override
+  String get keyVar => 'OPENAI_API_KEY';
+
+  String get baseUrl => _stripSlash(_envOr(env, 'OPENAI_BASE_URL', 'https://api.openai.com/v1'));
+
+  @override
+  Uri get endpoint => Uri.parse('$baseUrl/chat/completions');
+
+  /// Unset → "none"; set to "" → omit the field.
+  String? get reasoningEffort =>
+      env.containsKey('OPENAI_REASONING_EFFORT') ? env['OPENAI_REASONING_EFFORT'] : 'none';
+
+  @override
+  void setHeaders(HttpHeaders headers, String key) =>
+      headers.set('authorization', 'Bearer $key');
+
+  @override
+  Map<String, dynamic> body(ProviderRequest request, {required bool stream}) {
+    final effort = reasoningEffort;
+    return {
+      'model': request.model,
+      if (stream) 'stream': true,
+      if (stream) 'stream_options': {'include_usage': true},
+      'max_completion_tokens': request.maxTokens,
+      if (effort != null && effort.isNotEmpty) 'reasoning_effort': effort,
+      'messages': toOpenAIMessages(request.systemPrompt, request.messages),
+      if (request.tools.isNotEmpty) 'tools': toOpenAITools(request.tools),
+    };
+  }
+
+  @override
+  _SseDecoder decoder() => _OpenAIDecoder();
+}
+
+String mapFinishReason(String finish) => switch (finish) {
+      'stop' => 'end_turn',
+      'tool_calls' => 'tool_use',
+      'length' => 'max_tokens',
+      _ => 'end_turn',
+    };
+
+Usage openAIUsage(Map<String, dynamic> usage) => Usage(
+      inTokens: intValue(usage['prompt_tokens']),
+      outTokens: intValue(usage['completion_tokens']),
+      cacheRead: intValue(asMap(usage['prompt_tokens_details'])['cached_tokens']),
+    );
+
+final class _OpenAIDecoder extends _SseDecoder {
+  final Map<int, String> _callIds = <int, String>{};
+  String _stop = 'end_turn';
+
+  @override
+  Iterable<Delta> frame(String data) sync* {
+    if (data == '[DONE]') {
+      yield Stop(_stop);
+      return;
+    }
+    final Map<String, dynamic> json;
+    try {
+      json = asMap(jsonDecode(data));
+    } catch (_) {
+      return;
+    }
+    final error = asMap(json['error']);
+    if (error.isNotEmpty) {
+      yield ErrorDelta(stringValue(error['message'], jsonEncode(error)));
+      yield const Stop('error');
+      return;
+    }
+    final usage = asMap(json['usage']);
+    if (usage.isNotEmpty) {
+      yield UsageDelta(openAIUsage(usage));
+    }
+    final choices = asList(json['choices']);
+    if (choices.isEmpty) {
+      return;
+    }
+    final choice = asMap(choices.first);
+    final delta = asMap(choice['delta']);
+    final content = stringValue(delta['content']);
+    if (content.isNotEmpty) {
+      yield TextDelta(content);
+    }
+    for (final raw in asList(delta['tool_calls'])) {
+      final call = asMap(raw);
+      final index = intValue(call['index']);
+      final function = asMap(call['function']);
+      var callId = _callIds[index];
+      if (callId == null) {
+        final id = stringValue(call['id']);
+        callId = id.isEmpty ? newCallId() : id;
+        _callIds[index] = callId;
+        yield ToolUseStart(callId, stringValue(function['name']));
+      }
+      final args = stringValue(function['arguments']);
+      if (args.isNotEmpty) {
+        yield ToolUseDelta(callId, args);
+      }
+    }
+    final finish = stringValue(choice['finish_reason']);
+    if (finish.isNotEmpty) {
+      // Usage arrives in a later chunk; stop only at [DONE].
+      _stop = mapFinishReason(finish);
+    }
+  }
+
+  @override
+  Iterable<Delta> end() => [Stop(_stop)];
+}
+
+List<Map<String, dynamic>> toOpenAITools(List<Map<String, dynamic>> tools) => [
+      for (final tool in tools)
+        {
+          'type': 'function',
+          'function': {
+            'name': stringValue(tool['name']),
+            'description': stringValue(tool['description']),
+            'parameters': asMap(tool['input_schema']),
+          },
+        },
+    ];
+
+/// Anthropic-shaped log messages → Chat Completions messages. Tool results
+/// become one `tool` message each, ahead of any user text in the same turn.
+List<Map<String, dynamic>> toOpenAIMessages(
   String systemPrompt,
   List<Map<String, dynamic>> messages,
 ) {
-  final out = <Map<String, dynamic>>[];
-  if (systemPrompt.isNotEmpty) {
-    out.add({'role': 'system', 'content': systemPrompt});
-  }
+  final out = <Map<String, dynamic>>[
+    if (systemPrompt.isNotEmpty) {'role': 'system', 'content': systemPrompt},
+  ];
   for (final message in messages) {
-    final role = stringValue(message['role']);
-    final content = asList(message['content']);
-    final textParts = <String>[];
+    final text = <String>[];
     final toolCalls = <Map<String, dynamic>>[];
     final toolResults = <Map<String, dynamic>>[];
-    for (final blockRaw in content) {
-      final block = asMap(blockRaw);
-      switch (stringValue(block['type'])) {
-        case 'text':
-          textParts.add(stringValue(block['text']));
-        case 'tool_use':
+    for (final block in asList(message['content']).map(ContentBlock.fromJson)) {
+      switch (block) {
+        case TextBlock(:final value):
+          if (value.isNotEmpty) text.add(value);
+        case ToolUseBlock(:final callId, :final name, :final input):
           toolCalls.add({
-            'id': stringValue(block['id']),
+            'id': callId,
             'type': 'function',
-            'function': {
-              'name': stringValue(block['name']),
-              'arguments': jsonEncode(asMap(block['input'])),
-            },
+            'function': {'name': name, 'arguments': jsonEncode(input)},
           });
-        case 'tool_result':
+        case ToolResultBlock(:final callId, :final content, :final isError):
           toolResults.add({
             'role': 'tool',
-            'tool_call_id': stringValue(block['tool_use_id']),
-            'content': block['content'] is String
-                ? block['content']
-                : jsonEncode(block['content']),
+            'tool_call_id': callId,
+            'content': isError ? '[error] $content' : content,
           });
-        default:
+        case ThinkingBlock():
           break;
       }
     }
-    if (role == 'user') {
-      out.addAll(toolResults);
-      if (textParts.isNotEmpty) {
-        out.add({'role': 'user', 'content': textParts.join('\n')});
-      }
-      continue;
-    }
-    if (role == 'assistant') {
-      final assistant = <String, dynamic>{
-        'role': 'assistant',
-        'content': textParts.isEmpty ? null : textParts.join('\n'),
-      };
-      if (toolCalls.isNotEmpty) {
-        assistant['tool_calls'] = toolCalls;
-      }
-      out.add(assistant);
+    switch (stringValue(message['role'])) {
+      case 'user':
+        out.addAll(toolResults);
+        if (text.isNotEmpty) {
+          out.add({'role': 'user', 'content': text.join('\n')});
+        }
+      case 'assistant':
+        out.add({
+          'role': 'assistant',
+          'content': text.isEmpty ? null : text.join('\n'),
+          if (toolCalls.isNotEmpty) 'tool_calls': toolCalls,
+        });
     }
   }
   return out;
 }
 
-Map<String, dynamic> _buildGroqBody(GroqRequest request, {required bool stream}) {
-  final body = <String, dynamic>{
-    'model': request.model,
-    'messages': anthropicMessagesToOpenAI(request.systemPrompt, request.messages),
-    'max_tokens': request.maxTokens <= 0 ? 4096 : request.maxTokens,
-  };
-  if (request.tools.isNotEmpty) {
-    body['tools'] = anthropicToolsToOpenAI(request.tools);
-  }
-  if (stream) {
-    body['stream'] = true;
-  }
-  return body;
-}
+// ------------------------------------------------------------- anthropic ---
 
-Future<NonStreamResult> callGroqOnce(GroqRequest request) async {
-  final client = HttpClient();
-  try {
-    final httpRequest = await client.postUrl(Uri.parse(groqUrl));
-    httpRequest.headers.set('authorization', 'Bearer ${_groqApiKey()}');
-    httpRequest.headers.contentType = ContentType.json;
-    httpRequest.add(utf8.encode(jsonEncode(_buildGroqBody(request, stream: false))));
-    final response = await httpRequest.close();
-    final rawBody = await utf8.decoder.bind(response).join();
-    if (response.statusCode != 200) {
-      throw HttpException('groq http ${response.statusCode}: $rawBody');
-    }
-    final raw = asMap(jsonDecode(rawBody));
-    final choices = asList(raw['choices']);
-    final usageMap = asMap(raw['usage']);
-    final blocks = <ContentBlock>[];
-    var stopReason = 'end_turn';
-    if (choices.isNotEmpty) {
-      final choice = asMap(choices.first);
-      final message = asMap(choice['message']);
-      final finish = stringValue(choice['finish_reason']);
-      stopReason = switch (finish) {
-        'stop' => 'end_turn',
-        'tool_calls' => 'tool_use',
-        'length' => 'max_tokens',
-        _ => finish.isEmpty ? 'end_turn' : finish,
+final class AnthropicProvider extends Provider {
+  const AnthropicProvider(super.env);
+
+  @override
+  String get keyVar => 'ANTHROPIC_API_KEY';
+
+  String get baseUrl => _stripSlash(_envOr(env, 'ANTHROPIC_BASE_URL', 'https://api.anthropic.com'));
+
+  @override
+  Uri get endpoint => Uri.parse('$baseUrl/v1/messages');
+
+  @override
+  void setHeaders(HttpHeaders headers, String key) {
+    headers.set('x-api-key', key);
+    headers.set('anthropic-version', anthropicVersion);
+  }
+
+  @override
+  Map<String, dynamic> body(ProviderRequest request, {required bool stream}) => {
+        'model': request.model,
+        'max_tokens': request.maxTokens,
+        if (request.systemPrompt.isNotEmpty) 'system': request.systemPrompt,
+        'messages': request.messages,
+        if (request.tools.isNotEmpty) 'tools': request.tools,
+        if (stream) 'stream': true,
       };
-      final content = stringValue(message['content']);
-      if (content.isNotEmpty) {
-        blocks.add(ContentBlock.text(content));
-      }
-      for (final callRaw in asList(message['tool_calls'])) {
-        final call = asMap(callRaw);
-        final function = asMap(call['function']);
-        final argsRaw = stringValue(function['arguments']);
-        Map<String, dynamic> args = <String, dynamic>{};
-        if (argsRaw.isNotEmpty) {
-          try {
-            args = asMap(jsonDecode(argsRaw));
-          } catch (_) {
-            args = <String, dynamic>{};
-          }
-        }
-        blocks.add(
-          ContentBlock.toolUse(
-            stringValue(call['id']),
-            stringValue(function['name']),
-            args,
-          ),
-        );
-      }
-    }
-    return NonStreamResult(
-      blocks: blocks,
-      usage: Usage(
-        inTokens: intValue(usageMap['prompt_tokens']),
-        outTokens: intValue(usageMap['completion_tokens']),
-      ),
-      stopReason: stopReason,
-      raw: raw,
-    );
-  } finally {
-    client.close(force: true);
-  }
+
+  @override
+  _SseDecoder decoder() => _AnthropicDecoder();
 }
 
-class _GroqToolAcc {
-  _GroqToolAcc({
-    this.callId = '',
-    this.name = '',
-    String? args,
-  }) : args = args ?? '';
-
-  String callId;
-  String name;
-  String args;
-}
-
-List<Delta> _handleGroqSseData(String data, List<_GroqToolAcc> tools) {
-  if (data == '[DONE]' || data.isEmpty) {
-    return const <Delta>[];
-  }
-  Map<String, dynamic> json;
-  try {
-    json = asMap(jsonDecode(data));
-  } catch (_) {
-    return const <Delta>[];
-  }
-  final deltas = <Delta>[];
-  final choices = asList(json['choices']);
-  if (choices.isEmpty) {
-    return deltas;
-  }
-  final choice = asMap(choices.first);
-  final delta = asMap(choice['delta']);
-  final content = stringValue(delta['content']);
-  if (content.isNotEmpty) {
-    deltas.add(Delta.text(content));
-  }
-  for (final callRaw in asList(delta['tool_calls'])) {
-    final call = asMap(callRaw);
-    final index = intValue(call['index']);
-    while (tools.length <= index) {
-      tools.add(_GroqToolAcc());
-    }
-    final acc = tools[index];
-    final id = stringValue(call['id']);
-    final function = asMap(call['function']);
-    final name = stringValue(function['name']);
-    if (id.isNotEmpty) {
-      acc.callId = id;
-    }
-    if (name.isNotEmpty) {
-      acc.name = name;
-    }
-    if (acc.callId.isEmpty) {
-      acc.callId = newCallId();
-    }
-    if (acc.name.isNotEmpty && (id.isNotEmpty || name.isNotEmpty)) {
-      deltas.add(Delta.toolUseStart(acc.callId, acc.name));
-    }
-    final argsChunk = stringValue(function['arguments']);
-    if (argsChunk.isNotEmpty) {
-      acc.args += argsChunk;
-      deltas.add(Delta.toolUseDelta(acc.callId, argsChunk));
-    }
-  }
-  final finishReason = stringValue(choice['finish_reason']);
-  if (finishReason.isNotEmpty) {
-    deltas.add(
-      Delta.stop(
-        switch (finishReason) {
-          'stop' => 'end_turn',
-          'tool_calls' => 'tool_use',
-          'length' => 'max_tokens',
-          _ => finishReason,
-        },
-      ),
+Usage anthropicUsage(Map<String, dynamic> usage) => Usage(
+      inTokens: intValue(usage['input_tokens']),
+      outTokens: intValue(usage['output_tokens']),
+      cacheRead: intValue(usage['cache_read_input_tokens']),
     );
-  }
-  final usageMap = asMap(asMap(json['x_groq'])['usage']);
-  if (usageMap.isNotEmpty) {
-    deltas.add(
-      Delta.usage(
-        Usage(
-          inTokens: intValue(usageMap['prompt_tokens']),
-          outTokens: intValue(usageMap['completion_tokens']),
-        ),
-      ),
-    );
-  }
-  return deltas;
-}
 
-Stream<Delta> streamGroq(GroqRequest request, CancelToken token) async* {
-  final client = HttpClient();
-  token.onCancel(() => client.close(force: true));
-  try {
-    final httpRequest = await client.postUrl(Uri.parse(groqUrl));
-    httpRequest.headers.set('authorization', 'Bearer ${_groqApiKey()}');
-    httpRequest.headers.set('accept', 'text/event-stream');
-    httpRequest.headers.contentType = ContentType.json;
-    httpRequest.add(utf8.encode(jsonEncode(_buildGroqBody(request, stream: true))));
-    final response = await httpRequest.close();
-    if (response.statusCode != 200) {
-      final rawBody = await utf8.decoder.bind(response).join();
-      yield Delta.error('http ${response.statusCode} $rawBody');
-      yield Delta.stop('error');
+final class _AnthropicDecoder extends _SseDecoder {
+  final Map<int, String> _toolBlocks = <int, String>{};
+  String _stop = 'end_turn';
+
+  @override
+  Iterable<Delta> frame(String data) sync* {
+    final Map<String, dynamic> json;
+    try {
+      json = asMap(jsonDecode(data));
+    } catch (_) {
       return;
     }
-    final tools = <_GroqToolAcc>[];
-    var dataBuf = StringBuffer();
-    await for (final rawLine in response.transform(utf8.decoder).transform(const LineSplitter())) {
-      if (token.cancelled) {
-        yield Delta.stop('canceled');
-        return;
-      }
-      final line = rawLine.endsWith('\r')
-          ? rawLine.substring(0, rawLine.length - 1)
-          : rawLine;
-      if (line.isEmpty) {
-        final payload = dataBuf.toString();
-        dataBuf = StringBuffer();
-        for (final delta in _handleGroqSseData(payload, tools)) {
-          yield delta;
-          if (delta.kind == DeltaKind.stop) {
-            return;
-          }
+    switch (stringValue(json['type'])) {
+      case 'message_start':
+        yield UsageDelta(anthropicUsage(asMap(asMap(json['message'])['usage'])));
+      case 'content_block_start':
+        final block = asMap(json['content_block']);
+        if (stringValue(block['type']) == 'tool_use') {
+          final callId = stringValue(block['id']);
+          _toolBlocks[intValue(json['index'])] = callId;
+          yield ToolUseStart(callId, stringValue(block['name']));
         }
-        continue;
-      }
-      if (line.startsWith('data:')) {
-        var payload = line.substring(5);
-        if (payload.startsWith(' ')) {
-          payload = payload.substring(1);
+      case 'content_block_delta':
+        final delta = asMap(json['delta']);
+        switch (stringValue(delta['type'])) {
+          case 'text_delta':
+            yield TextDelta(stringValue(delta['text']));
+          case 'input_json_delta':
+            final callId = _toolBlocks[intValue(json['index'])];
+            if (callId != null) {
+              yield ToolUseDelta(callId, stringValue(delta['partial_json']));
+            }
+          case 'thinking_delta':
+            yield ThinkingDelta(stringValue(delta['thinking']));
         }
-        dataBuf.write(payload);
-      }
-    }
-    if (!token.cancelled && dataBuf.isNotEmpty) {
-      for (final delta in _handleGroqSseData(dataBuf.toString(), tools)) {
-        yield delta;
-        if (delta.kind == DeltaKind.stop) {
-          return;
+      case 'message_delta':
+        final reason = stringValue(asMap(json['delta'])['stop_reason']);
+        if (reason.isNotEmpty) {
+          _stop = reason;
         }
-      }
+        final usage = asMap(json['usage']);
+        if (usage.isNotEmpty) {
+          yield UsageDelta(anthropicUsage(usage));
+        }
+      case 'message_stop':
+        yield Stop(_stop);
+      case 'error':
+        yield ErrorDelta(stringValue(asMap(json['error'])['message'], data));
+        yield const Stop('error');
     }
-    yield Delta.stop('end_turn');
-  } catch (error) {
-    if (token.cancelled) {
-      yield Delta.stop('canceled');
-      return;
-    }
-    yield Delta.error(error.toString());
-    yield Delta.stop('error');
-  } finally {
-    client.close(force: true);
   }
+
+  @override
+  Iterable<Delta> end() => [Stop(_stop)];
 }

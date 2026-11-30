@@ -4,8 +4,14 @@ import 'dart:math';
 
 const maxToolBytes = 100000;
 const maxToolLines = 2000;
-const defaultContextWindow = 200000;
 const safeBufferRatio = 0.30;
+
+/// `TINYAGENT_CONTEXT_WINDOW` (tokens), default 1M. Sizes the safe buffer and
+/// the status line's budget.
+final int contextWindow = () {
+  final parsed = int.tryParse(Platform.environment['TINYAGENT_CONTEXT_WINDOW'] ?? '');
+  return parsed == null || parsed <= 0 ? 1000000 : parsed;
+}();
 
 final _random = Random();
 final _prettyJson = const JsonEncoder.withIndent('  ');
@@ -34,107 +40,69 @@ AgentKind parseAgentKind(String value) {
   }
 }
 
-enum BlockKind { text, toolUse, toolResult, thinking }
+/// Content blocks, tagged by `type` in the JSONL log (Anthropic shape).
+sealed class ContentBlock {
+  const ContentBlock();
 
-class ContentBlock {
-  const ContentBlock._({
-    required this.kind,
-    this.text = '',
-    this.callId = '',
-    this.toolName = '',
-    this.input = const <String, dynamic>{},
-    this.isError = false,
-    this.content = '',
-    this.thought = '',
-  });
-
-  final BlockKind kind;
-  final String text;
-  final String callId;
-  final String toolName;
-  final Map<String, dynamic> input;
-  final bool isError;
-  final String content;
-  final String thought;
-
-  factory ContentBlock.text(String text) =>
-      ContentBlock._(kind: BlockKind.text, text: text);
-
-  factory ContentBlock.toolUse(
-    String callId,
-    String toolName,
-    Map<String, dynamic> input,
-  ) =>
-      ContentBlock._(
-        kind: BlockKind.toolUse,
-        callId: callId,
-        toolName: toolName,
-        input: input,
-      );
-
-  factory ContentBlock.toolResult(
-    String callId,
-    String content, {
-    bool isError = false,
-  }) =>
-      ContentBlock._(
-        kind: BlockKind.toolResult,
-        callId: callId,
-        content: content,
-        isError: isError,
-      );
-
-  factory ContentBlock.thinking(String thought) =>
-      ContentBlock._(kind: BlockKind.thinking, thought: thought);
-
-  Map<String, dynamic> toJson() => switch (kind) {
-        BlockKind.text => {
-            'type': 'text',
-            'text': text,
-          },
-        BlockKind.toolUse => {
+  Map<String, dynamic> toJson() => switch (this) {
+        TextBlock(:final value) => {'type': 'text', 'text': value},
+        ToolUseBlock(:final callId, :final name, :final input) => {
             'type': 'tool_use',
             'id': callId,
-            'name': toolName,
+            'name': name,
             'input': input,
           },
-        BlockKind.toolResult => {
+        ToolResultBlock(:final callId, :final content, :final isError) => {
             'type': 'tool_result',
             'tool_use_id': callId,
             'content': content,
             'is_error': isError,
           },
-        BlockKind.thinking => {
-            'type': 'thinking',
-            'thinking': thought,
-          },
+        ThinkingBlock(:final value) => {'type': 'thinking', 'thinking': value},
       };
 
   static ContentBlock fromJson(Object? raw) {
     final map = asMap(raw);
-    switch (stringValue(map['type'])) {
-      case 'text':
-        return ContentBlock.text(stringValue(map['text']));
-      case 'tool_use':
-        return ContentBlock.toolUse(
+    return switch (stringValue(map['type'])) {
+      'text' => TextBlock(stringValue(map['text'])),
+      'tool_use' => ToolUseBlock(
           stringValue(map['id']),
           stringValue(map['name']),
           asMap(map['input']),
-        );
-      case 'tool_result':
-        return ContentBlock.toolResult(
+        ),
+      'tool_result' => ToolResultBlock(
           stringValue(map['tool_use_id']),
-          map['content'] is String
-              ? map['content'] as String
-              : jsonEncode(map['content']),
+          map['content'] is String ? map['content'] as String : jsonEncode(map['content']),
           isError: boolValue(map['is_error']),
-        );
-      case 'thinking':
-        return ContentBlock.thinking(stringValue(map['thinking']));
-      default:
-        return ContentBlock.text(jsonEncode(map));
-    }
+        ),
+      'thinking' => ThinkingBlock(stringValue(map['thinking'])),
+      _ => TextBlock(jsonEncode(map)),
+    };
   }
+}
+
+final class TextBlock extends ContentBlock {
+  const TextBlock(this.value);
+  final String value;
+}
+
+final class ToolUseBlock extends ContentBlock {
+  const ToolUseBlock(this.callId, this.name, this.input);
+  final String callId;
+  final String name;
+  final Map<String, dynamic> input;
+}
+
+final class ToolResultBlock extends ContentBlock {
+  const ToolResultBlock(this.callId, this.content, {this.isError = false});
+  final String callId;
+  final String content;
+  final bool isError;
+}
+
+final class ThinkingBlock extends ContentBlock {
+  const ThinkingBlock(this.value);
+  final String value;
 }
 
 class ToolResult {
