@@ -100,11 +100,13 @@ Append-only. One entry per line. Every entry carries `type`, `id`, `ts`.
 {"type":"tool_use","id":"...","ts":"...","agent":"coder","call_id":"toolu_...","name":"bash","input":{"command":"…"}}
 {"type":"tool_result","id":"...","ts":"...","agent":"coder","call_id":"toolu_...","is_error":false,"content":"...","truncated":false,"original_bytes":4821}
 {"type":"delegate_start","id":"...","ts":"...","from":"coder","to":"explorer","parent_call_id":"call_...","brief":"map auth surface"}
+{"type":"message","id":"...","ts":"...","role":"user","agent":"explorer","content":[{"type":"text","text":"map auth surface"}]}
 {"type":"delegate_end","id":"...","ts":"...","from":"coder","to":"explorer","parent_call_id":"call_...","summary":"..."}
 ```
 
 - `agent` is **required** on `message`, `tool_use` and `tool_result`: it is the agent whose loop produced the entry. Per-agent request building filters on it.
 - `parent_call_id` on both delegate entries is the `call_id` of the caller's `delegate` tool call — never empty.
+- The brief is logged twice on purpose: as `delegate_start.brief` (for `jq` and `read_history`) and, immediately after it, as a `message` with `role: user` tagged with the **sub-agent**. That message is the sub-agent's user turn; request building uses it like any other tagged entry and never synthesises one from `delegate_start`.
 - `tool_result.content` is stored in full (after the `bash` 100 KB / 2000-line truncation). The log is what later requests are rebuilt from; truncating it further corrupts history.
 - Entries are written in order: assistant `message` (with its `tool_use` blocks in `content`) → one standalone `tool_use` entry per call → the matching `tool_result`. The standalone `tool_use` entries exist for `jq` and `read_history`; the request builder takes tool calls from the assistant message's `content` and **skips** standalone `tool_use` entries, so calls are never sent twice.
   With several calls in one turn, the standalone entries interleave per call: `tool_use₁, tool_result₁, tool_use₂, tool_result₂` (tools run sequentially, in the order the model emitted them).

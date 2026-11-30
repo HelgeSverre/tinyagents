@@ -141,8 +141,8 @@ if [[ $level == full ]]; then
   d=$(case_dir C); touch "$d/alpha.txt" "$d/beta.md"
   run "$d" --prompt "Use the delegate tool to ask the explorer to list the files in this directory, then summarize its answer in one line."
   s=$(session_of "$d/err")
-  if [[ -n $s ]] && jq -e -s 'any(.[]; .type=="delegate_start" and (.parent_call_id // "") != "") and any(.[]; .type=="delegate_end" and (.parent_call_id // "") != "") and any(.[]; .agent=="explorer")' "$s" >/dev/null; then
-    ok "C delegate (parent_call_id on both entries)"; else bad C "session=[$s] $(tail -c 200 "$d/err")"; fi
+  if [[ -n $s ]] && jq -e -s 'any(.[]; .type=="delegate_start" and (.parent_call_id // "") != "") and any(.[]; .type=="delegate_end" and (.parent_call_id // "") != "") and any(.[]; .type=="message" and .role=="user" and .agent=="explorer")' "$s" >/dev/null; then
+    ok "C delegate (parent_call_id on both entries, brief logged as explorer user message)"; else bad C "session=[$s] $(tail -c 200 "$d/err")"; fi
   if grep -qE '^  ∘ delegate\(explorer, ".*"\)$' "$d/out" && grep -qE '^  ∘ delegate → [0-9]+ chars$' "$d/out" && grep -qE '^\[explorer\] ' "$d/out"; then
     ok "T5 transcript: delegate start/end + [explorer] lines"; else bad T5 "delegate lines missing in $d/out"; fi
 
