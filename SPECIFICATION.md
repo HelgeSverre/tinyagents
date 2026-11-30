@@ -211,7 +211,7 @@ For each agent (`EXPLORER`, `PLANNER`, `CODER`), first match wins:
 | `openai`    | `gpt-6-luna`       | `gpt-6-luna`      | `gpt-6-luna`      |
 | `anthropic` | `claude-haiku-5-5` | `claude-opus-5-5` | `claude-opus-5-5` |
 
-- Read the key only for providers some agent actually resolves to. Missing key → fail fast with an error naming the variable, at the first request (not at startup, so `--help` and `--resume` replay work without keys).
+- Read the key only for providers some agent actually resolves to. Missing key → fail fast with an error naming the variable, at the first request (not at startup, so `--help` and `--resume` replay work without keys). Check the keys of every provider any agent resolves to at that point, so a missing explorer key fails the turn up front instead of surfacing mid-turn as a `delegate` error.
 - An unknown provider value is a startup error.
 - `TINYAGENT_CONTEXT_WINDOW` (tokens, default `1000000`) sizes the safe buffer and the status line's budget.
 
@@ -260,7 +260,7 @@ The session log always stores Anthropic-shaped content blocks (`text`, `tool_use
 
 ### `--prompt` (headless turn)
 
-`tinyagent --prompt "<text>" [--agent <kind>]` runs exactly one user turn through the full agent loop — streaming, tools, `delegate`, `read_history` — with output on stdout, writes the session JSONL as usual, prints the session file path to stderr as `session: <path>`, and exits. Exit 0 when the turn ends with `end_turn`, 1 on provider/transport error, 2 on missing key. No prompt line, no status line, no terminal mode changes. This is the smoke-test entrypoint; it must work with stdin not a TTY.
+`tinyagent --prompt "<text>" [--agent <kind>]` runs exactly one user turn through the full agent loop — streaming, tools, `delegate`, `read_history` — with output on stdout, writes the session JSONL as usual, prints the session file path to stderr as `session: <path>`, and exits. Exit 0 when the turn ends with `end_turn`; 1 for any other ending (provider/transport error, `max_tokens`, a tool-loop cap); 2 on missing key. No prompt line, no status line, no terminal mode changes. This is the smoke-test entrypoint; it must work with stdin not a TTY.
 
 ---
 
