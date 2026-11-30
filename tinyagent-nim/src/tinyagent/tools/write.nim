@@ -29,7 +29,8 @@ proc writeTool*(input: JsonNode): ToolResult =
   except IOError as e:
     return ToolResult(content: "write failed: " & e.msg, isError: true)
   ToolResult(content: $(%*{"bytes_written": content.len, "path": path}),
-             isError: false, originalBytes: content.len)
+             isError: false, originalBytes: content.len,
+             summary: $content.len & " bytes")
 
 proc spec*(): ToolSpec =
   ToolSpec(

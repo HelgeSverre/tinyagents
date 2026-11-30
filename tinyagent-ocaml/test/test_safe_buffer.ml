@@ -50,17 +50,27 @@ let test_safe_buffer_and_history () =
   assert (sum kept <= budget && sum kept + e1.tokens + e2.tokens > budget);
   (* rule 0: the request starts at a user turn *)
   assert (Session.is_user_turn (List.hd kept));
-  let manifest = Runtime.build_manifest evicted in
-  assert (Util.starts_with ~prefix:(string_of_int (List.length evicted)) manifest);
+  let last = Session.last_index session in
+  let k = (List.nth evicted (List.length evicted - 1)).index in
+  assert (Runtime.build_manifest ~last evicted
+          = Printf.sprintf "History: entries 0..%d are not in context; call read_history \
+                            to fetch them. Entries %d..%d follow." k (k + 1) last);
+  assert (Runtime.build_manifest ~last:7 [] = "History: entries 0..7 are all in context.");
   let ctx : Tool.run_ctx = {
     session; agent = Coder; run_delegate = None; on_stream = ignore; cancel = ref false;
   } in
   let r = Tool_read_history.run ctx (`Assoc [
     "offset", `Int 0; "limit", `Int 5;
-    "types", `List [ `String "message" ]; "query", `String "Question 3" ]) in
-  assert (not r.is_error && String.length r.content > 0);
+    "types", `List [ `String "message" ]; "query", `String "question 3" ]) in
+  assert (not r.is_error && Util.starts_with ~prefix:"[" r.content);
+  assert (Str.string_match (Str.regexp {|\[[0-9]+\] [0-9T:.-]+Z message coder/user: |}) r.content 0);
+  (* offset is an entry index; limit caps the result *)
+  let r3 = Tool_read_history.run ctx (`Assoc [ "offset", `Int 10; "limit", `Int 2 ]) in
+  assert (List.map (fun l -> String.sub l 0 4) (String.split_on_char '\n' r3.content)
+          = [ "[10]"; "[11]" ]);
   let r2 = Tool_read_history.run ctx (`Assoc [ "expand_index", `Int 3 ]) in
-  assert (not r2.is_error);
+  assert (not r2.is_error && (Yojson.Safe.from_string r2.content |> Yojson.Safe.Util.member "type")
+                             = `String "message");
   (* resume works from the .jsonl alone *)
   let files = Sys.readdir (Util.sessions_dir ()) |> Array.to_list in
   assert (List.for_all (fun f -> not (Util.ends_with ~suffix:".meta.json" f)) files);
@@ -129,7 +139,13 @@ let test_summaries () =
   assert (Repl.result_summary "grep" `Null (r "") = "no matches");
   assert (Repl.result_summary "bash" `Null (Types.err_result Types.cancelled_content) = "cancelled");
   assert (Repl.arg_summary "grep" (`Assoc [ "pattern", `String "x"; "path", `String "lib" ]) = "x in lib");
-  assert (Repl.arg_summary "read_history" (`Assoc []) = "0+20")
+  assert (Repl.arg_summary "read_history" (`Assoc []) = "0+20");
+  let long = String.make 100 'x' in
+  assert (Repl.arg_summary "bash" (`Assoc [ "command", `String long ])
+          = String.make 79 'x' ^ "…");
+  assert (Repl.arg_summary "bash" (`Assoc [ "command", `String (String.make 80 'x') ])
+          = String.make 80 'x');
+  assert (Repl.result_summary "read_history" `Null (r "[1] a\n[2] b") = "2 entries")
 
 let test_ids () =
   let id = Util.ulid () in

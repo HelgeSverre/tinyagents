@@ -125,7 +125,8 @@ let run (ctx : Tool.run_ctx) (input : Yojson.Safe.t) : Types.tool_result =
       let out = Buffer.contents buf in
       let sep = if out = "" || Util.ends_with ~suffix:"\n" out then "" else "\n" in
       let content, is_error = match ending with
-        | Exited c -> (Printf.sprintf "%s%sexit=%d" out sep c, c <> 0)
+        (* a non-zero exit is not an error (SPEC → Tool semantics) *)
+        | Exited c -> (Printf.sprintf "%s%sexit=%d" out sep c, false)
         | Timed_out -> (Printf.sprintf "%s%skilled after %ds timeout" out sep timeout, true)
         | Cancelled -> (Types.cancelled_content, true)
       in

@@ -12,11 +12,13 @@ type callbacks = {
   on_tool_start : string -> Yojson.Safe.t -> unit;
   on_tool_output : string -> unit;                  (* streamed tool output *)
   on_tool_end : string -> Yojson.Safe.t -> Types.tool_result -> unit;
+  on_delegate_start : unit -> unit;                 (* a sub-agent actually starts *)
   cancel : bool ref;                                (* set by SIGINT *)
 }
 
 (* Model round-trips per agent loop before stopping with "loop_cap". *)
 let max_rounds = 50
+let loop_cap_message = Printf.sprintf "stopped after %d model round-trips" max_rounds
 
 (* Split [agent]'s entries into (kept, evicted). Newest first, stop at the
    first entry that doesn't fit; then start the request at a user turn
@@ -35,16 +37,17 @@ let apply_safe_buffer ~budget (entries : Session.request_entry list) =
   in
   start_at_user [] kept
 
-(* The history manifest: where the evicted entries are in the log. *)
-let build_manifest (evicted : Session.request_entry list) : string =
+(* The history manifest (SPEC → Safe buffer): one line, [last] the newest
+   log index. It invites a read_history call only when something was
+   dropped. *)
+let build_manifest ~last (evicted : Session.request_entry list) : string =
   match List.rev evicted with
-  | [] -> ""
+  | [] -> Printf.sprintf "History: entries 0..%d are all in context." last
   | newest :: _ ->
       Printf.sprintf
-        "%d of your earlier entries are no longer in context; they are among \
-         session log entries 0..%d. Call `read_history` (offset/limit, types, \
-         role, query) for summaries, `expand_index` for one full entry."
-        (List.length evicted) newest.index
+        "History: entries 0..%d are not in context; call read_history to fetch them. \
+         Entries %d..%d follow."
+        newest.index (newest.index + 1) last
 
 (* ~~~~~~~~~~~~~~~~~~~~ Delta accumulator ~~~~~~~~~~~~~~~~~~~~ *)
 
@@ -112,7 +115,7 @@ let run_one_round (spec : Agent.spec) (session : Session.t) (cb : callbacks)
     | Some t -> Tasks.render_markdown t
     | None -> "none" in
   let req : Types.request = {
-    system = Agent.render_prompt spec ~cwd:session.cwd ~manifest:(build_manifest evicted) ~task_md;
+    system = Agent.render_prompt spec ~cwd:session.cwd ~manifest:(build_manifest ~last:(Session.last_index session) evicted) ~task_md;
     messages = Session.to_messages ~agent:spec.kind kept;
     tools = Tool.to_wire spec.tools;
     model = spec.model;
@@ -123,7 +126,7 @@ let run_one_round (spec : Agent.spec) (session : Session.t) (cb : callbacks)
     ~on_delta:(fun d -> handle_delta a cb d) ~cancel:cb.cancel in
   (* A failed request is not part of the conversation: report it and abort
      the turn without logging an assistant message. *)
-  (match Provider.error_message resp, a.err with
+  (match Provider.error_message ~provider:spec.provider resp, a.err with
    | Some msg, _ | None, Some msg -> raise (Types.Provider_error msg)
    | None, None -> ());
   let blocks, stop =
@@ -148,7 +151,7 @@ let run_one_round (spec : Agent.spec) (session : Session.t) (cb : callbacks)
    Every logged tool_use gets a result, also after a cancel. *)
 let execute_tool_uses (spec : Agent.spec) (session : Session.t)
                       (calls : (string * string * Yojson.Safe.t) list) (cb : callbacks)
-                      ~(run_delegate : parent_call_id:string -> Config.agent_kind -> string -> string) =
+                      ~(run_delegate : parent_call_id:string -> Config.agent_kind -> string -> Types.tool_result) =
   let agent = Config.agent_kind_to_string spec.kind in
   List.iter (fun (call_id, name, input) ->
     Session.append session (Tool_use { agent; call_id; name; input });
@@ -168,7 +171,10 @@ let execute_tool_uses (spec : Agent.spec) (session : Session.t)
           | None -> Types.err_result ("unknown tool: " ^ name)
           | Some t ->
               (try t.run ctx input with
-               | (Types.Provider_error _ | Config.Missing_key _) as e -> raise e
+               | Types.Provider_error msg as e ->
+                   (* a sub-agent's provider error ends the delegate, then the turn *)
+                   cb.on_tool_end name input (Types.err_result msg); raise e
+               | Config.Missing_key _ as e -> raise e
                | e -> Types.err_result ("tool crashed: " ^ Printexc.to_string e))
         in
         cb.on_tool_end name input r;
@@ -190,13 +196,17 @@ let execute_tool_uses (spec : Agent.spec) (session : Session.t)
 let rec run_agent (session : Session.t) (spec : Agent.spec) (cb : callbacks)
     : string * Types.stop_reason =
   let from_ = Config.agent_kind_to_string spec.kind in
-  let run_delegate ~parent_call_id (target : Config.agent_kind) (brief : string) =
+  let run_delegate ~parent_call_id (target : Config.agent_kind) (brief : string)
+      : Types.tool_result =
     let to_ = Config.agent_kind_to_string target in
     (* the sub-agent's request: this brief plus its own earlier entries *)
     Session.append session (Delegate_start { from_; to_; parent_call_id; brief });
+    cb.on_delegate_start ();
     let close summary = Session.append session (Delegate_end { from_; to_; parent_call_id; summary }) in
     match run_agent session (Agent.spec_for target) cb with
-    | (summary, _) -> close summary; summary
+    | (summary, Types.Cancelled) -> close summary; Types.err_result Types.cancelled_content
+    | (summary, Types.Loop_cap) -> close summary; Types.err_result loop_cap_message
+    | (summary, _) -> close summary; Types.ok_result summary
     | exception e -> close ("[delegate failed: " ^ Printexc.to_string e ^ "]"); raise e
   in
   let rec loop round final_text =

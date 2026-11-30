@@ -78,9 +78,11 @@ let list (ctx : Tool.run_ctx) (_input : Yojson.Safe.t) : Types.tool_result =
 
 let get_active (ctx : Tool.run_ctx) (_input : Yojson.Safe.t) : Types.tool_result =
   match Tasks.find_active ctx.session.id with
-  | None -> Types.ok_result "none"
+  | None -> Types.ok_result "null"
   | Some t ->
-      Types.ok_result (Yojson.Safe.pretty_to_string (Tasks.to_yojson t))
+      (* the file verbatim *)
+      (try Types.ok_result (Util.read_whole_file t.file_path)
+       with Sys_error e -> Types.err_result e)
 
 let create_tool : Tool.t =
   { name = "task_create";
@@ -102,6 +104,6 @@ let list_tool : Tool.t =
 
 let get_active_tool : Tool.t =
   { name = "task_get_active";
-    description = "Return the active task list as JSON, or 'none'.";
+    description = "Return the active task file's JSON verbatim, or null.";
     input_schema = task_get_active_schema;
     run = get_active }

@@ -68,7 +68,7 @@ proc agentSpec*(kind: AgentKind): AgentSpec =
 proc renderPrompt*(tmpl, pwd, gitBranch, model, tasksMd, toolsMd: string): string =
   result = tmpl
   result = result.replace("{{pwd}}", pwd)
-  result = result.replace("{{git_branch}}", (if gitBranch.len == 0: "-" else: gitBranch))
+  result = result.replace("{{git_branch}}", (if gitBranch.len == 0: "no git branch" else: gitBranch))
   result = result.replace("{{date}}", now().utc.format("yyyy-MM-dd"))
   result = result.replace("{{model}}", model)
   result = result.replace("{{tools}}", toolsMd)

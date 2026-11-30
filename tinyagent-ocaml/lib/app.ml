@@ -87,7 +87,7 @@ let debug_prompt text =
   } in
   let resp = Provider.create_once spec.provider ~max_tokens:Config.debug_max_output_tokens req in
   prerr_endline resp.body;
-  match Provider.error_message resp with
+  match Provider.error_message ~provider:spec.provider resp with
   | None -> exit 0
   | Some msg -> Printf.eprintf "tinyagent: %s\n" msg; exit 1
 
@@ -107,6 +107,7 @@ let headless (a : args) text =
   match Runtime.user_turn session spec text (Repl.callbacks ()) with
   | Types.End_turn -> Repl.fresh_line (); exit 0
   | Types.Cancelled -> Repl.line "[cancelled]"; exit 1
+  | Types.Loop_cap -> Repl.line ("error: " ^ Runtime.loop_cap_message); exit 1
   | stop ->
       Repl.fresh_line ();
       Printf.eprintf "tinyagent: turn ended with %s\n" (Types.stop_reason_to_string stop);

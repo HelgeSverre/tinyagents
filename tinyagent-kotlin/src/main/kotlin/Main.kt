@@ -1,4 +1,5 @@
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -53,6 +54,14 @@ data class Cli(val mode: Mode, val agent: AgentKind?, val resume: String?) {
 }
 
 fun main(args: Array<String>) {
+    // CIO's body-decoder coroutines also fail when the idle timeout closes the
+    // socket; the turn reports that once as `error: no data from …`, so keep
+    // their stack traces off stderr. Anything else still prints.
+    val fallback = Thread.getDefaultUncaughtExceptionHandler()
+    Thread.setDefaultUncaughtExceptionHandler { t, e ->
+        if (isIdleTimeout(e)) return@setDefaultUncaughtExceptionHandler
+        fallback?.uncaughtException(t, e) ?: run { System.err.print("Exception in thread \"${t.name}\" "); e.printStackTrace() }
+    }
     val code = try {
         val cli = Cli.parse(args)
         when (val mode = cli.mode) {
@@ -105,13 +114,17 @@ private fun runPrompt(settings: Settings, agent: AgentKind, resumeId: String?, t
     return Providers().use { providers ->
         log.use {
             runBlocking {
-                val turn = async { AgentRuntime(settings, providers, log, renderer).runAgent(agent, text) }
+                val turn = async(SupervisorJob()) { AgentRuntime(settings, providers, log, renderer).runAgent(agent, text) }
                 installSigint { turn.cancel() }
                 try {
                     val r = turn.await()
                     renderer.endText()
                     System.err.println("[usage] in=${r.lastUsage.inTok} out=${r.lastUsage.outTok} round_trips=${r.roundTrips} tool_calls=${r.toolCalls}")
-                    if (r.stopReason == "end_turn") 0 else 1.also { System.err.println("error: turn ended with stop_reason=${r.stopReason}") }
+                    when (r.stopReason) {
+                        "end_turn" -> 0
+                        "loop_cap" -> 1   // `error: stopped after 50 model round-trips` is already on stdout
+                        else -> 1.also { System.err.println("error: turn ended with stop_reason=${r.stopReason}") }
+                    }
                 } catch (_: CancellationException) {
                     renderer.cancelled()
                     1

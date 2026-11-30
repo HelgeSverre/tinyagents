@@ -145,7 +145,8 @@ let stream (req : Types.request) ~on_delta ~cancel : Http.response =
            | _ -> ())
   in
   let p = Sse.create ~on_event in
-  Http.post ~url:(url ()) ~headers ~body ~on_chunk:(Sse.feed p) ~cancel ()
+  Http.post ~url:(url ()) ~headers ~body ~on_chunk:(Sse.feed p) ~cancel
+    ~idle_timeout:(Config.idle_timeout ()) ()
 
 let create_once ~max_tokens (req : Types.request) : Http.response =
   Http.post ~url:(url ()) ~headers:(headers ())

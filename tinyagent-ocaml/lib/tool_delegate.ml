@@ -29,9 +29,7 @@ let run (ctx : Tool.run_ctx) (input : Yojson.Safe.t) : Types.tool_result =
     | Some target ->
         (match ctx.run_delegate with
          | None -> Types.err_result "delegate unavailable here"
-         | Some f ->
-             let summary = f target brief in
-             Types.ok_result summary)
+         | Some f -> f target brief)
   with
   | (Types.Provider_error _ | Config.Missing_key _) as e -> raise e   (* abort the turn *)
   | e -> Types.err_result (Printexc.to_string e)

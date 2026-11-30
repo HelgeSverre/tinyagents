@@ -84,7 +84,7 @@ let sanitize (msgs : Types.message list) : Types.message list =
 
 (* ---- errors ---- *)
 
-let error_message (r : Http.response) : string option =
+let error_message ?(provider = Config.Openai) (r : Http.response) : string option =
   let from_body () =
     match Yojson.Safe.from_string r.body with
     | exception _ -> None
@@ -92,6 +92,9 @@ let error_message (r : Http.response) : string option =
                              with _ -> None)
   in
   if r.cancelled then None
+  else if r.idle_timed_out then
+    Some (Printf.sprintf "no data from %s for %ds"
+            (Config.provider_to_string provider) (Config.idle_timeout ()))
   else if r.status = 0 || (r.status < 400 && r.curl_exit <> 0) then
     Some (Printf.sprintf "transport error (curl exit %d): %s" r.curl_exit r.curl_error)
   else if r.status >= 400 then

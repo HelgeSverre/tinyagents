@@ -4,7 +4,7 @@
 ## Requests carry the session's provider-neutral (Anthropic-shaped) messages
 ## and tool schemas; each wire module converts them on the way out.
 
-import std/[json, os, strutils, asyncdispatch, httpclient]
+import std/[json, os, strutils, asyncdispatch, httpclient, times]
 import ../core
 
 type
@@ -103,33 +103,64 @@ proc errorMessage*(body: string): string =
 # 50 ms slices so a cancel lands even while a read is pending.
 
 type
-  SseResponse* = object
+  SseResponse* = ref object
     client: AsyncHttpClient
     resp: AsyncResponse
-    code*: int          ## HTTP status; 0 if canceled before the headers
+    code*: int          ## HTTP status; 0 if cancelled or stalled before headers
     errorBody*: string  ## body of a non-2xx response (JSON, not SSE)
+    idleSecs*: int      ## the idle timeout in force
+    stalled*: bool      ## no bytes for `idleSecs`: the request was abandoned
 
-proc settle[T](f: Future[T], cancel: ptr bool): bool =
-  ## Runs the dispatcher until `f` completes; false if canceled first.
+  Settled = enum
+    seDone, seCancelled, seIdle
+
+proc idleTimeout*(): int =
+  ## `TINYAGENT_IDLE_TIMEOUT` (seconds), default 120; empty counts as unset.
+  result = 120
+  try:
+    let v = parseInt(getEnv("TINYAGENT_IDLE_TIMEOUT").strip)
+    if v > 0: result = v
+  except ValueError: discard
+
+proc settle[T](f: Future[T], cancel: ptr bool, idleSecs: int): Settled =
+  ## Runs the dispatcher until `f` completes, a cancel, or `idleSecs` pass
+  ## with `f` still pending (each read is one future, so this is the time
+  ## since the last bytes arrived).
+  let deadline = epochTime() + idleSecs.float
   while not f.finished:
-    if cancel != nil and cancel[]: return false
+    if cancel != nil and cancel[]: return seCancelled
+    if epochTime() > deadline: return seIdle
     poll(50)
-  true
+  seDone
 
 proc postStream*(url: string, headers: HttpHeaders, body: string,
                  cancel: ptr bool): SseResponse =
-  result.client = newAsyncHttpClient()
+  ## Connecting and waiting for the response headers count as idle time:
+  ## AsyncHttpClient has no separate connect phase to time out.
+  result = SseResponse(client: newAsyncHttpClient(), idleSecs: idleTimeout())
   result.client.headers = headers
   let f = result.client.request(url, HttpPost, body = body)
-  if not settle(f, cancel): return
+  case settle(f, cancel, result.idleSecs)
+  of seCancelled: return
+  of seIdle:
+    result.stalled = true
+    return
+  of seDone: discard
   result.resp = f.read
   result.code = result.resp.code.int
   if result.code div 100 != 2:
     let b = result.resp.body
-    if settle(b, cancel): result.errorBody = b.read
+    case settle(b, cancel, result.idleSecs)
+    of seDone: result.errorBody = b.read
+    of seIdle: result.stalled = true
+    of seCancelled: discard
 
 proc close*(r: SseResponse) =
-  if r.client != nil: r.client.close()
+  ## Closing the client drops the socket, also mid-read after a stall.
+  if r != nil and r.client != nil: r.client.close()
+
+proc stallMessage*(r: SseResponse, p: ProviderKind): string =
+  "no data from " & $p & " for " & $r.idleSecs & "s"
 
 iterator sseData*(r: SseResponse, cancel: ptr bool): string =
   ## Yields each event's joined `data:` payload. `event:`/comment lines are
@@ -139,7 +170,12 @@ iterator sseData*(r: SseResponse, cancel: ptr bool): string =
   var done = false
   while not done:
     let f = r.resp.bodyStream.read()
-    if not settle(f, cancel): break
+    case settle(f, cancel, r.idleSecs)
+    of seDone: discard
+    of seCancelled: break
+    of seIdle:
+      r.stalled = true
+      break
     let (more, chunk) = f.read
     if more:
       pending.add chunk

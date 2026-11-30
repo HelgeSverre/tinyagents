@@ -127,7 +127,7 @@
                 (say (dim (str "  ∘ delegate(" (get e :to) ", \"" (string/take (one-line (get e :brief)) 60) "\")")))
                 names)
                ((= t "delegate_end")
-                (say (dim (str "  ∘ delegate → " (string/length (or (get e :summary) "")) " chars")))
+                (say (dim (str "  ∘ delegate → " (delegate-end-summary (get e :to) (or (get e :summary) "")))))
                 names)
                (else names))))
          {}

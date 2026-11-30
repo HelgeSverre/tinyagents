@@ -108,3 +108,12 @@ let safe_buffer_ratio = 0.30
 
 let safe_buffer_budget () =
   int_of_float (float_of_int (context_window ()) *. safe_buffer_ratio)
+
+(* SPEC → Providers → Timeouts. Connect 30 s; a stream that receives no
+   bytes for [idle_timeout ()] seconds is aborted (TINYAGENT_IDLE_TIMEOUT). *)
+let connect_timeout_s = 30
+
+let idle_timeout () =
+  match Option.bind (env_nonempty "TINYAGENT_IDLE_TIMEOUT") int_of_string_opt with
+  | Some n when n > 0 -> n
+  | _ -> 120

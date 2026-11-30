@@ -54,7 +54,7 @@ data class TaskFile(
                 TaskStatus.DONE -> "[x]"
                 TaskStatus.SKIPPED -> "[-]"
             }
-            append("\n- ").append(box).append(' ').append(item.id).append(" (").append(item.status.id).append(") ").append(item.text)
+            append("\n- ").append(box).append(' ').append(item.id).append(' ').append(item.text)
         }
     }
 }
@@ -69,6 +69,9 @@ class TaskStore(private val sessionId: String) {
         else dir.listDirectoryEntries("tasks-*.json").filter { it.isRegularFile() }.maxByOrNull { Files.getLastModifiedTime(it) }
 
     fun active(): TaskFile? = activeFile()?.let { runCatching { taskJson.decodeFromString<TaskFile>(it.readText()) }.getOrNull() }
+
+    /** `task_get_active`: the active file's JSON verbatim, or null. */
+    fun activeJson(): String? = activeFile()?.let { runCatching { it.readText().trimEnd() }.getOrNull() }
 
     fun create(title: String, texts: List<String>): TaskFile {
         SessionPaths.ensureDir(dir)
@@ -107,10 +110,6 @@ class TaskStore(private val sessionId: String) {
         Files.writeString(tmp, taskJson.encodeToString(TaskFile.serializer(), list) + "\n")
         SessionPaths.restrict(tmp)
         Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-    }
-
-    companion object {
-        fun json(list: TaskFile): String = taskJson.encodeToString(TaskFile.serializer(), list)
     }
 }
 

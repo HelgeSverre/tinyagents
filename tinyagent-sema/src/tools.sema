@@ -190,8 +190,10 @@
                                (else (str "exit=" (get st :exit)))))
                      (body (nth capped 0)))
                 (when (not OUT-BOL) (newline))
+                ;; A non-zero exit is an answer, not an error: only timeout and
+                ;; cancel set is_error.
                 (tool-result (str body (if (or (= body "") (string/ends-with? body "\n")) "" "\n") status)
-                             (not (= status "exit=0"))
+                             (or (= (get st :timed-out) true) (= (get st :cancelled) true))
                              (nth capped 1)
                              (string/byte-length out))))))))
 
@@ -230,31 +232,50 @@
 ;; Random access into the session log by entry index (= JSONL line number,
 ;; 0-based). `offset` is an entry index; filters apply from there on.
 
-(defn entry-preview (e)
-  (let ((t (get e :type)))
+(defn tool-name-for (entries i call-id)
+  ;; The tool name of the `tool_use` entry with this call id, scanning back.
+  (cond ((< i 0) "?")
+        ((and (= (get (nth entries i) :type) "tool_use") (= (get (nth entries i) :call_id) call-id))
+         (or (get (nth entries i) :name) "?"))
+        (else (tool-name-for entries (- i 1) call-id))))
+
+(defn entry-who-body (entries i e)
+  ;; → (who body): agent/role for a message, agent/tool name for tool
+  ;; entries, from→to for delegations.
+  (let ((t (get e :type)) (agent (or (get e :agent) "")))
     (cond
       ((= t "message")
-       (let ((calls (map (fn (b) (str "→" (get b :name))) (filter tool-use-block? (or (get e :content) (list))))))
-         (str (get e :role) " "
-              (one-line (string/join (cons (blocks-text (get e :content)) calls) " ")))))
-      ((= t "tool_use") (str (get e :name) " " (json/encode (or (get e :input) {}))))
-      ((= t "tool_result") (str (if (get e :is_error) "error " "") (one-line (get e :content))))
-      ((= t "delegate_start") (str (get e :from) "→" (get e :to) " " (one-line (get e :brief))))
-      ((= t "delegate_end") (str (get e :to) "→" (get e :from) " " (one-line (get e :summary))))
-      ((= t "session_start") (str "cwd=" (get e :cwd) " agent=" (get e :agent) " model=" (get e :model)))
-      (else ""))))
+       (let ((calls (map (fn (b) (str "[" (get b :name) " call]")) (filter tool-use-block? (or (get e :content) (list))))))
+         (list (str agent "/" (get e :role))
+               (string/join (cons (blocks-text (get e :content)) calls) " "))))
+      ((= t "tool_use") (list (str agent "/" (get e :name)) (json/encode (or (get e :input) {}))))
+      ((= t "tool_result")
+       (list (str agent "/" (tool-name-for entries (- i 1) (get e :call_id)))
+             (str (if (= (get e :is_error) true) "[error] " "") (or (get e :content) ""))))
+      ((= t "delegate_start") (list (str (get e :from) "→" (get e :to)) (or (get e :brief) "")))
+      ((= t "delegate_end") (list (str (get e :from) "→" (get e :to)) (or (get e :summary) "")))
+      ((= t "session_start") (list agent (str "model=" (get e :model) " cwd=" (get e :cwd))))
+      (else (list agent "")))))
 
-(defn render-history-line (i e)
-  (str "[" i "] " (get e :type)
-       (if (get e :agent) (str " (" (get e :agent) ")") "")
-       " " (string/slice (get e :ts) 11 19) " "
-       (clip (entry-preview e) HISTORY-PREVIEW)))
+(defn render-history-line (entries i)
+  ;; `[<index>] <ts> <type> <agent/role/name>: <preview, 200 chars>`
+  (let* ((e (nth entries i))
+         (wb (entry-who-body entries i e))
+         (body (string/trim (one-line (nth wb 1)))))
+    (str "[" i "] " (or (get e :ts) "") " " (get e :type) " " (first wb) ": "
+         (if (> (string/length body) HISTORY-PREVIEW) (str (string/take body HISTORY-PREVIEW) "…") body))))
 
-(defn history-match? (e types role query)
-  (and (or (not (list? types)) (empty? types) (any? (fn (t) (= t (get e :type))) types))
-       (or (not (string? role)) (= role "") (= (get e :role) role))
-       (or (not (string? query)) (= query "")
-           (string/contains? (string/lower (json/encode e)) (string/lower query)))))
+(defn history-scan (entries i n types role query limit acc)
+  ;; From entry `i` on, newest last; stops once `limit` lines are collected.
+  (if (or (>= i n) (>= (length acc) limit))
+      (reverse acc)
+      (let* ((e (nth entries i))
+             (ok? (and (or (not (list? types)) (empty? types) (any? (fn (t) (= t (get e :type))) types))
+                       (or (not (string? role)) (= role "") (= (get e :role) role))))
+             (line (if ok? (render-history-line entries i) nil))
+             (hit? (and ok? (or (not (string? query)) (= query "")
+                                (string/contains? (string/lower line) (string/lower query))))))
+        (history-scan entries (+ i 1) n types role query limit (if hit? (cons line acc) acc)))))
 
 (defn tool-read-history (args)
   (let* ((entries (read-session-entries))
@@ -262,22 +283,17 @@
          (ei (get args :expand_index)))
     (if (not (= ei nil))
         (if (and (number? ei) (>= ei 0) (< ei n))
-            (tool-ok (json/encode-pretty (nth entries (int ei))))
+            (tool-ok (json/encode (nth entries (int ei))))
             (tool-error (str "expand_index " ei " out of range (0.." (- n 1) ")")))
         (let* ((offset (max 0 (arg-or args :offset 0)))
                (limit (max 1 (arg-or args :limit HISTORY-DEFAULT-LIMIT)))
-               (hits (filter (fn (ie) (and (>= (first ie) offset)
-                                           (history-match? (nth ie 1) (get args :types) (get args :role) (get args :query))))
-                             (map (fn (i e) (list i e)) (range n) entries)))
-               (page (take limit hits)))
-          (tool-ok (str (string/join (map (fn (ie) (render-history-line (first ie) (nth ie 1))) page) "\n")
-                        (if (empty? page) "(no matching entries)" "")
-                        "\n(" n " entries in this session, indices 0.." (- n 1) "; "
-                        (length page) " of " (length hits) " matches from offset " offset " shown)"))))))
+               (lines (history-scan entries offset n (get args :types) (get args :role) (get args :query) limit (list))))
+          (tool-ok (str (if (empty? lines) "(no matching entries)" (string/join lines "\n"))
+                        "\n(" n " entries in this session, indices 0.." (- n 1) ")"))))))
 
 ;; ---- task_* -----------------------------------------------------------------
 ;; One active `sessions/<ulid>/tasks-<uuid>.json`; task_create moves the
-;; previous one to `sessions/<ulid>/tasks/archive/`.
+;; previous one, unchanged, to `sessions/<ulid>/archive/`.
 
 (def TASK-STATUSES (list "pending" "in_progress" "done" "skipped"))
 
@@ -299,11 +315,11 @@
   (cond ((= status "done") "[x]") ((= status "in_progress") "[~]") ((= status "skipped") "[-]") (else "[ ]")))
 
 (defn task-markdown (task)
+  ;; `# <title>` then `- [x] t1 text` lines; "none" without an active list.
   (if (not (map? task))
       "none"
-      (str "**" (get task :title) "**\n"
-           (string/join (map (fn (it) (str "- " (task-mark (get it :status)) " " (get it :id) ": " (get it :text)
-                                           " (" (get it :status) ")"))
+      (str "# " (get task :title) "\n"
+           (string/join (map (fn (it) (str "- " (task-mark (get it :status)) " " (get it :id) " " (get it :text)))
                              (or (get task :items) (list)))
                         "\n"))))
 
@@ -323,9 +339,8 @@
        (let ((prior (active-task-path)))
          (ensure-private-dir (session-dir))
          (when (not (= prior nil))
-           (ensure-private-dir (str (session-dir) "/tasks"))
-           (ensure-private-dir (str (session-dir) "/tasks/archive"))
-           (file/rename prior (str (session-dir) "/tasks/archive/" (path/basename prior))))
+           (ensure-private-dir (str (session-dir) "/archive"))
+           (file/rename prior (str (session-dir) "/archive/" (path/basename prior))))
          (let* ((id (uuid4))
                 (now (iso-now))
                 (task {:id id :session_id SESSION-ID :created_at now :updated_at now :title title
@@ -359,11 +374,14 @@
                (save-task path updated)
                (tool-ok (task-markdown updated)))))))))
 
-(defn tool-task-list (args) (tool-ok (task-markdown (active-task))))
+(defn tool-task-list (args)
+  (let ((task (active-task)))
+    (tool-ok (if (map? task) (task-markdown task) "no active task list"))))
 
 (defn tool-task-get-active (args)
-  (let ((task (active-task)))
-    (tool-ok (if (map? task) (json/encode-pretty task) "none"))))
+  ;; The active task file verbatim, or `null`.
+  (let ((p (active-task-path)))
+    (tool-ok (or (if (= p nil) nil (try (file/read p) (catch e nil))) "null"))))
 
 ;; ---- registry ---------------------------------------------------------------
 

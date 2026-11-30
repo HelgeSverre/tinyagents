@@ -8,7 +8,7 @@
 ##   - `debugPrompt` (`--debug-prompt`), `runPrompt` (`--prompt`) and
 ##     `runInteractive` (the plain line-based REPL).
 
-import std/[json, strutils, options, tables, sets, os, strformat, sequtils]
+import std/[json, strutils, options, tables, sets, os, strformat, sequtils, unicode]
 
 import ./core
 import ./term
@@ -58,14 +58,6 @@ proc ensureKeys*() =
 # ---------------------------------------------------------------------------
 # Session log -> provider-neutral messages + safe buffer + repair.
 
-proc isTurnStart(m: JsonNode): bool =
-  ## A user message with real text — a safe first message for either wire
-  ## format (never an orphaned tool_result).
-  if m{"role"}.getStr != "user": return false
-  for b in m{"content"}:
-    if b{"type"}.getStr == "tool_result": return false
-  true
-
 proc blocksOf(m: JsonNode, kind: string): seq[JsonNode] =
   for b in m{"content"}:
     if b{"type"}.getStr == kind: result.add b
@@ -107,59 +99,76 @@ proc repair(msgs: seq[JsonNode]): JsonNode =
     else:
       result.add m
 
-proc buildMessages(entries: seq[JsonNode], forAgent: AgentKind):
-    tuple[messages: JsonNode, cutoff: int] =
-  ## Returns the repaired safe-buffer messages for `forAgent` plus the index
-  ## of the first entry still in the buffer (older ones go in the manifest).
-  var msgs: seq[JsonNode] = @[]
-  var firstEntry: seq[int] = @[]
-  var pending = newJArray()
-  var pendingFrom = 0
-  proc flush() =
-    if pending.len > 0:
-      msgs.add %*{"role": "user", "content": pending}
-      firstEntry.add pendingFrom
-      pending = newJArray()
+proc agentEntries(entries: seq[JsonNode], forAgent: AgentKind): seq[int] =
+  ## Indices of the `message` / `tool_result` entries that belong in
+  ## `forAgent`'s request. Standalone `tool_use` entries duplicate the
+  ## assistant's blocks and are skipped.
   let agentStr = $forAgent
   var callers: seq[string] = @[]   # `from` of each open delegate span
   for i, e in entries:
     case e{"type"}.getStr
-    of "delegate_start": callers.add e{"from"}.getStr; continue
+    of "delegate_start":
+      callers.add e{"from"}.getStr
+      continue
     of "delegate_end":
       if callers.len > 0: discard callers.pop
       continue
-    else: discard
+    of "message", "tool_result": discard
+    else: continue
     # Rule 1: inside a delegation this agent made, everything is the callee's.
     if agentStr in callers: continue
     if e.hasKey("agent") and e["agent"].getStr != agentStr: continue
-    case e{"type"}.getStr
-    of "message":
-      flush()
-      msgs.add %*{"role": e{"role"}.getStr, "content": e{"content"}}
-      firstEntry.add i
-    of "tool_result":
-      if pending.len == 0: pendingFrom = i
+    result.add i
+
+proc isUserMessage(e: JsonNode): bool =
+  e{"type"}.getStr == "message" and e{"role"}.getStr == "user"
+
+proc entryTokens(e: JsonNode): int =
+  ## ceil(utf8_bytes(entry JSON line) / 4); Nim strings are UTF-8 bytes and
+  ## `$` reproduces the line as it was written.
+  (len($e) + 3) div 4
+
+proc buildMessages(entries: seq[JsonNode], forAgent: AgentKind):
+    tuple[messages: JsonNode, cutoff: int] =
+  ## The repaired safe-buffer messages for `forAgent` plus the index of the
+  ## first entry still in the buffer (older ones go in the manifest).
+  let mine = agentEntries(entries, forAgent)
+  # Newest first while the running total fits; stop at the first misfit.
+  let budget = int(safeBufferRatio * contextWindow().float)
+  var used = 0
+  var first = mine.len
+  while first > 0:
+    let t = entryTokens(entries[mine[first - 1]])
+    if used + t > budget: break
+    used += t
+    dec first
+  # Rule 0: start at a user turn. If none fits, the newest user message
+  # alone still goes (an empty request is a 400).
+  while first < mine.len and not isUserMessage(entries[mine[first]]): inc first
+  if first == mine.len:
+    for k in countdown(mine.len - 1, 0):
+      if isUserMessage(entries[mine[k]]):
+        first = k
+        break
+  var msgs: seq[JsonNode] = @[]
+  var pending = newJArray()   # consecutive tool results -> one user message
+  for k in first ..< mine.len:
+    let e = entries[mine[k]]
+    if e{"type"}.getStr == "tool_result":
       pending.add %*{
         "type": "tool_result",
         "tool_use_id": e{"call_id"}.getStr,
         "content":     e{"content"}.getStr,
         "is_error":    e{"is_error"}.getBool(false)
       }
-    else: discard   # standalone tool_use entries duplicate the assistant's blocks
-  flush()
-  # Budget in characters (~4 per token), newest first; keep at least 2.
-  let budget = int(safeBufferRatio * contextWindow().float * 4.0)
-  var size = 0
-  var start = msgs.len
-  for i in countdown(msgs.len - 1, 0):
-    let n = ($msgs[i]).len
-    if size + n > budget and i < msgs.len - 2: break
-    size += n
-    start = i
-  while start < msgs.len and not isTurnStart(msgs[start]): inc start
-  if start >= msgs.len: start = 0
-  result.messages = repair(msgs[start .. ^1])
-  result.cutoff = if msgs.len == 0: 0 else: firstEntry[start]
+    else:
+      if pending.len > 0:
+        msgs.add %*{"role": "user", "content": pending}
+        pending = newJArray()
+      msgs.add %*{"role": e{"role"}.getStr, "content": e{"content"}}
+  if pending.len > 0: msgs.add %*{"role": "user", "content": pending}
+  result.messages = repair(msgs)
+  result.cutoff = if first < mine.len: mine[first] else: entries.len
 
 # ---------------------------------------------------------------------------
 # System prompt rendering (tool docs + pwd + tasks + manifest).
@@ -199,13 +208,18 @@ proc runStreamLoop(ch: ptr Channel[Delta], jobCancel: ptr bool, agent: AgentKind
   var toolInputs = initTable[string, string]()
   var toolOrder: seq[string] = @[]
   var currentText = ""
-  var started = false
+  var inBlock = false      # `[<agent>] ` printed for the current text block
+  var atLineStart = true   # of what this stream printed
+  proc put(s: string) =
+    if s.len > 0:
+      emit(s)
+      atLineStart = s[^1] == '\n'
   result.stopReason = "end_turn"
   while true:
     if gCancel:
       # The worker polls this flag every 50 ms, even mid-read.
       jobCancel[] = true
-      result.stopReason = "canceled"
+      result.stopReason = "cancelled"
       break
     let (has, d) = ch[].tryRecv()
     if not has:
@@ -213,15 +227,21 @@ proc runStreamLoop(ch: ptr Channel[Delta], jobCancel: ptr bool, agent: AgentKind
       continue
     case d.kind
     of dkText:
-      if not started:
-        emit(cyan("[" & $agent & "] "))
-        started = true
       currentText.add d.text
-      emit(d.text)
+      if inBlock: put(d.text)
+      else:
+        # The prefix opens the block on its own line; leading blank lines
+        # are not printed (they stay in the log).
+        let shown = d.text.strip(trailing = false)
+        if shown.len > 0:
+          if not atLineStart: put("\n")
+          put(cyan("[" & $agent & "]") & " " & shown)
+          inBlock = true
     of dkToolUseStart:
       if currentText.len > 0:
         acc.add textBlock(currentText)
         currentText = ""
+      inBlock = false
       toolNames[d.callId] = d.toolName
       toolInputs[d.callId] = ""
       toolOrder.add d.callId
@@ -234,11 +254,12 @@ proc runStreamLoop(ch: ptr Channel[Delta], jobCancel: ptr bool, agent: AgentKind
       result.usage.outTok    = max(result.usage.outTok, d.usage.outTok)
       result.usage.cacheRead = max(result.usage.cacheRead, d.usage.cacheRead)
     of dkError:
-      emit("\n" & red("[provider error] " & d.message) & "\n")
+      if not atLineStart: put("\n")
+      put(red("error: " & d.message) & "\n")
     of dkStop:
       result.stopReason = d.reason
       break
-  if started: emit("\n")
+  if not atLineStart: put("\n")
   if currentText.len > 0: acc.add textBlock(currentText)
   for cid in toolOrder:
     var input = newJObject()
@@ -291,36 +312,102 @@ proc debugPrompt*(reg: ToolRegistry, prompt: string): int =
     1
 
 # ---------------------------------------------------------------------------
-# Core agent loop: runs one full turn starting from current JSONL state.
+# Transcript lines (SPECIFICATION.md → Transcript format).
+
+proc writeOut(s: string) =
+  stdout.write(s)
+  stdout.flushFile
+
+var echoAtLineStart = true
+
+proc echoTool(s: string) =
+  ## Streamed `bash` output: four spaces of indent per line, dimmed on a TTY.
+  var o = newStringOfCap(s.len + 16)
+  for c in s:
+    if echoAtLineStart:
+      o.add "    "
+      echoAtLineStart = false
+    o.add c
+    if c == '\n': echoAtLineStart = true
+  writeOut(dim(o))
+
+proc endEcho() =
+  if not echoAtLineStart: writeOut("\n")
+  echoAtLineStart = true
+
+proc argSummary(name: string, input: JsonNode): string =
+  let s = case name
+    of "bash": input{"command"}.getStr
+    of "read", "write": input{"path"}.getStr
+    of "grep":
+      let path = input{"path"}.getStr
+      input{"pattern"}.getStr & (if path.len > 0: " in " & path else: "")
+    of "read_history":
+      if input{"expand_index"} != nil and input{"expand_index"}.kind == JInt:
+        "expand " & $input{"expand_index"}.getInt
+      else: $input{"offset"}.getInt(0) & "+" & $input{"limit"}.getInt(20)
+    of "task_create": input{"title"}.getStr
+    of "task_update":
+      let st = input{"status"}.getStr
+      input{"id"}.getStr & " " & (if st.len > 0: st else: "text")
+    of "task_list", "task_get_active": ""
+    else: $input
+  clip(s, 80)
+
+proc resultSummary(res: ToolResult): string =
+  if res.summary.len > 0: res.summary
+  elif res.isError:
+    let lines = res.content.strip.splitLines
+    "error: " & clip(if lines.len > 0: lines[0] else: "", 80)
+  else: "ok"
+
+proc delegateStartLine(agent, brief: string): string =
+  let b = brief.replace('\n', ' ')
+  "  ∘ delegate(" & agent & ", \"" & b.runeSubStr(0, min(60, b.runeLen)) & "\")"
+
+proc delegateEndLine(summary: string): string =
+  "  ∘ delegate → " & $summary.runeLen & " chars"
+
+proc chars(s: string): string = $s.runeLen & " chars"
+
+# ---------------------------------------------------------------------------
+# Core agent loop: runs one agent until it stops asking for tools.
 #
-# Pre: the user's message has already been appended to the session log.
+# Pre: the user's message (or the delegate brief) is already in the log.
 
 var currentCallId = ""   ## tool call being dispatched; read by delegate wiring
-var lastUsage* = 0       ## in+out of the newest response, for the status line
 
-proc argPreview(input: JsonNode): string =
-  for k in ["command", "path", "pattern", "agent"]:
-    if input{k} != nil and input{k}.kind == JString:
-      result = input{k}.getStr
-      break
-  if result.len == 0: result = $input
-  result = result.replace("\n", " ")
-  if result.len > 80: result = result[0 ..< 80] & "…"
+const cancelledResult = ToolResult(content: "[cancelled by user]", isError: true,
+                                   summary: "cancelled")
 
-proc summaryOf(res: ToolResult): string =
-  let lines = res.content.strip.splitLines
-  let tag = if res.isError: red("error") else: green("ok")
-  tag & dim(" · " & $lines.len & " lines")
+proc runTool(reg: ToolRegistry, tu: ContentBlock, emit: Emit): ToolResult =
+  ## Prints the call line, runs the tool, prints the result line.
+  if tu.toolName == "delegate":
+    emit(dim(delegateStartLine(tu.input{"agent"}.getStr,
+                               tu.input{"brief"}.getStr)) & "\n")
+  else:
+    emit(dim("  ⊙ " & tu.toolName & "(" & argSummary(tu.toolName, tu.input) & ")") & "\n")
+  currentCallId = tu.callId
+  result = reg.dispatch(tu.toolName, tu.input)
+  endEcho()
+  if gCancel: result = cancelledResult
+  if tu.toolName == "delegate" and result.summary.len > 0:
+    # The sub-agent ran: `∘ delegate → <n> chars | cancelled | error: …`.
+    emit(dim("  ∘ delegate → " & result.summary) & "\n")
+  else:
+    # Ordinary tools, and a refused delegate (no sub-agent ran).
+    let line = "    → " & resultSummary(result)
+    emit((if result.isError: red(line) else: dim(line)) & "\n")
 
 proc runTurn*(reg: ToolRegistry, sess: SessionLog, agent: AgentKind,
               emit: Emit): TurnResult =
   ## Loops until the model stops asking for tools, a cancel, an error or the
-  ## 50-round-trip cap ("loop_cap").
+  ## 50-round-trip cap ("loop_cap"). A delegated sub-agent gets its own 50.
   let spec = agentSpec(agent)
   var trips = 0
   while true:
     if trips == maxRoundTrips:
-      emit(red("[stopped: " & $maxRoundTrips & " round-trips this turn]") & "\n")
+      emit(red("error: stopped after " & $maxRoundTrips & " model round-trips") & "\n")
       result.stopReason = "loop_cap"
       break
     inc trips
@@ -335,62 +422,56 @@ proc runTurn*(reg: ToolRegistry, sess: SessionLog, agent: AgentKind,
     result.stopReason = outcome.stopReason
     if outcome.stopReason == "error":
       break   # a provider error never writes an assistant message
+    let cancelled = outcome.stopReason == "cancelled"
     var blocks = outcome.blocks
-    if outcome.stopReason == "canceled":
-      # Keep what was said; a half-streamed tool call never ran.
-      blocks = blocks.filterIt(it.kind == bkText)
+    if cancelled:
+      # Keep what was said, without usage; a half-streamed tool call never ran.
+      blocks = blocks.filterIt(it.kind == bkText and it.text.len > 0)
     if blocks.len > 0:
       sess.appendMessage("assistant", agent, blocks,
-                         some(outcome.usage), outcome.stopReason)
-    lastUsage = outcome.usage.inTok + outcome.usage.outTok
+                         (if cancelled: none(Usage) else: some(outcome.usage)),
+                         outcome.stopReason)
     result.text = ""
     for b in blocks:
       if b.kind == bkText: result.text.add b.text
-    if outcome.stopReason == "canceled":
-      emit(dim("[canceled]") & "\n")
-      break
-    # Tools run whenever the turn has them, whatever the stop_reason says.
+    if cancelled: break
+    # Tools run whenever the turn has them, whatever the stop_reason says;
+    # each tool_use entry is followed by its tool_result.
     let toolUses = blocks.filterIt(it.kind == bkToolUse)
     if toolUses.len == 0: break
     for tu in toolUses:
       sess.appendToolUse(tu.callId, tu.toolName, tu.input, agent)
-      if gCancel:
-        sess.appendToolResult(tu.callId,
-          ToolResult(content: "[canceled by user before running]", isError: true), agent)
-        continue
-      let mark = if tu.toolName == "delegate": "∘" else: "⊙"
-      emit("  " & mark & " " & yellow(tu.toolName) & dim("(" & argPreview(tu.input) & ")") & "\n")
-      currentCallId = tu.callId
-      let res = reg.dispatch(tu.toolName, tu.input)
+      let res = if gCancel: cancelledResult else: runTool(reg, tu, emit)
       sess.appendToolResult(tu.callId, res, agent)
-      emit("  → " & summaryOf(res) & "\n")
     if gCancel:
-      emit(dim("[canceled]") & "\n")
-      result.stopReason = "canceled"
+      result.stopReason = "cancelled"
       break
 
 proc wireDelegate(reg: ToolRegistry, sess: SessionLog, emit: Emit,
                   current: ptr AgentKind) =
   ## The delegate tool runs the sub-agent in-process on the same session.
-  delmod.setDelegateFn(proc(target: AgentKind, brief: string): string =
-    let parentCall = currentCallId
+  ## Its request is the brief plus its own earlier entries (agent-tagged).
+  delmod.setDelegateFn(proc(target: AgentKind, brief: string): ToolResult =
     let caller = current[]
+    if target == caller:
+      return ToolResult(isError: true, content: "cannot delegate to " & $target &
+                        ": an agent cannot delegate to itself")
+    let parentCall = currentCallId
     sess.appendDelegateStart(caller, target, parentCall, brief)
     sess.appendMessage("user", target, @[textBlock(brief)])
     current[] = target
     let r = runTurn(reg, sess, target, emit)
     current[] = caller
-    sess.appendDelegateEnd(caller, target, parentCall, r.text)
-    case r.stopReason
-    of "error": "[delegate failed: provider error]"
-    of "canceled": "[delegate canceled by user]" & (if r.text.len > 0: "\n" & r.text else: "")
-    else: r.text)
-
-proc writeOut(s: string) =
-  stdout.write(s)
-  stdout.flushFile
-
-proc echoTool(s: string) = writeOut(dim(s))
+    # `summary` set = the sub-agent ran (the transcript's delegate-end line).
+    result = case r.stopReason
+      of "end_turn": ToolResult(content: r.text, summary: chars(r.text))
+      of "error": ToolResult(content: "[delegate failed: provider error]",
+                             isError: true, summary: "error: provider error")
+      of "cancelled": cancelledResult
+      else:
+        let text = r.text & "\n[" & $target & " stopped: " & r.stopReason & "]"
+        ToolResult(content: text, summary: chars(text))
+    sess.appendDelegateEnd(caller, target, parentCall, result.content))
 
 # ---------------------------------------------------------------------------
 # Headless `--prompt`: one user turn, no terminal mode changes.
@@ -398,7 +479,7 @@ proc echoTool(s: string) = writeOut(dim(s))
 proc runPrompt*(reg: ToolRegistry, sess: SessionLog, agent: AgentKind,
                 prompt: string): int =
   ## Returns the exit code: 0 end_turn, 1 anything else. The caller has
-  ## already checked keys (exit 2) before creating the session file.
+  ## already checked keys (exit 2) before anything was written.
   stderr.writeLine "session: " & sess.path
   var current = agent
   wireDelegate(reg, sess, writeOut, addr current)
@@ -406,6 +487,7 @@ proc runPrompt*(reg: ToolRegistry, sess: SessionLog, agent: AgentKind,
   sess.appendMessage("user", agent, @[textBlock(prompt)])
   gBusy = true
   let r = runTurn(reg, sess, agent, writeOut)
+  if r.stopReason == "cancelled": writeOut("[cancelled]\n")
   sess.close()
   if r.stopReason == "end_turn": 0 else: 1
 
@@ -416,63 +498,86 @@ proc fmtTokens(n: int): string =
   if n >= 1_000_000:
     let m = n.float / 1e6
     if m == m.int.float: $m.int & "M" else: &"{m:.1f}M"
-  elif n >= 1_000: &"{n.float / 1e3:.1f}k"
+  elif n >= 1_000:
+    let k = n.float / 1e3
+    if k == k.int.float: $k.int & "k" else: &"{k:.1f}k"
   else: $n
 
+proc usedTokens(entries: seq[JsonNode], agent: AgentKind): int =
+  ## in+out of the agent's most recent assistant message that has usage.
+  for i in countdown(entries.len - 1, 0):
+    let e = entries[i]
+    if e{"type"}.getStr == "message" and e{"role"}.getStr == "assistant" and
+       e{"agent"}.getStr == $agent and e{"usage"} != nil:
+      return e["usage"]{"in"}.getInt + e["usage"]{"out"}.getInt
+
 proc statusLine(sess: SessionLog, agent: AgentKind): string =
+  let used = usedTokens(loadEntries(sess.path), agent)
   let parts = [homeShorten(sess.pwd), $agent, agentSpec(agent).model,
-               fmtTokens(lastUsage) & "/" & fmtTokens(contextWindow())]
+               fmtTokens(used) & "/" & fmtTokens(contextWindow())]
   dim(parts.join(" · "))
 
 proc printResumed(entries: seq[JsonNode]) =
-  writeOut(dim("[resumed session — " & $entries.len & " entries]") & "\n")
+  ## Replays a resumed session into the scrollback, in transcript format.
   for e in entries:
     case e{"type"}.getStr
     of "message":
       var txt = ""
       for b in e{"content"}:
-        if b{"type"}.getStr == "text": txt.add b{"text"}.getStr & " "
+        if b{"type"}.getStr == "text": txt.add b{"text"}.getStr
       if txt.strip.len > 0:
         let prefix = if e{"role"}.getStr == "user": bold("> ")
-                     else: cyan("[" & e{"agent"}.getStr & "] ")
+                     else: cyan("[" & e{"agent"}.getStr & "]") & " "
         writeOut(prefix & txt.strip & "\n")
-      let u = e{"usage"}
-      if u != nil: lastUsage = u{"in"}.getInt + u{"out"}.getInt
     of "tool_use":
-      writeOut(dim("  ⊙ " & e{"name"}.getStr & "(" & argPreview(e{"input"}) & ")") & "\n")
+      if e{"name"}.getStr != "delegate":
+        writeOut(dim("  ⊙ " & e{"name"}.getStr & "(" &
+                     argSummary(e{"name"}.getStr, e{"input"}) & ")") & "\n")
+    of "delegate_start":
+      writeOut(dim(delegateStartLine(e{"to"}.getStr, e{"brief"}.getStr)) & "\n")
+    of "delegate_end":
+      writeOut(dim(delegateEndLine(e{"summary"}.getStr)) & "\n")
     else: discard
 
+const helpText = """/help   list these commands
+/exit   exit (same as Ctrl-D)
+/quit   exit (same as Ctrl-D)
+"""
+
 proc runInteractive*(reg: ToolRegistry, sess: SessionLog,
-                     startAgent: AgentKind, resumed: bool) =
-  var agent = startAgent
-  wireDelegate(reg, sess, writeOut, addr agent)
+                     agent: AgentKind, resumed: bool) =
+  ## One agent for the whole session; others are reached via `delegate`.
+  var current = agent
+  wireDelegate(reg, sess, writeOut, addr current)
   gToolEcho = echoTool
+  writeOut(statusLine(sess, agent) & "\n")   # always the first line
   if resumed: printResumed(loadEntries(sess.path))
   var line = ""
   while true:
-    writeOut(statusLine(sess, agent) & "\n" & bold("> "))
+    writeOut(bold("> "))
     if not stdin.readLine(line):
       writeOut("\n")
       break
     let input = line.strip
     if input.len == 0: continue
-    if input == "/exit": break
-    if input.startsWith("/agent"):
-      let name = input["/agent".len .. ^1].strip
-      try:
-        agent = parseAgentKind(name)
-        writeOut(dim("[switched to " & $agent & "]") & "\n")
-      except ValueError:
-        writeOut(red("unknown agent: " & name) & "\n")
+    if input.startsWith("/"):
+      case input
+      of "/exit", "/quit": break
+      of "/help": writeOut(helpText)
+      else: writeOut("unknown command: " & input & "  (try /help)\n")
       continue
     try: ensureKeys()
     except MissingKeyError as e:
-      writeOut(red("error: " & e.msg) & "\n")
-      continue
+      # Nothing has been written yet: the session file is lazy.
+      stderr.writeLine "error: " & e.msg
+      sess.close()
+      quit(2)
     sess.appendMessage("user", agent, @[textBlock(input)])
     gCancel = false
     gBusy = true
-    discard runTurn(reg, sess, agent, writeOut)
+    let r = runTurn(reg, sess, agent, writeOut)
     gBusy = false
     gCancel = false
+    if r.stopReason == "cancelled": writeOut(dim("[cancelled]") & "\n")
+    writeOut(statusLine(sess, agent) & "\n")
   sess.close()

@@ -4,7 +4,7 @@
 ## tool results, and agent identity. Keep this module dependency-light —
 ## only stdlib — so every other module can import it without cycles.
 
-import std/[json, times, strutils, os, random]
+import std/[json, times, strutils, os, random, unicode]
 
 type
   AgentKind* = enum
@@ -35,6 +35,7 @@ type
     isError*: bool
     truncated*: bool
     originalBytes*: int
+    summary*: string   ## transcript `→ <summary>`; never logged
 
   Usage* = object
     inTok*:     int
@@ -171,10 +172,22 @@ proc homeShorten*(path: string): string =
   else:
     path
 
-proc ensurePrivateDir(dir: string) =
+proc ensurePrivateDir*(dir: string) =
+  ## Mode 0700: sessions and task lists contain tool output.
   if not dirExists(dir):
     createDir(dir)
     setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec})
+
+proc writePrivateFile*(path, content: string) =
+  ## `writeFile` with mode 0600.
+  writeFile(path, content)
+  setFilePermissions(path, {fpUserRead, fpUserWrite})
+
+proc clip*(s: string, n: int): string =
+  ## At most `n` characters (runes, not bytes): longer → first n-1 + `…`;
+  ## newlines become spaces — the transcript's one-line summaries.
+  result = s.replace("\r\n", " ").replace('\n', ' ')
+  if result.runeLen > n: result = result.runeSubStr(0, n - 1) & "…"
 
 proc sessionsDir*(): string =
   let root = homeDir() / ".tinyagent"

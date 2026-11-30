@@ -6,7 +6,7 @@
 ## `POSIX_SPAWN_SETPGROUP` makes the child a group leader. Timeout and
 ## SIGINT kill the whole group: SIGTERM, then SIGKILL after 2 s.
 
-import std/[json, os, posix, times]
+import std/[json, os, posix, times, strutils]
 import ../core
 import ./registry
 
@@ -25,7 +25,7 @@ const graceSeconds = 2.0
 
 type
   Ending = enum
-    enExited, enTimeout, enCanceled
+    enExited, enTimeout, enCancelled
 
 proc spawnGroup(cmd: string, outFd: cint): Pid =
   ## Spawns `/bin/bash -c cmd` as leader of a new process group.
@@ -90,7 +90,7 @@ proc bashTool*(input: JsonNode): ToolResult =
     status: cint
   while true:
     if termAt == 0.0:
-      if gCancel: ending = enCanceled
+      if gCancel: ending = enCancelled
       elif epochTime() > deadline: ending = enTimeout
       if ending != enExited:
         discard kill(-pid, SIGTERM)
@@ -120,22 +120,29 @@ proc bashTool*(input: JsonNode): ToolResult =
     while groupAlive(pid) and epochTime() < until: sleep(20)
     discard kill(-pid, SIGKILL)
   gChildPgid = 0
-  case ending
-  of enTimeout: output.add "\n[killed after " & $timeout & "s timeout]"
-  of enCanceled: output.add "\n[canceled by user]"
-  of enExited: discard
-  var (body, trunc, _) = truncateOutput(output)
-  let exitLine =
-    if ending != enExited: ""
-    elif WIFEXITED(status): "[exit=" & $WEXITSTATUS(status) & "]\n"
-    elif WIFSIGNALED(status): "[killed by signal " & $WTERMSIG(status) & "]\n"
-    else: ""
-  let failed = ending != enExited or not WIFEXITED(status) or WEXITSTATUS(status) != 0
+  if ending == enCancelled:
+    # The agent loop logs the spec's fixed "[cancelled by user]" content.
+    return ToolResult(content: "[cancelled by user]", isError: true,
+                      summary: "cancelled")
+  let (body, trunc, _) = truncateOutput(output)
+  var lines = 0
+  for line in output.splitLines:
+    if line.len > 0: inc lines
+  # A non-zero exit is an ordinary result: content ends `exit=<n>` and
+  # is_error stays false. Only a timeout (or failure to spawn) is an error.
+  let sep = if body.len == 0 or body.endsWith("\n"): "" else: "\n"
+  if ending == enTimeout:
+    return ToolResult(content: body & sep & "[killed after " & $timeout & "s timeout]",
+                      isError: true, truncated: trunc or total > output.len,
+                      originalBytes: total,
+                      summary: "killed after " & $timeout & "s timeout")
+  let code = if WIFEXITED(status): WEXITSTATUS(status)
+             else: 128 + WTERMSIG(status)   # the shell's convention
   ToolResult(
-    content: "$ " & cmd & "\n" & exitLine & body,
-    isError: failed,
+    content: body & sep & "exit=" & $code,
     truncated: trunc or total > output.len,
-    originalBytes: total
+    originalBytes: total,
+    summary: "exit=" & $code & " · " & $lines & " lines"
   )
 
 proc spec*(): ToolSpec =

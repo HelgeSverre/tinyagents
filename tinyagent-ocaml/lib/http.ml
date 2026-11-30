@@ -12,6 +12,7 @@ type response = {
   curl_exit : int;       (* curl's exit code; -1 when killed (cancel) *)
   curl_error : string;   (* curl's own stderr message, if any *)
   cancelled : bool;
+  idle_timed_out : bool; (* killed after [idle_timeout] s without a byte *)
 }
 
 let temp_file prefix content =
@@ -49,8 +50,13 @@ let rec write_all fd s off =
     write_all fd s (off + Unix.write_substring fd s off (String.length s - off))
 
 (* POST [body] to [url]. Every stdout chunk goes to [on_chunk] as it arrives
-   (SSE); the full body is also returned. Flip [cancel] to kill curl. *)
-let post ~url ~headers ~body ?(on_chunk = ignore) ?(cancel = ref false) () : response =
+   (SSE); the full body is also returned. Flip [cancel] to kill curl.
+   Connect timeout is curl's (30 s). With [idle_timeout], curl is killed
+   when no byte arrives for that many seconds (SPEC → Timeouts); measured
+   here rather than with curl's --speed-limit, which averages over a
+   window and so only approximates "no bytes for N s". *)
+let post ~url ~headers ~body ?(on_chunk = ignore) ?(cancel = ref false) ?idle_timeout ()
+    : response =
   let body_path = temp_file "tinyagent-req" body in
   let err_path = temp_file "tinyagent-err" "" in
   let config =
@@ -60,6 +66,7 @@ let post ~url ~headers ~body ?(on_chunk = ignore) ?(cancel = ref false) () : res
             (("Content-Type", "application/json") :: headers))
     ^ "\n" in
   let argv = [| "curl"; "-sS"; "-N"; "-X"; "POST"; "-K"; "-";
+                "--connect-timeout"; string_of_int Config.connect_timeout_s;
                 "--data-binary"; "@" ^ body_path;
                 "-w"; "%{stderr}" ^ status_marker ^ "%{http_code}" |] in
   let cfg_r, cfg_w = Unix.pipe ~cloexec:true () in
@@ -71,10 +78,19 @@ let post ~url ~headers ~body ?(on_chunk = ignore) ?(cancel = ref false) () : res
   Unix.close cfg_w;
   let all = Buffer.create 4096 in
   let chunk = Bytes.create 8192 in
-  (* Poll with a 50 ms select so [cancel] is honoured mid-stream. *)
+  (* Poll with a 50 ms select so [cancel] and the idle timer are honoured
+     mid-stream. *)
+  let last_byte = ref (Unix.gettimeofday ()) in
+  let idle_timed_out = ref false in
+  let idle_expired () = match idle_timeout with
+    | Some s -> Unix.gettimeofday () -. !last_byte >= float_of_int s
+    | None -> false in
   let rec pump () =
     if !cancel then (try Unix.kill pid Sys.sigterm with _ -> ())
-    else
+    else if idle_expired () then begin
+      idle_timed_out := true;
+      try Unix.kill pid Sys.sigterm with _ -> ()
+    end else
       match Unix.select [ r ] [] [] 0.05 with
       | exception Unix.Unix_error (Unix.EINTR, _, _) -> pump ()
       | [], _, _ -> pump ()
@@ -83,6 +99,7 @@ let post ~url ~headers ~body ?(on_chunk = ignore) ?(cancel = ref false) () : res
           | 0 -> ()
           | n ->
               let s = Bytes.sub_string chunk 0 n in
+              last_byte := Unix.gettimeofday ();
               Buffer.add_string all s;
               on_chunk s;
               pump ()
@@ -99,4 +116,5 @@ let post ~url ~headers ~body ?(on_chunk = ignore) ?(cancel = ref false) () : res
   let curl_exit = wait () in
   let status, curl_error = parse_stderr (try Util.read_whole_file err_path with _ -> "") in
   List.iter (fun p -> try Sys.remove p with _ -> ()) [ body_path; err_path ];
-  { status; body = Buffer.contents all; curl_exit; curl_error; cancelled = !cancel }
+  { status; body = Buffer.contents all; curl_exit; curl_error;
+    cancelled = !cancel; idle_timed_out = !idle_timed_out }

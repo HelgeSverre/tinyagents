@@ -65,7 +65,7 @@ sealed class Tool(
     data object Bash : Tool(
         "bash",
         "Run a command under `bash -c`, stdout+stderr merged. Output is truncated at 100 KB / 2000 lines; " +
-            "the process tree is killed on timeout.",
+            "the process tree is killed on timeout. The output ends with `exit=<n>`; a non-zero exit is not a tool error.",
         listOf("command"),
         {
             string("command", "Command line passed to `bash -c`.")
@@ -94,7 +94,7 @@ sealed class Tool(
             int("limit", "Maximum number of entries to return. Defaults to 20.")
             strings("types", "Only these entry types (session_start, message, tool_use, tool_result, delegate_start, delegate_end).")
             string("role", "Only messages with this role (user or assistant).")
-            string("query", "Only entries whose JSON contains this text (case-insensitive).")
+            string("query", "Only entries whose rendered summary line contains this text (case-insensitive).")
             int("expand_index", "Return this single entry in full instead of summaries.")
         },
     )
@@ -122,7 +122,7 @@ sealed class Tool(
 
     data object TaskList : Tool("task_list", "Return the active task list as markdown.")
 
-    data object TaskGetActive : Tool("task_get_active", "Return the active task list as JSON.")
+    data object TaskGetActive : Tool("task_get_active", "Return the active task file as raw JSON, or `null` when there is none.")
 
     data object Delegate : Tool(
         "delegate",

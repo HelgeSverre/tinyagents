@@ -48,7 +48,7 @@ proc buildBody*(req: ProviderRequest, stream: bool): JsonNode =
 
 proc callOnce*(req: ProviderRequest): (int, string) =
   ## Non-streaming POST; returns (status, raw body).
-  let c = newHttpClient(timeout = 180_000)
+  let c = newHttpClient(timeout = idleTimeout() * 1000)
   defer: c.close()
   c.headers = headersOf(req)
   let resp = c.request(endpoint(req), HttpPost, body = $buildBody(req, false))
@@ -68,8 +68,12 @@ proc runStream*(job: StreamJob) =
     let resp = postStream(endpoint(job.req), headers,
                           $buildBody(job.req, true), job.cancelFlag)
     defer: resp.close()
+    if resp.stalled:
+      send(ch, Delta(kind: dkError, message: resp.stallMessage(job.req.provider)))
+      send(ch, Delta(kind: dkStop, reason: "error"))
+      return
     if resp.code == 0:
-      send(ch, Delta(kind: dkStop, reason: "canceled"))
+      send(ch, Delta(kind: dkStop, reason: "cancelled"))
       return
     if resp.code div 100 != 2:
       send(ch, Delta(kind: dkError, message: "http " & $resp.code & ": " &
@@ -118,7 +122,11 @@ proc runStream*(job: StreamJob) =
         stop = "error"
         break
       else: discard
-    if job.cancelFlag != nil and job.cancelFlag[]: stop = "canceled"
+    if resp.stalled:
+      # Abandon the turn: no assistant message is logged for an error.
+      send(ch, Delta(kind: dkError, message: resp.stallMessage(job.req.provider)))
+      stop = "error"
+    if job.cancelFlag != nil and job.cancelFlag[]: stop = "cancelled"
     send(ch, Delta(kind: dkStop, reason: stop))
   except CatchableError as e:
     send(ch, Delta(kind: dkError, message: e.msg))

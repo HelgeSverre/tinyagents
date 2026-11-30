@@ -81,6 +81,7 @@ let parse_lines path =
        if line = "" then None else try Some (line, Yojson.Safe.from_string line) with _ -> None)
 
 let load_raw (s : t) = if Sys.file_exists s.path then parse_lines s.path else []
+let last_index (s : t) = List.length (load_raw s) - 1
 let load_entries (s : t) : Yojson.Safe.t list = List.map snd (load_raw s)
 
 let str k j = match Yojson.Safe.Util.member k j with `String v -> v | _ -> ""

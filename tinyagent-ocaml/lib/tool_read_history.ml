@@ -5,105 +5,108 @@
 let schema : Yojson.Safe.t = `Assoc [
   "type", `String "object";
   "properties", `Assoc [
-    "offset", `Assoc [ "type", `String "integer" ];
+    "offset", `Assoc [ "type", `String "integer";
+                       "description", `String "Entry index (0-based) where the scan starts." ];
     "limit",  `Assoc [ "type", `String "integer";
-                       "description", `String "Default 20." ];
+                       "description", `String "Max entries returned. Default 20." ];
     "types",  `Assoc [ "type", `String "array";
                        "items", `Assoc [ "type", `String "string" ];
                        "description", `String "Filter by entry type (message/tool_use/…)." ];
     "role",   `Assoc [ "type", `String "string";
                        "description", `String "Filter messages by role." ];
     "query",  `Assoc [ "type", `String "string";
-                       "description", `String "Substring match on rendered summary." ];
+                       "description", `String "Case-insensitive substring of the rendered entry." ];
     "expand_index", `Assoc [ "type", `String "integer";
                              "description", `String "Return full entry at this 0-based index." ];
   ];
 ]
 
-let summarize_entry (j : Yojson.Safe.t) : string =
+(* Preview: newlines folded, 200 UTF-8 characters, "…" when cut. *)
+let preview s =
+  let s = String.map (function '\n' | '\r' | '\t' -> ' ' | c -> c) (String.trim s) in
+  Util.truncate_chars 200 s
+
+(* `[<index>] <ts> <type> <who>: <preview>` (SPEC → Tool semantics). <who>
+   is agent/role for a message, agent/tool name for tool entries (a result
+   takes the name of its call), from→to for delegations. *)
+let render ~(names : (string, string) Hashtbl.t) (ix : int) (j : Yojson.Safe.t) : string =
   let open Yojson.Safe.Util in
-  let t = try member "type" j |> to_string with _ -> "?" in
-  match t with
-  | "message" ->
-      let role = try member "role" j |> to_string with _ -> "?" in
-      let agent = try member "agent" j |> to_string with _ -> "?" in
-      let text = try
-        member "content" j
-        |> to_list
-        |> List.filter_map (fun b ->
-             match Yojson.Safe.Util.member "type" b with
-             | `String "text" ->
-                 (try Some (Yojson.Safe.Util.member "text" b |> to_string)
-                  with _ -> None)
-             | _ -> None)
-        |> String.concat " "
-      with _ -> "" in
-      Printf.sprintf "[msg %s/%s] %s" agent role (Util.truncate_preview text)
-  | "tool_use" ->
-      let name = try member "name" j |> to_string with _ -> "?" in
-      let inp  = try Yojson.Safe.to_string (member "input" j) with _ -> "" in
-      Printf.sprintf "[tool_use %s] %s" name (Util.truncate_preview inp)
-  | "tool_result" ->
-      let c = try member "content" j |> to_string with _ -> "" in
-      let ie = try member "is_error" j |> to_bool with _ -> false in
-      Printf.sprintf "[tool_result%s] %s"
-        (if ie then "!err" else "") (Util.truncate_preview c)
-  | "delegate_start" ->
-      let to_ = try member "to" j |> to_string with _ -> "?" in
-      let b = try member "brief" j |> to_string with _ -> "" in
-      Printf.sprintf "[delegate → %s] %s" to_ (Util.truncate_preview b)
-  | "delegate_end" ->
-      let s = try member "summary" j |> to_string with _ -> "" in
-      Printf.sprintf "[delegate_end] %s" (Util.truncate_preview s)
-  | "session_start" ->
-      let a = try member "agent" j |> to_string with _ -> "?" in
-      Printf.sprintf "[session_start] agent=%s" a
-  | other -> Printf.sprintf "[%s]" other
+  let str k = match member k j with `String v -> v | _ -> "" in
+  let t = str "type" in
+  let who, body = match t with
+    | "message" ->
+        let text = try
+          member "content" j |> to_list
+          |> List.filter_map (fun b ->
+               match member "type" b with
+               | `String "text" -> (match member "text" b with `String s -> Some s | _ -> None)
+               | `String "tool_use" ->
+                   (match member "name" b with `String n -> Some ("[" ^ n ^ " call]") | _ -> None)
+               | _ -> None)
+          |> String.concat " "
+        with _ -> "" in
+        (str "agent" ^ "/" ^ str "role", text)
+    | "tool_use" ->
+        (str "agent" ^ "/" ^ str "name",
+         try Yojson.Safe.to_string (member "input" j) with _ -> "")
+    | "tool_result" ->
+        let name = Option.value ~default:"?" (Hashtbl.find_opt names (str "call_id")) in
+        (str "agent" ^ "/" ^ name,
+         (if (try member "is_error" j |> to_bool with _ -> false) then "[error] " else "")
+         ^ str "content")
+    | "delegate_start" -> (str "from" ^ "→" ^ str "to", str "brief")
+    | "delegate_end" -> (str "from" ^ "→" ^ str "to", str "summary")
+    | "session_start" -> (str "agent", "model=" ^ str "model" ^ " cwd=" ^ str "cwd")
+    | _ -> ("", "")
+  in
+  Printf.sprintf "[%d] %s %s %s: %s" ix (str "ts") t who (preview body)
+
+let contains_ci ~needle hay =
+  let needle = String.lowercase_ascii needle and hay = String.lowercase_ascii hay in
+  try ignore (Str.search_forward (Str.regexp_string needle) hay 0); true
+  with Not_found -> false
 
 let run (ctx : Tool.run_ctx) (input : Yojson.Safe.t) : Types.tool_result =
   let open Yojson.Safe.Util in
+  let int_arg k = match member k input with `Int n -> Some n | _ -> None in
   try
-    let all = Session.load_entries ctx.session in
-    let indexed = List.mapi (fun i j -> (i, j)) all in
-    (match try Some (member "expand_index" input |> to_int) with _ -> None with
-     | Some idx ->
-         (match List.nth_opt indexed idx with
-          | None -> Types.err_result (Printf.sprintf "no entry at index %d" idx)
-          | Some (_, j) -> Types.ok_result (Yojson.Safe.pretty_to_string j))
-     | None ->
-         let offset = try member "offset" input |> to_int with _ -> 0 in
-         let limit  = try member "limit"  input |> to_int with _ -> 20 in
-         let types_filter =
-           try Some (member "types" input |> to_list |> List.map to_string)
-           with _ -> None in
-         let role_filter = try Some (member "role" input |> to_string) with _ -> None in
-         let query = try Some (member "query" input |> to_string) with _ -> None in
-         let filtered = List.filter (fun (_, j) ->
-           let t = try member "type" j |> to_string with _ -> "" in
-           let keep_t = match types_filter with
-             | None -> true
-             | Some ts -> List.mem t ts in
-           let keep_r = match role_filter with
-             | None -> true
-             | Some r -> (try member "role" j |> to_string = r with _ -> false) in
-           let rendered = summarize_entry j in
-           let keep_q = match query with
-             | None -> true
-             | Some q ->
-                 try let _ = Str.search_forward (Str.regexp_string q) rendered 0 in true
-                 with Not_found -> false in
-           keep_t && keep_r && keep_q
-         ) indexed in
-         let window = filtered
-           |> List.filteri (fun i _ -> i >= offset)
-           |> (fun l -> List.filteri (fun i _ -> i < limit) l) in
-         let rendered =
-           List.map (fun (idx, j) -> Printf.sprintf "%d: %s" idx (summarize_entry j)) window
-           |> String.concat "\n"
-         in
-         let header = Printf.sprintf "history: %d/%d entries after filter, showing %d\n"
-           (List.length filtered) (List.length all) (List.length window) in
-         Types.ok_result (header ^ rendered))
+    let raw = Session.load_raw ctx.session in
+    let n = List.length raw in
+    match int_arg "expand_index" with
+    | Some idx ->
+        (* the entry's full JSON line, verbatim *)
+        (match List.nth_opt raw idx with
+         | Some (line, _) when idx >= 0 -> Types.ok_result line
+         | _ -> Types.err_result
+                  (Printf.sprintf "no entry at index %d (entries 0..%d)" idx (n - 1)))
+    | None ->
+        let offset = max 0 (Option.value ~default:0 (int_arg "offset")) in
+        let limit = max 0 (Option.value ~default:20 (int_arg "limit")) in
+        let types = match member "types" input with
+          | `List l -> Some (List.filter_map (function `String s -> Some s | _ -> None) l)
+          | _ -> None in
+        let role = match member "role" input with `String r when r <> "" -> Some r | _ -> None in
+        let query = match member "query" input with `String q when q <> "" -> Some q | _ -> None in
+        let names = Hashtbl.create 32 in
+        let rec scan i acc taken = function
+          | [] -> List.rev acc
+          | _ when taken >= limit -> List.rev acc
+          | (_, j) :: rest ->
+              let str k = match member k j with `String v -> v | _ -> "" in
+              if str "type" = "tool_use" then Hashtbl.replace names (str "call_id") (str "name");
+              if i < offset then scan (i + 1) acc taken rest
+              else
+                let line = render ~names i j in
+                let keep =
+                  (match types with None -> true | Some ts -> List.mem (str "type") ts)
+                  && (match role with None -> true | Some r -> str "role" = r)
+                  && (match query with None -> true | Some q -> contains_ci ~needle:q line) in
+                if keep then scan (i + 1) (line :: acc) (taken + 1) rest
+                else scan (i + 1) acc taken rest
+        in
+        match scan 0 [] 0 raw with
+        | [] -> Types.ok_result (Printf.sprintf "no matching entries (entries 0..%d)" (n - 1))
+        | lines -> Types.ok_result (String.concat "\n" lines)
   with e -> Types.err_result (Printexc.to_string e)
 
 let tool : Tool.t =

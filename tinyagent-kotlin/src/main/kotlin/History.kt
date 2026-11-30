@@ -23,7 +23,8 @@ data class Request(val messages: List<JsonObject>, val manifest: String)
 fun safeBufferBudget(contextWindow: Int): Int = (contextWindow * SAFE_BUFFER_RATIO).toInt()
 
 fun buildRequest(log: List<IndexedEntry>, agent: String, budget: Int): Request {
-    val own = ownEntries(log, agent)
+    // Only what reaches the request counts against the budget (its own tagged entries after repair).
+    val own = contributing(ownEntries(log, agent))
 
     // Safe buffer: newest first while the running total fits; stop at the first entry that doesn't.
     var used = 0
@@ -35,19 +36,41 @@ fun buildRequest(log: List<IndexedEntry>, agent: String, budget: Int): Request {
     // Rule 0: the request opens on a user turn.
     fun isUser(ie: IndexedEntry) = (ie.entry as? Entry.Message)?.role == "user"
     while (start < own.size && !isUser(own[start])) start++
-    // One turn bigger than the whole budget: still send it from its user message.
+    // The newest user turn is always kept, even when it alone exceeds the budget.
     if (start == own.size) start = own.indexOfLast(::isUser).coerceAtLeast(0)
     val kept = own.subList(start, own.size)
 
-    val total = log.size
+    val last = log.size - 1
+    val firstKept = kept.firstOrNull()?.index ?: log.size
     val manifest = if (start == 0) {
-        "# History\nThe session log has entries 0..${total - 1}; all of your own entries are already in this conversation."
+        "History: entries 0..$last are all in context."
     } else {
-        val first = kept.firstOrNull()?.index ?: total
-        "# History\nThe session log has entries 0..${total - 1}; entries 0..${first - 1} are not in this conversation " +
-            "(they fell out of the safe buffer). Call read_history to fetch them."
+        "History: entries 0..${firstKept - 1} are not in context; call read_history to fetch them. " +
+            "Entries $firstKept..$last follow."
     }
     return Request(repair(kept.mapNotNull { it.entry }), manifest)
+}
+
+/**
+ * The entries `repair` would actually send: messages, plus the first result
+ * for a call an earlier assistant message made. Standalone `tool_use`
+ * entries, orphan and duplicate results contribute nothing to the request,
+ * so they must not use up the budget either.
+ */
+private fun contributing(own: List<IndexedEntry>): List<IndexedEntry> {
+    val calls = HashSet<String>()
+    val answered = HashSet<String>()
+    return own.filter { ie ->
+        when (val e = ie.entry) {
+            is Entry.Message -> true.also {
+                if (e.role == "assistant") e.content.forEach { b ->
+                    (b as? JsonObject)?.takeIf { it.str("type") == "tool_use" }?.str("id")?.let(calls::add)
+                }
+            }
+            is Entry.ToolResult -> e.callId in calls && answered.add(e.callId)
+            else -> false
+        }
+    }
 }
 
 /**
@@ -124,7 +147,12 @@ private fun toolResultBlock(callId: String, content: String, isError: Boolean) =
 
 private const val PREVIEW_CHARS = 200
 
-/** SPEC §read_history: rendered ~200-char summaries from entry `offset`, or one full entry. */
+/**
+ * SPEC §Tool semantics → read_history: `offset` is the entry index the scan
+ * starts at; `types` / `role` / `query` (case-insensitive, on the rendered
+ * line) filter from there; `limit` caps the lines returned. `expand_index`
+ * ignores everything else and returns that entry's full JSON.
+ */
 fun readHistory(log: List<IndexedEntry>, args: JsonObject): ToolResult {
     val total = log.size
     args["expand_index"]?.jsonPrimitive?.intOrNull?.let { i ->
@@ -137,18 +165,18 @@ fun readHistory(log: List<IndexedEntry>, args: JsonObject): ToolResult {
     val role = args["role"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
     val query = args["query"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
 
-    val hits = log.asSequence().drop(offset).filter { ie ->
-        val e = ie.entry ?: return@filter false
-        (types.isEmpty() || e.type in types) &&
-            (role == null || (e is Entry.Message && e.role == role)) &&
-            (query == null || ie.raw.contains(query, ignoreCase = true))
-    }.take(limit).toList()
+    val names = HashMap<String, String>()   // call_id → tool name, for tool_result lines
+    log.forEach { (it.entry as? Entry.ToolUse)?.let { u -> names[u.callId] = u.name } }
 
-    val body = buildString {
-        append("session log: entries 0..${total - 1} ($total total); ${hits.size} shown from index $offset")
-        for (ie in hits) append("\n[").append(ie.index).append("] ").append(preview(ie.entry!!))
-    }
-    return ToolResult(body, summary = "${hits.size} entries")
+    val lines = log.asSequence().drop(offset).filter { ie ->
+        val e = ie.entry ?: return@filter false
+        (types.isEmpty() || e.type in types) && (role == null || (e is Entry.Message && e.role == role))
+    }.map { render(it.index, it.entry!!, names) }
+        .filter { query == null || it.contains(query, ignoreCase = true) }
+        .take(limit).toList()
+
+    val body = if (lines.isEmpty()) "no matching entries (session log has entries 0..${total - 1})" else lines.joinToString("\n")
+    return ToolResult(body, summary = "${lines.size} entries")
 }
 
 val Entry.type: String
@@ -161,22 +189,21 @@ val Entry.type: String
         is Entry.DelegateEnd -> "delegate_end"
     }
 
-/** One line: time, type, metadata, then up to 200 chars of content. */
-private fun preview(e: Entry): String {
-    val (meta, text) = when (e) {
-        is Entry.SessionStart -> "agent=${e.agent} model=${e.model}" to "cwd=${e.cwd} git_branch=${e.gitBranch ?: "null"}"
+/** `[<index>] <ts> <type> <agent/role/name>: <preview, 200 chars>`. */
+private fun render(index: Int, e: Entry, names: Map<String, String>): String {
+    val (who, text) = when (e) {
+        is Entry.SessionStart -> e.agent to "model=${e.model} cwd=${e.cwd} git_branch=${e.gitBranch ?: "null"}"
         is Entry.Message -> {
             val calls = e.content.filterIsInstance<JsonObject>().filter { it.str("type") == "tool_use" }
                 .joinToString(" ") { "[tool_use ${it.str("name")} ${it["input"]}]" }
-            "${e.role} agent=${e.agent}" + (e.stopReason?.let { " stop=$it" } ?: "") to
-                listOf(extractText(e.content), calls).filter { it.isNotEmpty() }.joinToString(" ")
+            "${e.agent}/${e.role}" to listOf(extractText(e.content), calls).filter { it.isNotEmpty() }.joinToString(" ")
         }
-        is Entry.ToolUse -> "agent=${e.agent} ${e.name}" to e.input.toString()
-        is Entry.ToolResult -> "agent=${e.agent}" + (if (e.isError) " error" else "") to e.content
+        is Entry.ToolUse -> "${e.agent}/${e.name}" to e.input.toString()
+        is Entry.ToolResult -> "${e.agent}/${names[e.callId] ?: "?"}" to (if (e.isError) "[error] " else "") + e.content
         is Entry.DelegateStart -> "${e.from}→${e.to}" to e.brief
         is Entry.DelegateEnd -> "${e.from}→${e.to}" to e.summary
     }
     val flat = text.replace(Regex("\\s+"), " ").trim()
     val clipped = if (flat.length > PREVIEW_CHARS) flat.take(PREVIEW_CHARS) + "…" else flat
-    return "${e.ts} ${e.type} $meta: $clipped"
+    return "[$index] ${e.ts} ${e.type} $who: $clipped"
 }

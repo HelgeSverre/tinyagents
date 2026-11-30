@@ -552,3 +552,17 @@ mixed    TINYAGENT_PROVIDER=anthropic (haiku) coder → explorer delegate, exit 
 ```
 
 **LOC.** Kotlin sources 1901 → 2428 (+527): new `History.kt` (182) and `Tasks.kt` (118); `Tool.kt` stayed at ~180 lines despite six more tools because the schemas now come from a small `Props` builder instead of hand-nested `putJsonObject` calls.
+
+## 2026-11-30 — Conformance pass: timeouts, tool semantics, manifest, transcript
+
+**Timeouts.** The shared `HttpClient(CIO)` installs `HttpTimeout` with `connectTimeoutMillis = 30_000`, `socketTimeoutMillis = TINYAGENT_IDLE_TIMEOUT × 1000` (default 120 s; Ktor's "max time between two packets" is the spec's idle timeout) and `requestTimeoutMillis = INFINITE`. Two Ktor traps. CIO does not throw `SocketTimeoutException` from the body read: it closes the channel, and the reader sees a `ClosedByteChannelException` with the timeout three causes down. So `Provider.timeouts {}` walks the cause chain and rethrows `ProviderIdleTimeout` ("no data from openai for 3s"). Second, the chunked-decoder coroutine fails too and its trace went to stderr through the uncaught-exception handler. `main` now drops uncaught exceptions whose chain is a socket timeout. The half-streamed text is never logged, since only the cancel path logs partial text.
+
+**Latent crash found on the way.** `runPrompt` and the REPL ran the turn as `async {}` inside `runBlocking`. A failing child also fails its parent, so after the `catch` printed `error: …`, `runBlocking` rethrew and the JVM died with a stack trace (in the REPL that ended the session). Both now use `async(SupervisorJob())`. The `catch` handles the error and the turn's Job is still cancellable from SIGINT.
+
+**Tool semantics.** `bash` exit ≠ 0 is `is_error: false` (content still ends `exit=<n>`). `task_list` items are `- [x] t1 text` (the ` (status)` infix is gone, the `## title` heading stays). `task_get_active` returns the file bytes verbatim, or `null`. `read_history` lines are `[i] ts type agent/role: preview` (`agent/tool` for tool entries, `from→to` for delegate spans), and `query` matches the rendered line instead of the raw JSON.
+
+**Manifest + budget.** Exact spec wording, one line, no `# History` heading. The budget walk now runs over the entries repair would actually send: messages plus the first result for a known call. Standalone `tool_use` entries had been counted on top of the assistant message that already carries the call, so tool-heavy logs used about twice their real budget.
+
+**Transcript.** A delegate that ran prints its own end line from `AgentRuntime.delegate` via a new `TurnObserver.delegateEnd`: `<n> chars`, `cancelled` or `error: <msg>`. The loop skips `toolDone` for it. A refused delegate never reaches the callback and still gets the start line plus `    → error: …`. The loop cap prints `error: stopped after 50 model round-trips` (and `--prompt` no longer adds its own stderr line for it). Argument and first-line clipping is 79 chars + `…`. Delegate briefs are the first 60 chars with no ellipsis.
+
+**Checks.** Stalling SSE fixture (200 + headers + one chunk, then sleep) with `TINYAGENT_IDLE_TIMEOUT=3`: `[coder] Hel` / `error: no data from openai for 3s`, exit 1 after 3.35 s. The log holds `session_start` + the user message only, and stderr has no trace. The piped REPL survives the same error and accepts the next line.

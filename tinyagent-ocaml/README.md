@@ -95,6 +95,7 @@ the repo-root `.env`.
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | |
 | `OPENAI_REASONING_EFFORT` | `none` | set to empty to omit the field |
 | `TINYAGENT_CONTEXT_WINDOW` | `1000000` | safe buffer = 30 %, also the status-line budget |
+| `TINYAGENT_IDLE_TIMEOUT` | `120` | seconds without a byte before a stream is aborted (`error: no data from <provider> for <n>s`) |
 
 `<AGENT>` is `EXPLORER`, `PLANNER` or `CODER`. A trailing `/` on a base URL is
 stripped. An empty variable counts as unset, except `OPENAI_REASONING_EFFORT`.
@@ -131,7 +132,8 @@ test/test_safe_buffer.ml  Non-LLM assertions: eviction, read_history, repair rul
 
 ## Notable deviations from SPEC
 
-- `bash` marks a non-zero `exit=<n>` as `is_error` (so OpenAI sees `Error: …`), not only timeouts and cancels. The transcript still shows `→ exit=<n> · <k> lines` for it, as the `bash` row of the result table says.
+- The stream idle timeout is measured by the program (time since curl last wrote a byte, checked every 50 ms), not with curl's `--speed-limit 1 --speed-time N`: curl averages speed over a sliding window, so it only approximates "no bytes for N s". The connect timeout is curl's `--connect-timeout 30`. Non-streaming `--debug-prompt` requests have no idle timeout.
+- A sub-agent's provider error prints `  ∘ delegate → error: <msg>` and then ends the whole turn with `error: <msg>` (the spec's provider-error rule), so the message appears twice. A sub-agent that hits the loop cap returns an error result to its caller (`∘ delegate → error: stopped after 50 model round-trips`) and the caller continues.
 - A SIGINT that arrives in the few milliseconds before the handler is installed (process startup) gets the default disposition, exit 130.
 
 ## Development

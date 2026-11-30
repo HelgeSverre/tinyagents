@@ -109,4 +109,5 @@ let stream (req : Types.request) ~on_delta ~cancel : Http.response =
         | _ -> ()
   in
   let p = Sse.create ~on_event:handle_event in
-  Http.post ~url:(url ()) ~headers ~body ~on_chunk:(Sse.feed p) ~cancel ()
+  Http.post ~url:(url ()) ~headers ~body ~on_chunk:(Sse.feed p) ~cancel
+    ~idle_timeout:(Config.idle_timeout ()) ()

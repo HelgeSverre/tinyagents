@@ -333,3 +333,34 @@ the track against each point; the shared `scripts/smoke.sh … full` passes
   partial text with `stop_reason: "cancelled"` and no usage.
 
 Source LOC (lib + bin) 2481 → 2534.
+
+## 2026-11-30 — Timeouts and the settled tool semantics
+
+- **Timeouts.** curl gets `--connect-timeout 30`. The idle timeout lives in
+  `Http.post`'s 50 ms select loop: when no byte has arrived for
+  `TINYAGENT_IDLE_TIMEOUT` (default 120) seconds it SIGTERMs curl and flags
+  the response; `Provider.error_message` turns that into `no data from
+  <provider> for <n>s`, so the turn ends like any provider error (no assistant
+  message, `--prompt` exit 1). Chosen over `--speed-limit 1 --speed-time N`,
+  which curl evaluates on a windowed average. Verified with a local server that
+  sends 200 + SSE headers + one chunk and stalls: `TINYAGENT_IDLE_TIMEOUT=3`
+  exits 1 after 3.3 s, `[coder] partial` then `error: no data from openai for
+  3s`, log = session_start + user message only.
+- **Tools.** `read_history` was rewritten: `offset` is an entry index,
+  filters run from there, `limit` caps results, lines are `[<i>] <ts> <type>
+  <who>: <preview>` (who = agent/role, agent/tool name, or from→to), `query`
+  is case-insensitive, `expand_index` returns the raw JSONL line. `task_list`
+  marks are `[x] [ ] [~] [-]` with `t<n> text`; `task_get_active` returns the
+  file verbatim or `null`; task files are named by a UUID v4. `bash` non-zero
+  exit is no longer `is_error` (the old deviation is gone).
+- **Manifest** is now always one line: `History: entries 0..N are all in
+  context.` or the dropped/follow wording, N = newest log index.
+- **Transcript.** Argument/result summaries clip to 79 chars + `…` (was 80 +
+  `…`). Delegates: the REPL keeps one "sub-agent started" flag per open
+  delegate call (set by a new `on_delegate_start` callback), so a refused
+  delegate ends `    → error: …` and a started one `∘ delegate → <n> chars` /
+  `cancelled` / `error: …`. Loop cap prints `error: stopped after 50 model
+  round-trips`.
+- smoke.sh full: 25 passed, 0 failed.
+
+Source LOC (lib + bin) 2534 → 2608.

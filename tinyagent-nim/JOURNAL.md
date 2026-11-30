@@ -250,3 +250,90 @@ no sidecar metadata). This round brings the track in line.
   output tokens; an unknown provider names its variable.
 
 Source went from 2243 to 2246 lines. Cold start 4.2 ms.
+
+## 2026-11-30 — One agent per session, transcript contract, spec catch-up
+
+The spec settled axiom 1 (one agent per session), a byte-exact transcript
+format, interactive commands and a pile of edge cases. It moved twice more
+while this round was in flight (c97494b: tool semantics, manifest wording,
+delegate-end lines), so this entry covers all of it.
+
+- `/agent` is gone. The REPL knows `/help`, `/exit`, `/quit`; anything else
+  starting with `/` prints `unknown command: …  (try /help)` and sends
+  nothing. `--resume` reads the agent from `session_start` and refuses a
+  different `--agent` with exit 2; it also chdirs into the logged `cwd` (or
+  warns and stays put).
+- Transcript lines now come from two small tables in `app.nim`
+  (`argSummary` by tool name, `ToolResult.summary` set by each tool).
+  `summary` is a new in-memory field on `ToolResult`, never logged; that
+  keeps per-tool knowledge (`exit=0 · 4 lines`, `2 bytes`, `no matches`) in
+  the tool modules instead of re-parsing content in the printer. The
+  delegate wiring uses the same field to tell "the sub-agent ran"
+  (`∘ delegate → 74 chars | cancelled | error: …`) from "refused" (start
+  line, then `→ error: …`, no delegate entries). Self-delegation is refused
+  in the closure, which already knows the calling agent.
+- `bash`: a non-zero exit is no longer `is_error`; the content ends
+  `exit=<n>` (signal deaths report `128+sig`). Only timeout, cancel and
+  spawn failure are errors. Streamed output is indented four spaces per
+  line by a tiny stateful echo.
+- Spelling: `cancelled` everywhere (stop reason, `[cancelled]`,
+  `[cancelled by user]`). A cancelled turn logs its partial text with no
+  `usage`; nothing for a turn cancelled before the first token. The status
+  line's `<used>` is now derived from the log (the session agent's latest
+  assistant message with usage), so delegations and cancels don't move it.
+- Safe buffer: the agent's own `message`/`tool_result` entries, newest
+  first, `ceil(len($entry)/4)` tokens each (Nim strings are UTF-8 bytes, and
+  `$` reproduces the logged line), stopping at the first misfit, then
+  sliding forward to a user message. The newest user turn always survives.
+  The manifest is the spec's one line (`History: entries 0..N are all in
+  context.`), so the model is no longer invited to call `read_history`
+  every turn.
+- `read_history`: `offset` is now an entry index (was "skip n matches"),
+  lines are `[i] <ts> <type> <who>: <preview>`, the query matches the
+  rendered line, `expand_index` returns the raw JSON line. `task_list` is
+  `- [x] t1 text` markdown, `task_get_active` the file verbatim or `null`,
+  archives go to `sessions/<ulid>/archive/`.
+- Lazy session file: `SessionLog` queues `session_start` and opens the file
+  (mode 0600) on the first real entry. A REPL that hits a missing key exits
+  2 and leaves nothing behind; so does a REPL that only ran `/help`.
+  `session_start` gained `git_branch` (walks up to the nearest `.git`, also
+  worktree `.git` files; JSON `null` outside git, `no git branch` in
+  prompts). Task files are 0600 too.
+- Trap: `for x in node{"missing"}` segfaults — `{}` returns nil and the
+  `items` iterator does not check. Only the smoke test's `read_history`
+  call without `types` found it. Guard every optional array field.
+- First printed line is the status line, also on resume (the replay comes
+  after it, the "[resumed session]" banner is gone).
+
+Smoke (`scripts/smoke.sh … full`, wrapped in `timeout 1500`): 25/25 after
+the idle-timeout fix below (an earlier 24/25 was T3 reading T8's output,
+since fixed in the script). SIGINT
+re-verified with a fifo-driven REPL: `sleep 47` killed, `[cancelled by
+user]` logged, the REPL keeps going, idle SIGINT exits 0; `--prompt` cancel
+mid-stream keeps 203 chars with `stop_reason: "cancelled"` and exits 1.
+
+Source went from 2246 to 2465 lines (with the idle timeout). Release binary 915 KB, cold start
+4.0 ms.
+
+### Follow-up — stalled streams hung the agent
+
+A smoke run sat 85 minutes in case B: the worker was blocked on an
+`ESTABLISHED` TLS socket to OpenAI that had stopped sending, and nothing
+bounded the wait. `settle` (the loop that drives the worker's dispatcher in
+50 ms slices) already had a cancel exit; it now also has an idle deadline.
+Every `bodyStream.read()` is its own future, so "this future has been
+pending for N seconds" is exactly "no bytes for N seconds", with no
+timestamp bookkeeping in the SSE parser. On a stall `SseResponse.stalled`
+is set, the client is closed (dropping the socket), and both wire modules
+send `error: no data from <provider> for <n>s` + `Stop("error")`, which the
+agent loop already treats as "log no assistant message, end the turn".
+`SseResponse` became a `ref object` so the iterator can record the stall.
+`TINYAGENT_IDLE_TIMEOUT` overrides 120 s; the sync `--debug-prompt` client
+uses the same value as its per-operation timeout.
+
+Verified against a 20-line Python server that sends headers and one SSE
+chunk then sleeps: with `TINYAGENT_IDLE_TIMEOUT=3` both wire formats print
+`[coder] partial`, then the error line, exit 1 after 3.0–3.2 s, and the log
+holds only `session_start` + the user message. A server that accepts and
+never answers also fails at 3 s. The spec's separate 30 s connect timeout
+is not implemented (see README deviations).

@@ -4,7 +4,7 @@
 ## Returns rendered summaries (~200 char preview per entry) or a single fully
 ## expanded entry when `expand_index` is set.
 
-import std/[json, strutils, tables]
+import std/[json, strutils, unicode]
 import ../core
 import ../session/log
 import ./registry
@@ -31,79 +31,86 @@ const schemaJson = """
 }
 """
 
-proc previewOf(entry: JsonNode): string =
-  case entry{"type"}.getStr
-  of "message":
-    var t = ""
-    if entry.hasKey("content"):
-      for b in entry["content"]:
-        if b{"type"}.getStr == "text":
-          t.add b{"text"}.getStr
-          t.add " "
-    if t.len > 200: t = t[0..<200] & "…"
-    entry{"role"}.getStr & "(" & entry{"agent"}.getStr & "): " & t.strip
-  of "tool_use":
-    "tool_use " & entry{"name"}.getStr & "(" &
-      ($(entry{"input"}))[0..<min(100, ($entry{"input"}).len)] & "…)"
-  of "tool_result":
-    let c = entry{"content"}.getStr
-    "tool_result: " & (if c.len > 200: c[0..<200] & "…" else: c)
-  of "delegate_start":
-    "delegate " & entry{"from"}.getStr & "->" & entry{"to"}.getStr & ": " &
-      entry{"brief"}.getStr
-  of "delegate_end":
-    "delegate_end: " & (block:
-      let s = entry{"summary"}.getStr
-      if s.len > 200: s[0..<200] & "…" else: s)
-  of "session_start":
-    "session_start agent=" & entry{"agent"}.getStr &
-      " model=" & entry{"model"}.getStr
-  else:
-    $entry{"type"}.getStr
+proc preview(s: string): string =
+  result = s.replace('\n', ' ')
+  if result.runeLen > 200: result = result.runeSubStr(0, 200) & "…"
 
-proc matchEntry(e: JsonNode, types: seq[string], role, query: string): bool =
-  let t = e{"type"}.getStr
-  if types.len > 0 and t notin types: return false
-  if role.len > 0:
-    if e{"role"}.getStr != role: return false
-  if query.len > 0:
-    let s = $e
-    if not s.toLowerAscii.contains(query.toLowerAscii): return false
-  true
+proc render(entries: seq[JsonNode], i: int): string =
+  ## `[<index>] <ts> <type> <who>: <preview>` — `who` is agent/role for a
+  ## message, agent/tool name for tool entries, from→to for delegations.
+  let e = entries[i]
+  let kind = e{"type"}.getStr
+  var who, body: string
+  case kind
+  of "message":
+    who = e{"agent"}.getStr & "/" & e{"role"}.getStr
+    for b in e{"content"}:
+      case b{"type"}.getStr
+      of "text": body.add b{"text"}.getStr & " "
+      of "tool_use": body.add "[" & b{"name"}.getStr & " call] "
+      else: discard
+  of "tool_use":
+    who = e{"agent"}.getStr & "/" & e{"name"}.getStr
+    body = (if e{"input"} != nil: $e["input"] else: "{}")
+  of "tool_result":
+    var name = "?"
+    for j in countdown(i - 1, 0):
+      if entries[j]{"type"}.getStr == "tool_use" and
+         entries[j]{"call_id"}.getStr == e{"call_id"}.getStr:
+        name = entries[j]{"name"}.getStr
+        break
+    who = e{"agent"}.getStr & "/" & name
+    body = (if e{"is_error"}.getBool: "[error] " else: "") & e{"content"}.getStr
+  of "delegate_start":
+    who = e{"from"}.getStr & "→" & e{"to"}.getStr
+    body = e{"brief"}.getStr
+  of "delegate_end":
+    who = e{"from"}.getStr & "→" & e{"to"}.getStr
+    body = e{"summary"}.getStr
+  of "session_start":
+    who = e{"agent"}.getStr
+    body = "model=" & e{"model"}.getStr & " cwd=" & e{"cwd"}.getStr
+  else: discard
+  "[" & $i & "] " & e{"ts"}.getStr & " " & kind & " " & who & ": " &
+    preview(body.strip)
 
 proc readHistoryTool*(input: JsonNode): ToolResult =
+  ## `offset` is the entry index the scan starts at; `types` / `role` /
+  ## `query` (case-insensitive, on the rendered line) filter from there;
+  ## `limit` caps the lines returned. `expand_index` ignores the rest.
   let err = validateSchema(input, parseJson(schemaJson))
   if err.len > 0:
     return ToolResult(content: err, isError: true)
   if gHist.sessionPath.len == 0:
     return ToolResult(content: "history not initialized", isError: true)
   let entries = loadEntries(gHist.sessionPath)
-  # expand_index first
   if input.hasKey("expand_index"):
     let i = input{"expand_index"}.getInt
     if i < 0 or i >= entries.len:
-      return ToolResult(content: "index out of range: " & $i, isError: true)
-    return ToolResult(content: entries[i].pretty(2), isError: false)
-  let offset = input{"offset"}.getInt(0)
+      return ToolResult(content: "index out of range: " & $i & " (entries 0.." &
+                        $(entries.len - 1) & ")", isError: true)
+    return ToolResult(content: $entries[i], summary: "1 entries")
+  let offset = max(0, input{"offset"}.getInt(0))
   let limit  = input{"limit"}.getInt(20)
   var types: seq[string] = @[]
-  if input.hasKey("types"):
+  if input{"types"} != nil:
     for t in input["types"]: types.add t.getStr
-  let role = input{"role"}.getStr("")
-  let query = input{"query"}.getStr("")
-  var buf = ""
-  var shown = 0
-  var idx = 0
-  for e in entries:
-    if shown >= offset + limit: break
-    if matchEntry(e, types, role, query):
-      if shown >= offset:
-        buf &= "[" & $idx & "] " & previewOf(e) & "\n"
-      inc shown
-    inc idx
-  if buf.len == 0: buf = "(no matching entries)\n"
-  buf &= "(" & $entries.len & " entries in session, indices 0.." & $(entries.len - 1) & ")"
-  ToolResult(content: buf, isError: false)
+  let role = input{"role"}.getStr
+  let query = input{"query"}.getStr.toLowerAscii
+  var lines: seq[string] = @[]
+  for i in offset ..< entries.len:
+    if lines.len >= limit: break
+    let e = entries[i]
+    if types.len > 0 and e{"type"}.getStr notin types: continue
+    if role.len > 0 and e{"role"}.getStr != role: continue
+    let line = render(entries, i)
+    if query.len > 0 and query notin line.toLowerAscii: continue
+    lines.add line
+  var buf = lines.join("\n")
+  if lines.len == 0: buf = "(no matching entries)"
+  buf &= "\n(" & $entries.len & " entries in session, indices 0.." &
+         $(entries.len - 1) & ")"
+  ToolResult(content: buf, summary: $lines.len & " entries")
 
 proc spec*(): ToolSpec =
   ToolSpec(
@@ -113,17 +120,9 @@ proc spec*(): ToolSpec =
   )
 
 proc buildManifest*(entries: seq[JsonNode], cutoff: int): string =
-  ## Prompt-injectable summary of entries [0, cutoff) — the ones that fell
-  ## out of the safe buffer. Empty string if nothing was evicted.
-  if cutoff <= 0: return ""
-  var counts = initTable[string, int]()
-  for i in 0 ..< min(cutoff, entries.len):
-    let t = entries[i]{"type"}.getStr
-    counts[t] = counts.getOrDefault(t) + 1
-  var parts: seq[string] = @[]
-  for k, v in counts: parts.add $v & " " & k
-  "# History manifest\n" &
-    "Entries [0.." & $(cutoff - 1) & "] have scrolled out of the safe buffer.\n" &
-    "Counts: " & parts.join(", ") & ".\n" &
-    "Call `read_history` with {offset, limit, types?, role?, query?} or " &
-    "{expand_index} to retrieve older content.\n"
+  ## The one-line manifest: `cutoff` is the first entry still in the request.
+  let last = entries.len - 1
+  if cutoff <= 0: "History: entries 0.." & $last & " are all in context."
+  else: "History: entries 0.." & $(cutoff - 1) &
+        " are not in context; call read_history to fetch them. Entries " &
+        $cutoff & ".." & $last & " follow."

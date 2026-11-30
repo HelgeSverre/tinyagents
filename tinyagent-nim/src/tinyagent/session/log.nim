@@ -22,36 +22,61 @@ type
     id*: string
     path*: string
     tasksDir*: string
-    f: File
+    f: File               ## nil until the first entry: the file is lazy
+    pendingStart: JsonNode ## `session_start`, written with the first entry
     pwd*: string
-    gitBranch*: string
+    gitBranch*: string    ## "" outside a git repository
 
 proc gitBranchOf*(dir: string): string =
-  let head = dir / ".git" / "HEAD"
-  if not fileExists(head): return ""
-  try:
-    let raw = readFile(head).strip
-    if raw.startsWith("ref: refs/heads/"):
-      return raw[("ref: refs/heads/").len .. ^1]
-    if raw.len >= 7:
-      return raw[0 ..< 7]
-  except CatchableError: discard
+  ## Branch from the nearest `.git` (directory, or worktree file with
+  ## `gitdir:`), walking up; a short sha when detached; "" outside git.
+  var d = absolutePath(dir)
+  while true:
+    let dotGit = d / ".git"
+    var gitDir = ""
+    if dirExists(dotGit): gitDir = dotGit
+    elif fileExists(dotGit):
+      try:
+        let raw = readFile(dotGit).strip
+        if raw.startsWith("gitdir:"):
+          gitDir = raw["gitdir:".len .. ^1].strip
+          if not gitDir.isAbsolute: gitDir = d / gitDir
+      except CatchableError: discard
+    if gitDir.len > 0:
+      try:
+        let raw = readFile(gitDir / "HEAD").strip
+        if raw.startsWith("ref: refs/heads/"):
+          return raw["ref: refs/heads/".len .. ^1]
+        if raw.len >= 7: return raw[0 ..< 7]
+      except CatchableError: discard
+      return ""
+    let parent = d.parentDir
+    if parent.len == 0 or parent == d: return ""
+    d = parent
 
 proc writeLine(s: SessionLog, n: JsonNode) =
-  s.f.write($n)
-  s.f.write("\n")
+  if s.f == nil:
+    let fresh = not fileExists(s.path)
+    s.f = open(s.path, fmAppend)
+    if fresh: setFilePermissions(s.path, {fpUserRead, fpUserWrite})
+    if s.pendingStart != nil:
+      s.f.write($s.pendingStart & "\n")
+      s.pendingStart = nil
+  s.f.write($n & "\n")
   s.f.flushFile
 
 proc appendSessionStart*(s: SessionLog, agent: AgentKind, model: string) =
-  let n = %*{
+  ## Queued, not written: a session that never logs an entry (missing key,
+  ## `/exit` straight away) leaves no file behind.
+  s.pendingStart = %*{
     "type": $ekSessionStart,
     "id":   newUlid(),
     "ts":   nowIso(),
     "cwd":  s.pwd,
+    "git_branch": (if s.gitBranch.len == 0: newJNull() else: %s.gitBranch),
     "agent": $agent,
     "model": model
   }
-  s.writeLine(n)
 
 proc appendMessage*(s: SessionLog, role: string, agent: AgentKind,
                     blocks: seq[ContentBlock],
@@ -125,12 +150,11 @@ proc appendDelegateEnd*(s: SessionLog, fromA, toA: AgentKind,
   }
 
 proc openSession*(id, pwd: string): SessionLog =
-  ## Opens (creating or appending) `sessions/<id>.jsonl`. The task directory
-  ## is created lazily by the task tools.
+  ## A handle on `sessions/<id>.jsonl`; the file is opened (created mode
+  ## 0600, or appended to) on the first entry. The task directory is created
+  ## lazily by the task tools.
   let dir = sessionsDir()
-  let logPath = dir / (id & ".jsonl")
-  SessionLog(id: id, path: logPath, tasksDir: dir / id,
-             f: open(logPath, fmAppend),
+  SessionLog(id: id, path: dir / (id & ".jsonl"), tasksDir: dir / id,
              pwd: pwd, gitBranch: gitBranchOf(pwd))
 
 proc close*(s: SessionLog) =
@@ -140,11 +164,13 @@ proc close*(s: SessionLog) =
 
 proc sessionPath*(id: string): string = sessionsDir() / (id & ".jsonl")
 
-proc sessionCwd*(logPath: string): string =
-  ## `cwd` from the `session_start` line (the first line of the file).
+proc sessionStart*(logPath: string): JsonNode =
+  ## The `session_start` line (the first line of the file), or an empty object.
+  result = newJObject()
   for line in lines(logPath):
-    try: return parseJson(line){"cwd"}.getStr
-    except CatchableError: return ""
+    try: result = parseJson(line)
+    except CatchableError: discard
+    break
 
 # ---------------------------------------------------------------------------
 # Reading back (for --resume + read_history).

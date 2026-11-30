@@ -26,11 +26,23 @@
 (def DEBUG-MAX-TOKENS 1024)
 (def AGENT-MAX-TURNS 50)
 (def ANTHROPIC-VERSION "2023-06-01")
+(def CONNECT-TIMEOUT-S 30)
+(def IDLE-TIMEOUT-DEFAULT-S 120)
 
 (defn env-set (name)
   ;; An empty variable counts as unset.
   (let ((v (env name)))
     (if (or (= v nil) (= v "")) nil v)))
+
+(defn idle-timeout-s ()
+  ;; Seconds without a byte before a request is abandoned.
+  ;; TINYAGENT_IDLE_TIMEOUT overrides; anything but a positive integer is ignored.
+  (let* ((v (env-set "TINYAGENT_IDLE_TIMEOUT"))
+         (n (if (= v nil) nil (string/to-number v))))
+    (if (and (number? n) (> n 0)) (int n) IDLE-TIMEOUT-DEFAULT-S)))
+
+(defn idle-timeout-message (provider)
+  (str "no data from " provider " for " (idle-timeout-s) "s"))
 
 (defn resolve-provider (agent)
   (or (env-set (str "TINYAGENT_" (string/upper agent) "_PROVIDER"))
@@ -179,7 +191,12 @@
   (str "\"" (string/replace (string/replace s "\\" "\\\\") "\"" "\\\"") "\""))
 
 (defn curl-config (url headers body)
+  ;; Timeouts: connect 30 s; the low-speed check (under 1 byte/s for
+  ;; <idle> seconds) is the stream idle timeout. curl exits 28 on either.
   (str "url = " (curl-quote url) "\n"
+       "connect-timeout = " CONNECT-TIMEOUT-S "\n"
+       "speed-limit = 1\n"
+       "speed-time = " (idle-timeout-s) "\n"
        (string/join (map (fn (h) (str "header = " (curl-quote (str (first h) ": " (nth h 1))) "\n")) headers) "")
        "data-binary = " (curl-quote body) "\n"
        ;; Unquoted by curl-quote on purpose: `\n` here is curl's own escape.
@@ -202,20 +219,30 @@
                         state complete)))
     (list rest-buf state2)))
 
-(defn stream-pump (h buf raw state step)
+(defn stream-pump (h buf raw state step last-byte idle-ns)
+  ;; `last-byte` is the sys/elapsed time of the last chunk read. curl's
+  ;; low-speed check averages over a ~5 s window, so it fires late; this is
+  ;; the precise idle timeout and curl's is the backstop.
   (let ((exited? (not (= (proc/exit-code h) nil))))
     (when exited? (proc/wait h))
     (let* ((chunk (proc/read-stdout h))
+           (now (sys/elapsed))
+           (last2 (if (= chunk "") last-byte now))
            (fed (feed-frames (str buf chunk) state step exited?))
            (raw2 (if (> (string/length raw) 1000000) raw (str raw chunk))))
       (cond
         (exited? {:state (nth fed 1) :raw raw2 :code (proc/exit-code h) :stderr (proc/read-stderr h)})
         ((cancelled?) (proc/kill h) (proc/wait h) {:cancelled true :state (nth fed 1)})
+        ((> (- now last2) idle-ns) (proc/kill h) (proc/wait h) {:idle true :state (nth fed 1)})
         (else
          (when (= chunk "") (sleep 5))
-         (stream-pump h (nth fed 0) raw2 (nth fed 1) step))))))
+         (stream-pump h (nth fed 0) raw2 (nth fed 1) step last2 idle-ns))))))
 
-(defn stream-post (url headers body init step)
+(defn connect-phase-error? (curl-err)
+  (or (string/contains? curl-err "Connection timed out")
+      (string/contains? curl-err "Resolving timed out")))
+
+(defn stream-post (provider url headers body init step)
   ;; → {:state} on 2xx, {:error msg}, or {:cancelled true}.
   (let ((h (try (proc/spawn (list "curl" "-sS" "-N" "-K" "-")) (catch e nil))))
     (if (= h nil)
@@ -223,10 +250,12 @@
         (begin
           (proc/write-stdin h (curl-config url headers body))
           (proc/close-stdin h)
-          (let ((r (stream-pump h "" "" init step)))
+          (let ((r (stream-pump h "" "" init step (sys/elapsed) (* (idle-timeout-s) 1000000000))))
             (proc/close h)
-            (if (get r :cancelled)
-                r
+            (cond
+              ((get r :cancelled) r)
+              ((get r :idle) {:error (idle-timeout-message provider)})
+              (else
                 (let* ((err (or (get r :stderr) ""))
                        (at (string/last-index-of err STATUS-MARK))
                        (status (if (= at nil) 0
@@ -235,8 +264,11 @@
                   (cond
                     ((and (>= status 200) (< status 300) (= (get r :code) 0)) r)
                     ((>= status 300) {:error (http-error-message status (get r :raw))})
+                    ;; Exit 28 past the connect phase is the idle timeout.
+                    ((and (= (get r :code) 28) (not (connect-phase-error? curl-err)))
+                     {:error (idle-timeout-message provider)})
                     (else {:error (str "transport: "
-                                       (if (= curl-err "") (str "curl exit " (get r :code)) curl-err))})))))))))
+                                       (if (= curl-err "") (str "curl exit " (get r :code)) curl-err))}))))))))))
 
 ;; ----- SSE fold: openai ------------------------------------------------------
 
@@ -378,7 +410,8 @@
   ;; One streamed round-trip. → turn | {:error} | {:cancelled true :text <partial>}
   (let* ((provider (get spec :provider))
          (anthropic? (= provider "anthropic"))
-         (r (stream-post (provider-url provider)
+         (r (stream-post provider
+                         (provider-url provider)
                          (provider-headers provider)
                          (request-body spec system msgs true AGENT-MAX-TOKENS)
                          (if anthropic? ANTHROPIC-INITIAL OPENAI-INITIAL)

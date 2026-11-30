@@ -1,5 +1,6 @@
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
@@ -70,11 +71,15 @@ class Renderer(private val color: Boolean = colorEnabled) : TurnObserver {
         if (!outputAtLineStart) stdout.println()
         outputAtLineStart = true
         val line = resultSummary(name, result)
-        when {
-            name == "delegate" && !result.isError -> stdout.println(sgr("36", "  ∘ delegate → ${result.content.length} chars"))
-            result.isError && result.summary == null -> stdout.println(sgr("31", "    → $line"))
-            else -> stdout.println(dim("    → $line"))
-        }
+        if (result.isError && result.summary == null) stdout.println(sgr("31", "    → $line"))
+        else stdout.println(dim("    → $line"))
+    }
+
+    override fun delegateEnd(outcome: String) {
+        endText()
+        if (!outputAtLineStart) stdout.println()
+        outputAtLineStart = true
+        stdout.println(sgr("36", "  ∘ delegate → $outcome"))
     }
 
     override fun error(message: String) {
@@ -96,6 +101,7 @@ class Renderer(private val color: Boolean = colorEnabled) : TurnObserver {
     /** `--resume` without `--prompt`: the log back into the scrollback, in transcript shape. */
     fun replay(entries: List<Entry>) {
         val names = HashMap<String, String>()
+        val ranDelegates = entries.filterIsInstance<Entry.DelegateStart>().map { it.parentCallId }.toSet()
         var depth = 0   // inside a delegate span the user message is the brief, already on the delegate line
         for (e in entries) when (e) {
             is Entry.Message -> extractText(e.content).takeIf { it.isNotBlank() && !(e.role == "user" && depth > 0) }?.let {
@@ -108,10 +114,10 @@ class Renderer(private val color: Boolean = colorEnabled) : TurnObserver {
             is Entry.ToolResult -> {
                 val name = names[e.callId].orEmpty()
                 val summary = when {
+                    name == "delegate" && e.callId in ranDelegates -> null   // the delegate_end line says it
                     e.content == ToolResult.CANCELLED.content -> "cancelled"
                     name == "bash" -> e.content.lines().lastOrNull { it.isNotBlank() }.orEmpty()
                     e.isError -> "error: ${firstLine(e.content)}"
-                    name == "delegate" -> null   // the delegate_end line says it
                     else -> "ok"
                 }
                 summary?.let { stdout.println(dim("    → $it")) }
@@ -119,25 +125,31 @@ class Renderer(private val color: Boolean = colorEnabled) : TurnObserver {
             is Entry.DelegateStart -> depth++
             is Entry.DelegateEnd -> {
                 depth = (depth - 1).coerceAtLeast(0)
-                stdout.println(sgr("36", "  ∘ delegate → ${e.summary.length} chars"))
+                val outcome = when {
+                    e.summary == ToolResult.CANCELLED.content -> "cancelled"
+                    e.summary.startsWith("${e.to} failed: ") -> "error: " + e.summary.removePrefix("${e.to} failed: ")
+                    e.summary.startsWith("[${e.to} stopped: ") -> "error: " + e.summary.lineSequence().first().removeSurrounding("[", "]")
+                    else -> "${e.summary.length} chars"
+                }
+                stdout.println(sgr("36", "  ∘ delegate → $outcome"))
             }
             is Entry.SessionStart -> Unit
         }
     }
 }
 
-private fun firstLine(s: String) = (s.lineSequence().firstOrNull { it.isNotBlank() } ?: "").let { if (it.length > 80) it.take(80) + "…" else it }
+/** Longer than `n` chars → first `n - 1` chars + `…`, so the total is `n`. */
+private fun ellipsize(s: String, n: Int) = if (s.length > n) s.take(n - 1) + "…" else s
 
-private fun clip(s: String, n: Int): String {
-    val flat = s.replace('\n', ' ')
-    return if (flat.length > n) flat.take(n) + "…" else flat
-}
+private fun firstLine(s: String) = ellipsize(s.lineSequence().firstOrNull { it.isNotBlank() } ?: "", 80)
+
+private fun clip(s: String, n: Int): String = ellipsize(s.replace('\n', ' '), n)
 
 /** `  ⊙ <tool>(<arg summary>)`, or `  ∘ delegate(<agent>, "<brief>")`. */
 fun callLine(name: String, input: JsonObject): String {
     fun str(k: String) = input[k]?.jsonPrimitive?.contentOrNull
     fun int(k: String) = input[k]?.jsonPrimitive?.intOrNull
-    if (name == "delegate") return "  ∘ delegate(${str("agent").orEmpty()}, \"${clip(str("brief").orEmpty(), 60)}\")"
+    if (name == "delegate") return "  ∘ delegate(${str("agent").orEmpty()}, \"${str("brief").orEmpty().replace('\n', ' ').take(60)}\")"
     val arg = when (name) {
         "bash" -> str("command").orEmpty()
         "read", "write" -> str("path").orEmpty()
@@ -226,12 +238,13 @@ fun runRepl(settings: Settings, agentKind: AgentKind, resumeId: String?): Int {
             val runtime = AgentRuntime(settings, ps, session, renderer)
 
             runBlocking {
-                val turn = async { runtime.runAgent(agentKind, line) }
+                val turn = async(SupervisorJob()) { runtime.runAgent(agentKind, line) }
                 inFlight.set(turn)
                 try {
                     val result = turn.await()
                     renderer.endText()
-                    if (result.stopReason != "end_turn") System.err.println("[stopped: ${result.stopReason}]")
+                    // loop_cap already printed `error: stopped after 50 model round-trips`.
+                    if (result.stopReason != "end_turn" && result.stopReason != "loop_cap") System.err.println("[stopped: ${result.stopReason}]")
                 } catch (_: CancellationException) {
                     renderer.cancelled()
                 } catch (e: Exception) {

@@ -28,6 +28,8 @@ interface TurnObserver {
     fun toolCall(name: String, input: JsonObject)
     fun toolOutput(chunk: String)
     fun toolDone(name: String, result: ToolResult)
+    /** A delegate that started has ended: `<n> chars`, `cancelled` or `error: <message>`. */
+    fun delegateEnd(outcome: String)
     fun error(message: String)
 }
 
@@ -119,20 +121,26 @@ class AgentRuntime(
                 toolCalls++
                 stamp().let { (id, ts) -> log.append(Entry.ToolUse(id, ts, agent, call.callId, call.name, call.input)) }
                 observer.toolCall(call.name, call.input)
-                val ctx = ToolContext(kind, cwd, log) { target, brief -> delegate(kind, call.callId, target, brief) }
+                // A delegate that actually ran prints its own end line; a refused one gets a normal result line.
+                var delegated = false
+                val ctx = ToolContext(kind, cwd, log) { target, brief ->
+                    delegated = true
+                    delegate(kind, call.callId, target, brief)
+                }
                 val result = try {
                     runTool(call.name, call.input, ctx) { observer.toolOutput(it) }
                 } catch (ce: CancellationException) {
                     withContext(NonCancellable) {
-                        observer.toolDone(call.name, ToolResult.CANCELLED)
+                        if (!delegated) observer.toolDone(call.name, ToolResult.CANCELLED)
                         log.append(resultEntry(agent, call.callId, ToolResult.CANCELLED))
                     }
                     throw ce
                 }
-                observer.toolDone(call.name, result)
+                if (!delegated) observer.toolDone(call.name, result)
                 log.append(resultEntry(agent, call.callId, result))
             }
         }
+        observer.error("stopped after $MAX_ROUND_TRIPS model round-trips")
         return TurnResult("loop_cap", finalText, MAX_ROUND_TRIPS, toolCalls, usage)
     }
 
@@ -152,12 +160,14 @@ class AgentRuntime(
                 ok -> r.text.ifEmpty { "(${to.id} returned no text)" }
                 else -> "[${to.id} stopped: ${r.stopReason}]" + if (r.text.isEmpty()) "" else "\n${r.text}"
             }
+            observer.delegateEnd(if (ok) "${summary.length} chars" else "error: ${to.id} stopped: ${r.stopReason}")
             return ToolResult(summary, isError = !ok)
         } catch (ce: CancellationException) {
+            withContext(NonCancellable) { observer.delegateEnd("cancelled") }
             throw ce
         } catch (e: Exception) {
             summary = "${to.id} failed: ${errorMessage(e)}"
-            observer.error(errorMessage(e))
+            observer.delegateEnd("error: ${errorMessage(e)}")
             return ToolResult.error(summary)
         } finally {
             withContext(NonCancellable) {

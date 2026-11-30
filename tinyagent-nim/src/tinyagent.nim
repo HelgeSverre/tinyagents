@@ -1,6 +1,6 @@
 ## tinyagent entrypoint.
 
-import std/[os, strutils]
+import std/[os, strutils, json]
 import tinyagent/[core, app, term]
 import tinyagent/session/log
 import tinyagent/providers/wire
@@ -13,21 +13,22 @@ proc usage() =
 tinyagent — minimal AI coding agent (Nim)
 
   tinyagent                      Start a new coder session in $PWD.
-  tinyagent --agent <kind>       Start in a specific agent (coder|planner|explorer).
-  tinyagent --resume <id|last>   Resume a prior session (last = most recent).
+  tinyagent --agent <kind>       Run the session as this agent (coder|planner|explorer).
+  tinyagent --resume <id|last>   Resume a prior session with its original agent.
   tinyagent --prompt "…"         Headless: run one turn, print `session: <path>` to stderr.
   tinyagent --debug-prompt "…"   Non-streaming one-shot to the coder; raw JSON to stderr.
   tinyagent -h | --help          Show this help.
 
 Providers: TINYAGENT_[<AGENT>_]PROVIDER (openai|anthropic), TINYAGENT_[<AGENT>_]MODEL,
 OPENAI_API_KEY / ANTHROPIC_API_KEY, OPENAI_BASE_URL / ANTHROPIC_BASE_URL.
+Commands at the prompt: /help, /exit, /quit.
 """
 
 proc main() =
   var
     debugPromptArg = ""
     promptArg      = ""
-    agentArg       = "coder"
+    agentArg       = ""      # "" = coder, or the resumed session's agent
     resumeArg      = ""
   # Hand-rolled: accepts both `--flag value` and `--flag=value`.
   let args = commandLineParams()
@@ -54,10 +55,11 @@ proc main() =
       quit(2)
     inc i
   var agent = akCoder
-  try: agent = parseAgentKind(agentArg)
-  except ValueError:
-    stderr.writeLine "unknown agent: " & agentArg
-    quit(2)
+  if agentArg.len > 0:
+    try: agent = parseAgentKind(agentArg)
+    except ValueError:
+      stderr.writeLine "unknown agent: " & agentArg
+      quit(2)
   # An unknown provider value is a startup error.
   for kind in AgentKind:
     try: discard resolveProvider(kind)
@@ -81,11 +83,23 @@ proc main() =
     if sessId.len == 0 or not fileExists(sessionPath(sessId)):
       stderr.writeLine "no session to resume: " & resumeArg
       quit(2)
+    # One agent per session: resume continues with the original one.
+    let start = sessionStart(sessionPath(sessId))
+    let original = start{"agent"}.getStr("coder")
+    if agentArg.len > 0 and $agent != original:
+      stderr.writeLine "--agent " & $agent & " does not match session " & sessId &
+                       " (agent " & original & "); one agent per session"
+      quit(2)
+    try: agent = parseAgentKind(original)
+    except ValueError: agent = akCoder
     # The session's cwd comes from its `session_start` line.
-    let startCwd = sessionCwd(sessionPath(sessId))
+    let startCwd = start{"cwd"}.getStr
     if startCwd.len > 0 and dirExists(startCwd):
       cwd = startCwd
       setCurrentDir(cwd)
+    else:
+      stderr.writeLine "warning: session cwd " & startCwd &
+                       " no longer exists; staying in " & cwd
   installSigint()
   let sess = openSession(sessId, cwd)
   taskmod.setTaskCtx(taskmod.TaskCtx(tasksDir: sess.tasksDir, sessionId: sess.id))

@@ -105,7 +105,7 @@ private fun runTask(tool: Tool, args: JsonObject, store: TaskStore): ToolResult 
         }
     }
     Tool.TaskList -> ToolResult(store.active()?.markdown() ?: "no active task list", summary = "ok")
-    Tool.TaskGetActive -> ToolResult(store.active()?.let(TaskStore::json) ?: "no active task list", summary = "ok")
+    Tool.TaskGetActive -> ToolResult(store.activeJson() ?: "null", summary = "ok")
     else -> ToolResult.error("not a task tool: ${tool.toolName}")
 }
 
@@ -244,7 +244,8 @@ private suspend fun runBash(args: JsonObject, cwd: Path, out: ToolOutput): ToolR
         }
         withContext(Dispatchers.IO) { pumper.join(2000) }
         val exit = process.exitValue()
-        return ToolResult(capture.withTrailer("exit=$exit"), isError = exit != 0,
+        // SPEC §Tools: a non-zero exit is not an error; the trailer carries it.
+        return ToolResult(capture.withTrailer("exit=$exit"),
             truncated = capture.truncated, originalBytes = capture.bytes, summary = "exit=$exit · ${capture.lineCount()} lines")
     } finally {
         // Cancellation (SIGINT) lands here with the process still running.

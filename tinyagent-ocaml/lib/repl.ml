@@ -32,6 +32,9 @@ let install_sigint () =
 
 let one_line s = String.map (function '\n' | '\r' -> ' ' | c -> c) s
 
+(* Longer than 80 characters → the first 79 + "…", 80 in all. *)
+let clip s = if Util.utf8_length s > 80 then Util.take_chars 79 s ^ "…" else s
+
 let field k (input : Yojson.Safe.t) =
   match Yojson.Safe.Util.member k input with
   | `String s -> Some s
@@ -59,7 +62,7 @@ let arg_summary name input =
     | "task_update" ->
         get "id" input ^ " " ^ Option.value ~default:"text" (field "status" input)
     | _ -> "" in
-  Util.truncate_chars 80 (one_line s)
+  clip (one_line s)
 
 let lines_of s = match String.trim s with "" -> [] | t -> String.split_on_char '\n' t
 let count p l = List.length (List.filter p l)
@@ -75,8 +78,8 @@ let result_summary name input (r : Types.tool_result) =
          | last :: _ when Util.starts_with ~prefix:"killed after" last -> last
          | last :: output when Util.starts_with ~prefix:"exit=" last ->
              Printf.sprintf "%s · %d lines" last (List.length output)
-         | _ -> "error: " ^ Util.truncate_chars 80 (first_line ()))
-    | _ when r.is_error -> "error: " ^ Util.truncate_chars 80 (first_line ())
+         | _ -> "error: " ^ clip (first_line ()))
+    | _ when r.is_error -> "error: " ^ clip (first_line ())
     | "read" ->
         (* a header line, then the selected lines *)
         Printf.sprintf "%d lines"
@@ -87,14 +90,18 @@ let result_summary name input (r : Types.tool_result) =
          | 0 -> "no matches"
          | k -> Printf.sprintf "%d matches" k)
     | "read_history" ->
-        (* expand: one entry; otherwise a header line, then one per entry *)
+        (* expand: one entry; otherwise one "[<index>] …" line per entry *)
         if field "expand_index" input <> None then "1 entries"
-        else Printf.sprintf "%d entries" (max 0 (List.length content_lines - 1))
+        else Printf.sprintf "%d entries"
+               (count (fun l -> Util.starts_with ~prefix:"[" l) content_lines)
     | _ -> "ok"
 
 (* The "[agent] " prefix opens each assistant text block, so it waits for
    the first non-blank token of a round: a round with no text prints none. *)
 let pending_prefix = ref None
+(* One flag per open delegate call: did its sub-agent start? A refused
+   delegate ends with "    → error: …", a started one with "∘ delegate → …". *)
+let delegates = ref []
 (* Streamed bash output is indented four spaces. *)
 let output_bol = ref true
 
@@ -126,14 +133,22 @@ let callbacks () : Runtime.callbacks = {
     output_bol := true;
     match name with
     | "delegate" ->
+        delegates := ref false :: !delegates;
         let brief = Util.take_chars 60 (one_line (get "brief" input)) in
         line (dim (Printf.sprintf "  ∘ delegate(%s, \"%s\")" (get "agent" input) brief))
     | _ -> line (dim (Printf.sprintf "  ⊙ %s(%s)" name (arg_summary name input))));
   on_tool_output;
+  on_delegate_start = (fun () ->
+    match !delegates with started :: _ -> started := true | [] -> ());
   on_tool_end = (fun name input r ->
-    if name = "delegate" && not r.is_error then
-      line (dim (Printf.sprintf "  ∘ delegate → %d chars" (Util.utf8_length r.content)))
-    else line (dim ("    → " ^ result_summary name input r)));
+    let started = match name, !delegates with
+      | "delegate", d :: rest -> delegates := rest; !d
+      | _ -> false in
+    if not started then line (dim ("    → " ^ result_summary name input r))
+    else if r.content = Types.cancelled_content then line (dim "  ∘ delegate → cancelled")
+    else if r.is_error then
+      line (dim ("  ∘ delegate → error: " ^ clip (match lines_of r.content with l :: _ -> l | [] -> "")))
+    else line (dim (Printf.sprintf "  ∘ delegate → %d chars" (Util.utf8_length r.content))));
   cancel;
 }
 
@@ -190,6 +205,7 @@ let run ~(session : Session.t option) ~(spec : Agent.spec) ~cwd =
                     ~model:spec.model () in
           session := Some s; s in
     cancel := false;
+    delegates := [];
     in_flight := true;
     let ending =
       match Runtime.user_turn s spec text (callbacks ()) with
@@ -200,6 +216,7 @@ let run ~(session : Session.t option) ~(spec : Agent.spec) ~cwd =
     match ending with
     | Ok Types.Cancelled -> line "[cancelled]"
     | Ok (Types.End_turn | Types.Tool_use) -> fresh_line ()
+    | Ok Types.Loop_cap -> line ("error: " ^ Runtime.loop_cap_message)
     | Ok stop ->
         fresh_line ();
         Printf.eprintf "tinyagent: turn ended with %s\n%!" (Types.stop_reason_to_string stop)

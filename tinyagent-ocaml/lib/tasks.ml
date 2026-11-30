@@ -1,5 +1,6 @@
 (* Task list persistence: sessions/<ulid>/tasks-<uuid>.json.
-   One active file at a time; creating new archives prior. *)
+   One active file at a time; creating a new one moves the prior file,
+   unchanged, to sessions/<ulid>/archive/. *)
 
 type status = Pending | In_progress | Done | Skipped
 
@@ -93,6 +94,15 @@ let archive_path session_id filename =
   Util.mkdir_p ~perm:0o700 archive;
   Filename.concat archive filename
 
+(* RFC 4122 version 4. *)
+let uuid_v4 () =
+  let b = Bytes.of_string (Util.random_bytes 16) in
+  Bytes.set b 6 (Char.chr (Char.code (Bytes.get b 6) land 0x0f lor 0x40));
+  Bytes.set b 8 (Char.chr (Char.code (Bytes.get b 8) land 0x3f lor 0x80));
+  let h = String.concat "" (List.init 16 (fun i -> Printf.sprintf "%02x" (Char.code (Bytes.get b i)))) in
+  Printf.sprintf "%s-%s-%s-%s-%s"
+    (String.sub h 0 8) (String.sub h 8 4) (String.sub h 12 4) (String.sub h 16 4) (String.sub h 20 12)
+
 let create ~session_id ~title ~items : t =
   (* Archive prior if present. *)
   (match find_active session_id with
@@ -101,7 +111,7 @@ let create ~session_id ~title ~items : t =
        let dest = archive_path session_id base in
        (try Unix.rename prior.file_path dest with _ -> ())
    | None -> ());
-  let id = Util.ulid () in
+  let id = uuid_v4 () in
   let now = Util.iso_now () in
   let dir = tasks_subdir session_id in
   Util.mkdir_p ~perm:0o700 dir;
@@ -116,10 +126,10 @@ let render_markdown (t : t) : string =
   let lines = List.map (fun (i : item) ->
     let mark = match i.item_status with
       | Pending -> "[ ]"
-      | In_progress -> "[>]"
+      | In_progress -> "[~]"
       | Done -> "[x]"
-      | Skipped -> "[~]"
+      | Skipped -> "[-]"
     in
-    Printf.sprintf "- %s %s (%s)" mark i.item_text i.item_id
+    Printf.sprintf "- %s %s %s" mark i.item_id i.item_text
   ) t.items in
   Printf.sprintf "## %s\n%s" t.title (String.concat "\n" lines)

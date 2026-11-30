@@ -1,5 +1,10 @@
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
+import io.ktor.client.network.sockets.ConnectTimeoutException
+import io.ktor.client.network.sockets.SocketTimeoutException
+import io.ktor.client.plugins.HttpRequestTimeoutException
+import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.HttpTimeoutConfig
 import io.ktor.client.request.accept
 import io.ktor.client.request.headers
 import io.ktor.client.request.prepareRequest
@@ -66,6 +71,20 @@ class ProviderHttpError(val status: Int, val body: String) : RuntimeException() 
     override val message: String get() = "HTTP $status: $detail"
 }
 
+/**
+ * SPEC §Providers → Timeouts: no bytes for `seconds` while waiting for or
+ * reading the response. The turn ends with `error: <message>`.
+ */
+class ProviderIdleTimeout(val provider: String, val seconds: Long) : RuntimeException() {
+    override val message: String get() = "no data from $provider for ${seconds}s"
+}
+
+/** Connect timeout (SPEC §Providers → Timeouts). */
+const val CONNECT_TIMEOUT_MS = 30_000L
+
+/** Stream idle timeout default; `TINYAGENT_IDLE_TIMEOUT` (seconds) overrides it. */
+const val DEFAULT_IDLE_TIMEOUT_S = 120L
+
 /** Text, usage and stop reason pulled out of a non-streaming response (for the session log). */
 data class Reply(val text: String, val usage: Usage?, val stopReason: String?)
 
@@ -73,10 +92,37 @@ sealed class Provider(
     val kind: ProviderKind,
     protected val apiKey: String,
     baseUrl: String,
+    /** Idle timeout in seconds: no bytes for this long aborts the request. */
+    val idleTimeoutS: Long = DEFAULT_IDLE_TIMEOUT_S,
 ) : AutoCloseable {
     protected val base: String = baseUrl.removeSuffix("/")
     protected val json = Json { encodeDefaults = false; ignoreUnknownKeys = true }
-    private val http = HttpClient(CIO)
+
+    // Connect 30 s; socketTimeoutMillis is Ktor's "max time between two data
+    // packets", i.e. the spec's idle timeout. No overall request timeout.
+    private val http = HttpClient(CIO) {
+        install(HttpTimeout) {
+            connectTimeoutMillis = CONNECT_TIMEOUT_MS
+            socketTimeoutMillis = idleTimeoutS * 1000
+            requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS
+        }
+    }
+
+    /**
+     * Ktor's timeout exceptions → the spec's messages. CIO reports an idle
+     * socket as a `ClosedByteChannelException` whose cause chain holds the
+     * `SocketTimeoutException`, so walk the chain. Cancellation passes through.
+     */
+    protected suspend fun <T> timeouts(block: suspend () -> T): T = try {
+        block()
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: ConnectTimeoutException) {
+        throw RuntimeException("could not connect to ${kind.id} within ${CONNECT_TIMEOUT_MS / 1000}s")
+    } catch (e: Exception) {
+        if (isIdleTimeout(e)) throw ProviderIdleTimeout(kind.id, idleTimeoutS)
+        throw e
+    }
 
     /** `TINYAGENT_DEBUG_REQUEST=1` dumps every request body (never headers, so never the key) to stderr. */
     var dumpRequests: Boolean = false
@@ -107,16 +153,18 @@ sealed class Provider(
     ): Flow<Delta> = flow {
         val body = buildBody(messages, tools, system, model, stream = true)
         if (dumpRequests) System.err.println("[request] $endpoint ${json.encodeToString(JsonObject.serializer(), body)}")
-        http.prepareRequest {
-            method = HttpMethod.Post
-            url(endpoint)
-            headers { auth() }
-            contentType(ContentType.Application.Json)
-            accept(ContentType.Text.EventStream)
-            setBody(json.encodeToString(JsonObject.serializer(), body))
-        }.execute { response ->
-            if (!response.status.isSuccess()) throw ProviderHttpError(response.status.value, response.bodyAsText())
-            parse(response.bodyAsChannel())
+        timeouts {
+            http.prepareRequest {
+                method = HttpMethod.Post
+                url(endpoint)
+                headers { auth() }
+                contentType(ContentType.Application.Json)
+                accept(ContentType.Text.EventStream)
+                setBody(json.encodeToString(JsonObject.serializer(), body))
+            }.execute { response ->
+                if (!response.status.isSuccess()) throw ProviderHttpError(response.status.value, response.bodyAsText())
+                parse(response.bodyAsChannel())
+            }
         }
     }
 
@@ -129,16 +177,18 @@ sealed class Provider(
     ): String {
         val body = buildBody(messages, tools, system, model, stream = false)
         if (dumpRequests) System.err.println("[request] $endpoint ${json.encodeToString(JsonObject.serializer(), body)}")
-        return http.prepareRequest {
-            method = HttpMethod.Post
-            url(endpoint)
-            headers { auth() }
-            contentType(ContentType.Application.Json)
-            setBody(json.encodeToString(JsonObject.serializer(), body))
-        }.execute { response ->
-            val text = response.bodyAsText()
-            if (!response.status.isSuccess()) throw ProviderHttpError(response.status.value, text)
-            text
+        return timeouts {
+            http.prepareRequest {
+                method = HttpMethod.Post
+                url(endpoint)
+                headers { auth() }
+                contentType(ContentType.Application.Json)
+                setBody(json.encodeToString(JsonObject.serializer(), body))
+            }.execute { response ->
+                val text = response.bodyAsText()
+                if (!response.status.isSuccess()) throw ProviderHttpError(response.status.value, text)
+                text
+            }
         }
     }
 
@@ -149,10 +199,11 @@ sealed class Provider(
         fun open(kind: ProviderKind, env: Env = processEnv): Provider {
             val key = env(kind.keyVar) ?: throw ConfigError("${kind.keyVar} not set")
             val baseUrl = env(kind.baseUrlVar) ?: kind.defaultBaseUrl
+            val idle = env("TINYAGENT_IDLE_TIMEOUT")?.trim()?.toLongOrNull()?.takeIf { it > 0 } ?: DEFAULT_IDLE_TIMEOUT_S
             return when (kind) {
                 // Empty OPENAI_REASONING_EFFORT means "omit the field", so read it raw.
-                ProviderKind.OPENAI -> OpenAi(key, baseUrl, System.getenv("OPENAI_REASONING_EFFORT") ?: "none")
-                ProviderKind.ANTHROPIC -> Anthropic(key, baseUrl)
+                ProviderKind.OPENAI -> OpenAi(key, baseUrl, System.getenv("OPENAI_REASONING_EFFORT") ?: "none", idle)
+                ProviderKind.ANTHROPIC -> Anthropic(key, baseUrl, idle)
             }.also { it.dumpRequests = env("TINYAGENT_DEBUG_REQUEST") != null }
         }
     }
@@ -161,8 +212,8 @@ sealed class Provider(
     // openai — Chat Completions
     // ------------------------------------------------------------------
 
-    class OpenAi(apiKey: String, baseUrl: String, private val reasoningEffort: String) :
-        Provider(ProviderKind.OPENAI, apiKey, baseUrl) {
+    class OpenAi(apiKey: String, baseUrl: String, private val reasoningEffort: String, idleTimeoutS: Long) :
+        Provider(ProviderKind.OPENAI, apiKey, baseUrl, idleTimeoutS) {
 
         override val endpoint get() = "$base/chat/completions"
         override fun HeadersBuilder.auth() = append("Authorization", "Bearer $apiKey")
@@ -300,7 +351,8 @@ sealed class Provider(
     // anthropic — Messages
     // ------------------------------------------------------------------
 
-    class Anthropic(apiKey: String, baseUrl: String) : Provider(ProviderKind.ANTHROPIC, apiKey, baseUrl) {
+    class Anthropic(apiKey: String, baseUrl: String, idleTimeoutS: Long) :
+        Provider(ProviderKind.ANTHROPIC, apiKey, baseUrl, idleTimeoutS) {
 
         override val endpoint get() = "$base/v1/messages"
         override fun HeadersBuilder.auth() {
@@ -427,6 +479,11 @@ sealed class Provider(
         if (raw.isBlank()) JsonObject(emptyMap())
         else runCatching { json.parseToJsonElement(raw).jsonObject }.getOrDefault(JsonObject(emptyMap()))
 }
+
+/** True when `e` (or a cause) is a socket read timeout, i.e. the stream went idle. */
+fun isIdleTimeout(e: Throwable): Boolean =
+    generateSequence(e) { it.cause.takeIf { c -> c !== it } }.take(16)
+        .any { it is java.net.SocketTimeoutException || it is SocketTimeoutException || it is HttpRequestTimeoutException }
 
 // ---------- SSE + JSON helpers ----------
 

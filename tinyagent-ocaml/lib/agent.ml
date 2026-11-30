@@ -70,5 +70,4 @@ let render_prompt (s : spec) ~(cwd : string) ~(manifest : string) ~(task_md : st
   |> Util.replace_all ~sub:"{{task}}"       ~by:task_md
   |> Util.replace_all ~sub:"{{observations}}" ~by:""
   |> fun rendered ->
-     if manifest = "" then rendered
-     else rendered ^ "\n\n# History manifest\n" ^ manifest
+     if manifest = "" then rendered else rendered ^ "\n\n" ^ manifest

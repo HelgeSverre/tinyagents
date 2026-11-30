@@ -1,7 +1,7 @@
 ## `task_*` tools + per-session task file.
 ##
 ## Tasks live at `~/.tinyagent/sessions/<ulid>/tasks-<uuid>.json`. Creating a
-## new task list archives the previous one to `tasks-<uuid>.archive.json`.
+## new task list moves the previous one to `<ulid>/archive/`.
 ## Only one active task file per session; the agent loop reads `.active` to
 ## know which file is current.
 
@@ -36,21 +36,21 @@ proc loadActive*(): JsonNode =
 proc saveActive(n: JsonNode) =
   let p = currentTaskFile()
   if p.len == 0: return
-  writeFile(p, n.pretty(2))
+  writePrivateFile(p, n.pretty(2))
 
 proc renderActive*(): string =
-  ## Markdown list of current tasks for prompt injection.
+  ## The active list as markdown (`- [x] t1 text`), or "" when there is none.
   let j = loadActive()
-  if j.kind == JNull: return "none"
+  if j.kind == JNull: return ""
   var buf = "# " & j{"title"}.getStr & "\n"
-  if j.hasKey("items"):
-    for it in j["items"]:
-      let mark = case it{"status"}.getStr
-                 of "done":        "[x]"
-                 of "in_progress": "[>]"
-                 of "skipped":     "[-]"
-                 else:             "[ ]"
-      buf &= mark & " " & it{"text"}.getStr & "\n"
+  if j{"items"} == nil: return buf
+  for it in j["items"]:
+    let mark = case it{"status"}.getStr
+               of "done":        "[x]"
+               of "in_progress": "[~]"
+               of "skipped":     "[-]"
+               else:             "[ ]"
+    buf &= "- " & mark & " " & it{"id"}.getStr & " " & it{"text"}.getStr & "\n"
   buf
 
 # ---------------------------------------------------------------------------
@@ -84,12 +84,13 @@ proc taskCreate*(input: JsonNode): ToolResult =
     return ToolResult(content: err, isError: true)
   if gCtx.tasksDir.len == 0:
     return ToolResult(content: "task ctx not initialized", isError: true)
-  createDir(gCtx.tasksDir)
-  # Archive prior active task list.
+  ensurePrivateDir(gCtx.tasksDir)
+  # Archive the prior active task list.
   let prior = currentTaskFile()
   if prior.len > 0 and fileExists(prior):
-    let archived = prior.replace(".json", ".archive.json")
-    try: moveFile(prior, archived) except OSError: discard
+    let archive = gCtx.tasksDir / "archive"
+    ensurePrivateDir(archive)
+    try: moveFile(prior, archive / prior.extractFilename) except OSError: discard
   let id = newUlid()
   let newName = "tasks-" & id & ".json"
   var items = newJArray()
@@ -105,9 +106,9 @@ proc taskCreate*(input: JsonNode): ToolResult =
     "title": input{"title"}.getStr,
     "items": items
   }
-  writeFile(gCtx.tasksDir / newName, doc.pretty(2))
-  writeFile(activePath(), newName)
-  ToolResult(content: $(%*{"task_id": id, "items": items.len}), isError: false)
+  writePrivateFile(gCtx.tasksDir / newName, doc.pretty(2))
+  writePrivateFile(activePath(), newName)
+  ToolResult(content: $(%*{"task_id": id, "items": items.len}), isError: false, summary: "ok")
 
 proc taskUpdate*(input: JsonNode): ToolResult =
   let err = validateSchema(input, parseJson(updateSchema))
@@ -131,19 +132,18 @@ proc taskUpdate*(input: JsonNode): ToolResult =
     return ToolResult(content: "no such task id: " & id, isError: true)
   doc["updated_at"] = %nowIso()
   saveActive(doc)
-  ToolResult(content: "ok", isError: false)
+  ToolResult(content: "ok", isError: false, summary: "ok")
 
 proc taskList*(input: JsonNode): ToolResult =
-  let doc = loadActive()
-  if doc.kind == JNull:
-    return ToolResult(content: "(no active task list)", isError: false)
-  ToolResult(content: renderActive(), isError: false)
+  let md = renderActive()
+  ToolResult(content: (if md.len == 0: "no active task list" else: md),
+             summary: "ok")
 
 proc taskGetActive*(input: JsonNode): ToolResult =
-  let doc = loadActive()
-  if doc.kind == JNull:
-    return ToolResult(content: "(no active task list)", isError: false)
-  ToolResult(content: $doc, isError: false)
+  ## The active task file's JSON verbatim, or `null`.
+  let p = currentTaskFile()
+  let raw = if p.len > 0 and fileExists(p): readFile(p) else: "null"
+  ToolResult(content: raw, summary: "ok")
 
 proc specCreate*(): ToolSpec =
   ToolSpec(name: "task_create",

@@ -45,7 +45,8 @@ proc readTool*(input: JsonNode): ToolResult =
     buf.add all[i]
     buf.add '\n'
   let (body, trunc, orig) = truncateOutput(buf)
-  ToolResult(content: body, isError: false, truncated: trunc, originalBytes: orig)
+  ToolResult(content: body, isError: false, truncated: trunc, originalBytes: orig,
+             summary: $(stop - start) & " lines")
 
 proc spec*(): ToolSpec =
   ToolSpec(

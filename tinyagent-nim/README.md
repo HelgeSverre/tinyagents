@@ -39,27 +39,39 @@ just install        # copy to ~/.local/bin/tinyagent-nim
 
 ```sh
 tinyagent                                  # new coder session in $PWD
-tinyagent --agent planner                  # start in planner
-tinyagent --resume last                    # resume most recent session
-tinyagent --resume 01K...Z                 # resume by ULID
+tinyagent --agent planner                  # a planner session (the agent is fixed for its life)
+tinyagent --resume last                    # resume most recent session, with its original agent
+tinyagent --resume 01K...Z                 # resume by ULID (chdirs into its session_start cwd)
 tinyagent --debug-prompt "hello"           # one-shot to the coder, raw JSON to stderr
 tinyagent --prompt "write /tmp/x with hi"  # headless: one turn, `session: <path>` on stderr
 tinyagent --resume last --prompt "…"       # headless follow-up turn in an existing session
 ```
 
+`--resume` together with an `--agent` that differs from the session's agent
+is a usage error (exit 2). Exit codes: 0 ok, 1 runtime failure or a
+non-`end_turn` ending, 2 usage/configuration error.
+
 ### Interactive REPL
 
-A plain line loop: a status line (`cwd · agent · model · used/budget`), a
-`> ` prompt read with `readLine`, the reply and tool calls streamed inline.
-No raw mode, no cursor movement; color only when stdout is a TTY and
-`NO_COLOR` is unset or empty.
+A plain line loop: the status line (`cwd · agent · model · used/budget`) is
+always the first line printed, then a `> ` prompt read with `readLine`, the
+reply and tool calls streamed inline in the spec's transcript format
+(`[coder] …`, `  ⊙ bash(ls)`, `    → exit=0 · 4 lines`, `  ∘ delegate(…)`).
+`<used>` is in+out of the session agent's latest assistant message. A resumed
+session replays its earlier turns after the status line. No raw mode, no
+cursor movement; color only when stdout is a TTY and `NO_COLOR` is unset or
+empty.
 
 - Enter — submit the line
 - Ctrl-C — while a request or tool runs: cancel it (the `bash` command's
-  process group gets SIGTERM, then SIGKILL after 2 s) and return to the
-  prompt; at the idle prompt: exit
-- Ctrl-D / `/exit` — exit
-- `/agent <kind>` — switch active agent
+  process group gets SIGTERM, then SIGKILL after 2 s), print `[cancelled]`
+  and return to the prompt; at the idle prompt: exit 0. In `--prompt` mode
+  it cancels the turn and exits 1.
+- Ctrl-D / `/exit` / `/quit` — exit 0
+- `/help` — list the commands; any other `/…` prints `unknown command`
+
+The session file is created on its first entry, so a session that never
+sends anything (or stops on a missing key, exit 2) leaves no file.
 
 ## Environment
 
@@ -76,8 +88,8 @@ Two wire formats, resolved per agent (first match wins):
 
 - `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` — only the keys for providers some
   agent resolves to are needed. A missing one exits 2 before anything is
-  written in `--prompt` / `--debug-prompt`; interactively it is reported on
-  submit, before the user message is logged. Empty counts as unset.
+  written: in `--prompt` / `--debug-prompt` up front, interactively on the
+  first submit. Empty counts as unset.
 - `OPENAI_BASE_URL` (default `https://api.openai.com/v1`),
   `ANTHROPIC_BASE_URL` (default `https://api.anthropic.com`). One trailing
   `/` is stripped. Point `OPENAI_BASE_URL` at Groq, OpenRouter, Ollama, … to
@@ -86,6 +98,9 @@ Two wire formats, resolved per agent (first match wins):
   `gpt-6-luna`); set it to empty to omit the field.
 - `TINYAGENT_CONTEXT_WINDOW` — tokens, default `1000000`; sizes the safe
   buffer (30 %) and the status line's budget.
+- `TINYAGENT_IDLE_TIMEOUT` — seconds, default `120`. A stream that sends no
+  bytes for this long is dropped: `error: no data from <provider> for <n>s`,
+  no assistant message logged, `--prompt` exits 1.
 
 `just` loads the repo-root `.env`.
 
@@ -109,19 +124,21 @@ prompts/{explorer,planner,coder}.md   # embedded via staticRead
 
 ## Perf
 
-- Cold start: **~4.2 ms** (`tinyagent --help`, hyperfine, release build).
-- Binary size: **880 KB** (arm64 macOS, `-d:release -d:lto --opt:speed`; asyncdispatch costs ~300 KB).
+- Cold start: **~4.0 ms** (`tinyagent --help`, hyperfine, release build; 4.4 ms debug).
+- Binary size: **915 KB** (arm64 macOS, `-d:release -d:lto --opt:speed`; asyncdispatch costs ~300 KB).
 - Single binary, no runtime dependencies apart from `rg` for the `grep` tool.
 
 ## Notable deviations from SPEC
 
-- Tool output is streamed raw (dimmed on a TTY); there is no head+tail
-  collapse or re-expand keybind. `jq` the JSONL.
-- Only `/agent` and `/exit` slash commands (deliberately minimal).
-- Safe-buffer budget counted in characters (chars/4 ≈ tokens) rather than a
-  real tokenizer. Avoids a dependency; close enough in practice.
 - No Esc-to-cancel (it needs raw mode); Ctrl-C covers cancel.
+- No separate 30 s connect timeout: `AsyncHttpClient` doesn't expose the
+  connect phase, so connecting and waiting for the response headers share
+  the idle timeout (120 s by default). A dead host still fails; it just
+  takes the idle timeout instead of 30 s.
 - Optional `~/.tinyagent/config.toml` is not read; environment only.
+- SIGINT is handled even when the parent started us with it ignored (a C
+  `sigaction` overrides `SIG_IGN`), so there is no startup warning for that
+  case.
 
 See `JOURNAL.md` for the longer discussion, LOC breakdown, and the traps I hit
 (thread handles can't be returned by value; channels must live in shared

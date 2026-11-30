@@ -51,7 +51,7 @@ Complete: steps 1–8 on both wire formats. `scripts/smoke.sh <bin> full` passes
 - Step 5: `read`/`write`/`bash`/`grep` as `suspend` functions taking the session's working directory. `bash` runs `bash -c` with stdin `/dev/null`, merges stdout+stderr, streams output, caps at 100 KB / 2000 lines, reports `exit=<n>`, and kills the process tree (SIGTERM, SIGKILL after 2 s) on timeout or cancel.
 - Step 6: `AgentRuntime.runAgent` rebuilds the request from the log on every round trip, streams, logs the assistant message, runs every tool call whatever the stop reason, and loops. 50 round trips per agent loop, then `loop_cap`.
 - Step 7: per-agent provider/model, one shared client per provider kind (`Providers`). `delegate` re-enters `runAgent` for the sub-agent in-process, so the coroutine stack is the agent stack; `delegate_start` / `delegate_end` carry the caller's `call_id`, and the span is closed in a `finally` even on cancel or sub-agent failure. Self-delegation and `coder` as a target are error results.
-- Step 8: the safe buffer (`History.kt`) keeps the agent's newest entries within 30% of `TINYAGENT_CONTEXT_WINDOW` (`ceil(utf8 bytes / 4)` per JSONL line, stops at the first entry that doesn't fit), then applies repair rules 0–4; a `# History` manifest after the system prompt names the dropped range. `read_history` renders `[index] ts type meta: <200-char preview>` lines or one raw entry. `task_*` keep one `tasks-<uuid>.json` per session (`Tasks.kt`, kotlinx.serialization data classes); `{{task}}` renders it as a markdown checklist.
+- Step 8: the safe buffer (`History.kt`) keeps the agent's newest entries within 30% of `TINYAGENT_CONTEXT_WINDOW` (`ceil(utf8 bytes / 4)` per JSONL line, stops at the first entry that doesn't fit), then applies repair rules 0–4 (only entries that reach the request count against the budget); a one-line `History: …` manifest after the system prompt names the dropped range. `read_history` renders `[index] ts type agent/role: <200-char preview>` lines or one raw entry. `task_*` keep one `tasks-<uuid>.json` per session (`Tasks.kt`, kotlinx.serialization data classes); `{{task}}` renders it as a markdown checklist.
 
 ## Env
 
@@ -66,6 +66,7 @@ All read from the environment (`just` loads the repo-root `.env`). An empty valu
 | `ANTHROPIC_BASE_URL`                                | `https://api.anthropic.com` | One trailing `/` is stripped.                                                                 |
 | `OPENAI_REASONING_EFFORT`                           | `none`                      | Set to empty to omit the field (non-OpenAI servers).                                          |
 | `TINYAGENT_CONTEXT_WINDOW`                          | `1000000`                   | Status-line budget; the safe buffer is 30% of it. Non-numeric exits 2.                        |
+| `TINYAGENT_IDLE_TIMEOUT`                            | `120`                       | Seconds with no bytes from the provider before the turn ends with `error: no data from …`.    |
 | `NO_COLOR`                                          | unset                       | Any non-empty value disables color.                                                           |
 | `TINYAGENT_DEBUG_REQUEST`                           | unset                       | Debug aid: print every request body (never headers) to stderr as `[request] <url> <json>`.    |
 
@@ -82,9 +83,9 @@ All read from the environment (`just` loads the repo-root `.env`). An empty valu
 
 Interpretations where the spec is open:
 
-- `read_history.offset` is an entry index (the manifest's numbering), not a count of skipped matches; `limit` caps the matches returned (1–200).
-- A replaced task list moves to `sessions/<ulid>/archive/` (the spec says `tasks/archive/` without a base).
-- A failing `bash` command shows `→ exit=<n> · <k> lines` rather than the generic `→ error: …`, which would print the first line of output and hide the exit code.
+- `read_history.limit` is clamped to 1–200 (default 20).
+- The stream idle timeout is Ktor's `HttpTimeout.socketTimeoutMillis` (no bytes between packets), so it also covers the wait for response headers. CIO surfaces it as a `ClosedByteChannelException` wrapping `SocketTimeoutException`; the provider maps any exception with that cause to `error: no data from <provider> for <n>s`.
+- A delegated sub-agent that stops on `loop_cap` or `max_tokens` prints `  ∘ delegate → error: <agent> stopped: <reason>` (its result is `is_error: true`).
 
 ## Known traps
 

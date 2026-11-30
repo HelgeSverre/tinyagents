@@ -321,24 +321,35 @@
            (list)
            msgs)))
 
+(defn from-first-user-turn (kept)
+  (cond ((empty? kept) kept)
+        ((user-text-entry? (get (first kept) :e)) kept)
+        (else (from-first-user-turn (rest kept)))))
+
 (defn build-conversation (agent)
-  ;; → {:msgs <neutral messages> :cutoff <first jsonl index in the buffer> :total N}
+  ;; → {:msgs <neutral messages> :cutoff <first jsonl index in the buffer>
+  ;;    :dropped <true when the budget left some of this agent's entries out> :total N}
+  ;; The budget counts only this agent's own entries (`select-entries`).
   (let* ((entries (read-session-entries))
          (selected (select-entries entries agent))
          (kept0 (safe-buffer selected (int (* SAFE-BUFFER-RATIO (context-window)))))
-         (kept (if (any? (fn (x) (user-text-entry? (get x :e))) kept0) kept0 (from-last-user-turn selected)))
+         ;; The newest user turn is always kept, even over budget.
+         (kept1 (if (any? (fn (x) (user-text-entry? (get x :e))) kept0) kept0 (from-last-user-turn selected)))
+         (dropped (< (length kept1) (length selected)))
+         ;; A cut buffer starts at a user turn (rule 0), so the manifest's
+         ;; cutoff is the first entry actually sent.
+         (kept (if dropped (from-first-user-turn kept1) kept1))
          (msgs (reverse (get (flush-results (foldl (fn (st x) (rebuild-step st (get x :e))) REBUILD-INITIAL kept))
                              :msgs))))
     {:msgs (merge-same-role (drop-to-user-turn msgs))
      :cutoff (if (empty? kept) (length entries) (get (first kept) :i))
+     :dropped dropped
      :total (length entries)}))
 
 (defn history-manifest (conv)
-  (let ((cutoff (get conv :cutoff)) (total (get conv :total)))
-    (str "# History manifest\n"
-         "The session log has " total " entries (indices 0.." (- total 1) "). "
-         (if (> cutoff 0)
-             (str "Entries 0.." (- cutoff 1) " are not in your context (older turns, the session start, other agents' work). ")
-             "")
-         "Call read_history to fetch any of them: offset/limit page through rendered summaries "
-         "(filter with types, role, query); expand_index returns one entry in full.")))
+  ;; One line. Only invite read_history when the budget dropped something.
+  (let ((cutoff (get conv :cutoff)) (last-i (- (get conv :total) 1)))
+    (if (and (get conv :dropped) (> cutoff 0))
+        (str "History: entries 0.." (- cutoff 1) " are not in context; call read_history to fetch them. "
+             "Entries " cutoff ".." last-i " follow.")
+        (str "History: entries 0.." last-i " are all in context."))))
