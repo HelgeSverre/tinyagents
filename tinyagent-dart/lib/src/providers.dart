@@ -150,6 +150,9 @@ sealed class Provider {
   final Map<String, String> env;
 
   String get keyVar;
+
+  /// `openai` / `anthropic`, as in `error: no data from <provider> for <n>s`.
+  String get name;
   Uri get endpoint;
   void setHeaders(HttpHeaders headers, String key);
   Map<String, dynamic> body(ProviderRequest request, {required bool stream});
@@ -162,6 +165,18 @@ sealed class Provider {
     }
     return key;
   }
+
+  /// Connect timeout for both wire formats (SPECIFICATION.md → Timeouts).
+  static const connectTimeout = Duration(seconds: 30);
+
+  /// Stream idle timeout: 120 s with no bytes, `TINYAGENT_IDLE_TIMEOUT`
+  /// (seconds) overrides.
+  Duration get idleTimeout {
+    final seconds = int.tryParse((env['TINYAGENT_IDLE_TIMEOUT'] ?? '').trim());
+    return Duration(seconds: seconds != null && seconds > 0 ? seconds : 120);
+  }
+
+  HttpClient _client() => HttpClient()..connectionTimeout = connectTimeout;
 
   Future<HttpClientResponse> _post(
     HttpClient client,
@@ -182,7 +197,7 @@ sealed class Provider {
   /// One non-streaming request; returns the raw response JSON.
   Future<Map<String, dynamic>> callOnce(ProviderRequest request) async {
     final key = apiKey();
-    final client = HttpClient();
+    final client = _client();
     try {
       final response = await _post(client, key, body(request, stream: false));
       final raw = await utf8.decoder.bind(response).join();
@@ -201,10 +216,12 @@ sealed class Provider {
       _stream(apiKey(), request, token);
 
   Stream<Delta> _stream(String key, ProviderRequest request, CancelToken token) async* {
-    final client = HttpClient();
+    final client = _client();
     final unregister = token.onCancel(() => client.close(force: true));
+    final idle = idleTimeout;
     try {
-      final response = await _post(client, key, body(request, stream: true), sse: true);
+      // No bytes for [idle] — waiting for the headers or mid-stream — aborts.
+      final response = await _post(client, key, body(request, stream: true), sse: true).timeout(idle);
       if (response.statusCode != 200) {
         final raw = await utf8.decoder.bind(response).join();
         yield ErrorDelta('http ${response.statusCode}: ${errorMessage(raw)}');
@@ -213,8 +230,10 @@ sealed class Provider {
       }
       final decode = decoder();
       final frame = StringBuffer();
+      // Without onTimeout, a gap of [idle] surfaces as a TimeoutException.
+      final bytes = response.timeout(idle);
       await for (final rawLine
-          in response.transform(utf8.decoder).transform(const LineSplitter())) {
+          in bytes.transform(utf8.decoder).transform(const LineSplitter())) {
         if (token.cancelled) {
           yield const Stop('cancelled');
           return;
@@ -246,6 +265,14 @@ sealed class Provider {
         }
       }
       yield* Stream.fromIterable(decode.end());
+    } on TimeoutException {
+      if (token.cancelled) {
+        yield const Stop('cancelled');
+        return;
+      }
+      client.close(force: true);
+      yield ErrorDelta('no data from $name for ${idle.inSeconds}s');
+      yield const Stop('error');
     } catch (error) {
       if (token.cancelled) {
         yield const Stop('cancelled');
@@ -283,6 +310,9 @@ final class OpenAIProvider extends Provider {
 
   @override
   String get keyVar => 'OPENAI_API_KEY';
+
+  @override
+  String get name => 'openai';
 
   String get baseUrl => _stripSlash(_envOr(env, 'OPENAI_BASE_URL', 'https://api.openai.com/v1'));
 
@@ -460,6 +490,9 @@ final class AnthropicProvider extends Provider {
 
   @override
   String get keyVar => 'ANTHROPIC_API_KEY';
+
+  @override
+  String get name => 'anthropic';
 
   String get baseUrl => _stripSlash(_envOr(env, 'ANTHROPIC_BASE_URL', 'https://api.anthropic.com'));
 

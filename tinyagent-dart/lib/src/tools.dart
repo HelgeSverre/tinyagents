@@ -160,83 +160,73 @@ void saveActiveTasks(String tasksDir, Map<String, dynamic> doc) {
   File(path).writeAsStringSync('${prettyJson(doc)}\n', flush: true);
 }
 
+/// `task_list` markdown: `- [x] t1 text`, `- [ ]` pending, `- [~]`
+/// in_progress, `- [-]` skipped; `no active task list` when there is none.
 String renderActiveTasks(String tasksDir) {
   final doc = loadActiveTasks(tasksDir);
   if (doc == null) {
-    return 'none';
+    return 'no active task list';
   }
   final buffer = StringBuffer('# ${stringValue(doc['title'])}\n');
   for (final itemRaw in asList(doc['items'])) {
     final item = asMap(itemRaw);
     final mark = switch (stringValue(item['status'])) {
       'done' => '[x]',
-      'in_progress' => '[>]',
+      'in_progress' => '[~]',
       'skipped' => '[-]',
       _ => '[ ]',
     };
-    buffer.writeln('$mark ${stringValue(item['text'])}');
+    buffer.writeln('- $mark ${stringValue(item['id'])} ${stringValue(item['text'])}');
   }
   return buffer.toString().trimRight();
 }
 
-String previewEntry(Map<String, dynamic> entry) {
-  switch (stringValue(entry['type'])) {
-    case 'message':
-      final pieces = <String>[];
-      for (final blockRaw in asList(entry['content'])) {
-        final block = asMap(blockRaw);
-        if (stringValue(block['type']) == 'text') {
-          pieces.add(stringValue(block['text']));
-        }
-      }
-      var text = pieces.join(' ').trim();
-      if (text.length > 200) {
-        text = '${text.substring(0, 200)}…';
-      }
-      return '${stringValue(entry['role'])}(${stringValue(entry['agent'])}): $text';
-    case 'tool_use':
-      final input = jsonEncode(entry['input']);
-      final preview = input.length > 100 ? '${input.substring(0, 100)}…' : input;
-      return 'tool_use ${stringValue(entry['name'])}($preview)';
-    case 'tool_result':
-      final content = stringValue(entry['content']);
-      return content.length > 200
-          ? 'tool_result: ${content.substring(0, 200)}…'
-          : 'tool_result: $content';
-    case 'delegate_start':
-      return 'delegate ${stringValue(entry['from'])}->${stringValue(entry['to'])}: ${stringValue(entry['brief'])}';
-    case 'delegate_end':
-      final summary = stringValue(entry['summary']);
-      return summary.length > 200
-          ? 'delegate_end: ${summary.substring(0, 200)}…'
-          : 'delegate_end: $summary';
-    case 'session_start':
-      return 'session_start agent=${stringValue(entry['agent'])} model=${stringValue(entry['model'])}';
-    default:
-      return stringValue(entry['type']);
-  }
+String _oneLine(String text, int max) {
+  final line = text.replaceAll(RegExp(r'\s*\r?\n\s*'), ' ').trim();
+  return line.length > max ? '${line.substring(0, max)}…' : line;
+}
+
+/// One `read_history` line:
+/// `[<index>] <ts> <type> <agent/role/name>: <preview, 200 chars>`.
+String renderHistoryEntry(int index, Map<String, dynamic> entry) {
+  final type = stringValue(entry['type']);
+  final who = [
+    for (final key in ['agent', 'role', 'name'])
+      if (stringValue(entry[key]) case final value when value.isNotEmpty) value,
+  ].join('/');
+  final preview = switch (type) {
+    'message' => [
+        for (final block in asList(entry['content']).map(asMap))
+          switch (stringValue(block['type'])) {
+            'text' => stringValue(block['text']),
+            'tool_use' => '${stringValue(block['name'])}(${jsonEncode(block['input'])})',
+            _ => '',
+          },
+      ].where((piece) => piece.isNotEmpty).join(' '),
+    'tool_use' => jsonEncode(entry['input']),
+    'tool_result' => stringValue(entry['content']),
+    'delegate_start' => '${stringValue(entry['from'])} → ${stringValue(entry['to'])}: ${stringValue(entry['brief'])}',
+    'delegate_end' => stringValue(entry['summary']),
+    'session_start' => 'model=${stringValue(entry['model'])} cwd=${stringValue(entry['cwd'])}',
+    _ => '',
+  };
+  return '[$index] ${stringValue(entry['ts'])} $type $who: ${_oneLine(preview, 200)}';
 }
 
 bool _matchesHistoryEntry(
-  Map<String, dynamic> entry, {
+  Map<String, dynamic> entry,
+  String rendered, {
   required List<String> types,
   required String role,
   required String query,
 }) {
-  final type = stringValue(entry['type']);
-  if (types.isNotEmpty && !types.contains(type)) {
+  if (types.isNotEmpty && !types.contains(stringValue(entry['type']))) {
     return false;
   }
   if (role.isNotEmpty && stringValue(entry['role']) != role) {
     return false;
   }
-  if (query.isNotEmpty) {
-    final haystack = jsonEncode(entry).toLowerCase();
-    if (!haystack.contains(query.toLowerCase())) {
-      return false;
-    }
-  }
-  return true;
+  return query.isEmpty || rendered.toLowerCase().contains(query.toLowerCase());
 }
 
 ToolRegistry makeRegistry() {
@@ -451,11 +441,13 @@ ToolRegistry makeRegistry() {
       if (error.isNotEmpty) {
         return ToolResult(content: error, isError: true);
       }
+      // The prior file moves, unchanged, to sessions/<ulid>/archive/.
       final prior = currentTaskFile(context.tasksDir);
       if (prior.isNotEmpty && File(prior).existsSync()) {
-        File(prior).renameSync(prior.replaceFirst('.json', '.archive.json'));
+        final archive = Directory('${context.tasksDir}/archive')..createSync(recursive: true);
+        File(prior).renameSync('${archive.path}/${prior.split('/').last}');
       }
-      final taskId = newUlid();
+      final taskId = newUuid();
       final name = 'tasks-$taskId.json';
       final doc = <String, dynamic>{
         'id': taskId,
@@ -559,11 +551,11 @@ ToolRegistry makeRegistry() {
       },
     ),
     (input, context) async {
-      final doc = loadActiveTasks(context.tasksDir);
-      if (doc == null) {
-        return const ToolResult(content: '(no active task list)');
+      final path = currentTaskFile(context.tasksDir);
+      if (path.isEmpty || !File(path).existsSync()) {
+        return const ToolResult(content: 'null');
       }
-      return ToolResult(content: jsonEncode(doc));
+      return ToolResult(content: File(path).readAsStringSync().trimRight());
     },
   );
 
@@ -585,31 +577,27 @@ ToolRegistry makeRegistry() {
     ),
     (input, context) async {
       final entries = loadEntries(context.sessionPath);
-      if (input.containsKey('expand_index')) {
+      if (input['expand_index'] != null) {
         final index = intValue(input['expand_index']);
         if (index < 0 || index >= entries.length) {
           return ToolResult(content: 'index out of range: $index', isError: true);
         }
-        return ToolResult(content: prettyJson(entries[index]));
+        return ToolResult(content: jsonEncode(entries[index]));
       }
-      final offset = intValue(input['offset']);
+      // offset is the entry index the scan starts at; filters apply from
+      // there and limit caps the entries returned.
+      final offset = intValue(input['offset']).clamp(0, entries.length);
       final limit = intValue(input['limit'], 20);
       final types = [for (final type in asList(input['types'])) stringValue(type)];
       final role = stringValue(input['role']);
       final query = stringValue(input['query']);
       final buffer = StringBuffer();
       var shown = 0;
-      for (var index = 0; index < entries.length; index++) {
-        final entry = entries[index];
-        if (!_matchesHistoryEntry(entry, types: types, role: role, query: query)) {
-          continue;
-        }
-        if (shown >= offset && shown < offset + limit) {
-          buffer.writeln('[$index] ${previewEntry(entry)}');
-        }
-        shown += 1;
-        if (shown >= offset + limit) {
-          break;
+      for (var index = offset; index < entries.length && shown < limit; index++) {
+        final rendered = renderHistoryEntry(index, entries[index]);
+        if (_matchesHistoryEntry(entries[index], rendered, types: types, role: role, query: query)) {
+          buffer.writeln(rendered);
+          shown += 1;
         }
       }
       if (buffer.isEmpty) {
@@ -744,10 +732,11 @@ Future<ToolResult> runBash(String command, Duration timeout, ToolExecutionContex
   if (killedBy == 'cancelled') return ToolResult.cancelled;
   final truncated = truncateOutput(output.toString());
   final body = truncated.body;
+  // A non-zero exit is not an error; only timeout/cancel/spawn failure are.
   final status = killedBy ?? 'exit=$exitCode';
   return ToolResult(
-    content: '$body${body.isEmpty || body.endsWith('\n') ? '' : '\n'}[$status]',
-    isError: killedBy != null || exitCode != 0,
+    content: '$body${body.isEmpty || body.endsWith('\n') ? '' : '\n'}$status',
+    isError: killedBy != null,
     truncated: truncated.truncated,
     originalBytes: truncated.originalBytes,
   );

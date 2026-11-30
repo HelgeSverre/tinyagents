@@ -7,15 +7,22 @@ import 'term.dart';
 /// functions of a tool call and its result, shared by the live loop and the
 /// `--resume` replay.
 
-/// One line, newlines as spaces, cut to [max] chars with `…`.
+/// One line, newlines as spaces; longer than [max] → first `max - 1` chars
+/// + `…`, so the total is [max].
 String clip(String text, int max) {
   final line = text.replaceAll(RegExp(r'\r?\n'), ' ');
-  return line.length > max ? '${line.substring(0, max)}…' : line;
+  return line.length > max ? '${line.substring(0, max - 1)}…' : line;
+}
+
+/// The delegate brief: its first 60 chars (newlines as spaces).
+String _brief(String text) {
+  final line = text.replaceAll(RegExp(r'\r?\n'), ' ');
+  return line.length > 60 ? '${line.substring(0, 60)}…' : line;
 }
 
 /// `  ⊙ <tool>(<arg summary>)`, or `  ∘ delegate(<agent>, "<brief>")`.
 String toolCallLine(String tool, Map<String, dynamic> input) => tool == 'delegate'
-    ? '  ${dim('∘')} delegate(${stringValue(input['agent'])}, "${clip(stringValue(input['brief']), 60)}")'
+    ? '  ${dim('∘')} delegate(${stringValue(input['agent'])}, "${_brief(stringValue(input['brief']))}")'
     : '  ${dim('⊙')} ${yellow(tool)}${dim('(${argSummary(tool, input)})')}';
 
 String argSummary(String tool, Map<String, dynamic> input) => clip(
@@ -46,7 +53,8 @@ String toolResultLine(String tool, ToolResult result) {
 String resultSummary(String tool, ToolResult result) {
   if (result.content == ToolResult.cancelledContent) return 'cancelled';
   final lines = const LineSplitter().convert(result.content);
-  // bash ends its content with `[exit=N]` or `[killed after Ns timeout]`.
+  // bash ends its content with `exit=N` or `killed after Ns timeout`
+  // (bracketed in logs written before 2026-11-30).
   if (tool == 'bash' && lines.isNotEmpty) {
     if (_bashStatus.firstMatch(lines.last) case final match?) {
       return switch (match[1]!) {
@@ -72,7 +80,7 @@ String resultSummary(String tool, ToolResult result) {
   };
 }
 
-final _bashStatus = RegExp(r'^\[(exit=-?\d+|killed after \d+s timeout)\]$');
+final _bashStatus = RegExp(r'^\[?(exit=-?\d+|killed after \d+s timeout)\]?$');
 
 int _bytesWritten(String content) {
   try {

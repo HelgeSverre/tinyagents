@@ -45,18 +45,20 @@ int entryTokens(Map<String, dynamic> entry) => (utf8.encode(jsonEncode(entry)).l
   }
 
   // Safe buffer: newest first while the total fits; stop at the first entry
-  // that doesn't (the newest one is always kept).
+  // that doesn't (the newest one is always kept). Only entries that go into
+  // this agent's request count: standalone tool_use entries are never sent.
   final budget = budgetTokens ?? (safeBufferRatio * contextWindow).floor();
   var used = 0;
   var start = scoped.length;
   while (start > 0) {
-    final cost = entryTokens(scoped[start - 1].$2);
+    final entry = scoped[start - 1].$2;
+    final cost = entry['type'] == 'tool_use' ? 0 : entryTokens(entry);
     if (used + cost > budget && start < scoped.length) break;
     used += cost;
     start -= 1;
   }
   // Rule 0: open at a user turn. When the buffer holds none, fall back to the
-  // latest user message rather than send no question at all.
+  // latest user message (kept even over budget: an empty request is a 400).
   bool isUser(_Indexed item) => item.$2['type'] == 'message' && item.$2['role'] == 'user';
   final firstUser = scoped.indexWhere(isUser, start);
   start = firstUser >= 0 ? firstUser : scoped.lastIndexWhere(isUser).clamp(0, scoped.length);
@@ -127,11 +129,12 @@ int entryTokens(Map<String, dynamic> entry) => (utf8.encode(jsonEncode(entry)).l
   );
 }
 
-String historyManifest(int dropped) => dropped == 0
-    ? ''
-    : '# History manifest\n'
-        'Entries [0..${dropped - 1}] of the session log are outside the safe buffer.\n'
-        'Call `read_history` with {offset, limit, types?, role?, query?} or {expand_index} to fetch them.\n';
+/// The one-line manifest. [last] is the log's last entry index, [dropped]
+/// the index where the safe buffer starts (0 when nothing was dropped).
+String historyManifest(int dropped, int last) => dropped == 0
+    ? 'History: entries 0..$last are all in context.'
+    : 'History: entries 0..${dropped - 1} are not in context; call read_history to fetch them. '
+        'Entries $dropped..$last follow.';
 
 String renderToolsMarkdown(ToolRegistry registry, List<String> names) => [
       for (final name in names)
@@ -143,19 +146,20 @@ String renderSystemPrompt(ToolRegistry registry, AgentSpec spec, String pwd, Str
         renderToolsMarkdown(registry, spec.toolNames));
 
 ProviderRequest buildRequest(ToolRegistry registry, AgentSpec spec, SessionLog session) {
-  final rebuilt = buildMessages(loadEntries(session.path), spec.kind);
+  final entries = loadEntries(session.path);
+  final rebuilt = buildMessages(entries, spec.kind);
   final prompt = renderSystemPrompt(
       registry, spec, session.pwd, session.gitBranch, renderActiveTasks(session.tasksDir));
-  final manifest = historyManifest(rebuilt.dropped);
+  final manifest = historyManifest(rebuilt.dropped, entries.length - 1);
   return ProviderRequest(
     model: spec.model,
-    systemPrompt: manifest.isEmpty ? prompt : '$prompt\n\n$manifest',
+    systemPrompt: '$prompt\n\n$manifest',
     messages: rebuilt.messages,
     tools: registry.toolsJson(spec.toolNames),
   );
 }
 
-typedef StreamOutcome = ({List<ContentBlock> blocks, String stopReason, Usage usage});
+typedef StreamOutcome = ({List<ContentBlock> blocks, String stopReason, Usage usage, String? error});
 
 Future<StreamOutcome> runStreamLoop(Stream<Delta> stream, AgentKind agent, void Function(String) emit) async {
   final blocks = <ContentBlock>[];
@@ -165,6 +169,7 @@ Future<StreamOutcome> runStreamLoop(Stream<Delta> stream, AgentKind agent, void 
   final text = StringBuffer();
   final usage = Usage();
   var stopReason = 'end_turn';
+  String? error;
   int max(int a, int b) => a > b ? a : b;
   void flushText() {
     if (text.isNotEmpty) {
@@ -197,6 +202,7 @@ Future<StreamOutcome> runStreamLoop(Stream<Delta> stream, AgentKind agent, void 
           ..cacheRead = max(u.cacheRead, usage.cacheRead);
       case ErrorDelta(:final message):
         flushText();
+        error = message.trim();
         emit('${red('error: ${message.trim()}')}\n');
       case Stop(:final reason):
         stopReason = reason;
@@ -216,7 +222,7 @@ Future<StreamOutcome> runStreamLoop(Stream<Delta> stream, AgentKind agent, void 
     }
     blocks[index] = ToolUseBlock(callId, toolNames[callId] ?? '', input);
   }
-  return (blocks: blocks, stopReason: stopReason, usage: usage);
+  return (blocks: blocks, stopReason: stopReason, usage: usage, error: error);
 }
 
 String extractText(List<ContentBlock> blocks) => [
@@ -225,8 +231,9 @@ String extractText(List<ContentBlock> blocks) => [
     ].join();
 
 /// How a turn ended: the agent's final text plus the last stop reason
-/// (`end_turn`, `error`, `cancelled`, `max_tokens`, `loop_cap`, ...).
-typedef TurnResult = ({String text, String stopReason});
+/// (`end_turn`, `error`, `cancelled`, `max_tokens`, `loop_cap`, ...) and, for
+/// `error` / `loop_cap`, the message printed after `error: `.
+typedef TurnResult = ({String text, String stopReason, String? error});
 
 /// One agent loop for [agent]: stream, run every tool call, loop until the
 /// model stops calling tools, the token is cancelled, or [loopCap] is hit.
@@ -242,14 +249,15 @@ Future<TurnResult> runTurn(
   final spec = agentSpec(agent);
   TurnResult cancelled(String text) {
     if (depth == 0) emit('${dim('[cancelled]')}\n');
-    return (text: text, stopReason: 'cancelled');
+    return (text: text, stopReason: 'cancelled', error: null);
   }
 
   var finalText = '';
   for (var round = 1;; round++) {
     if (round > loopCap) {
-      emit('${red('error: ${agentName(agent)} hit the loop cap ($loopCap model round-trips)')}\n');
-      return (text: finalText, stopReason: 'loop_cap');
+      const message = 'stopped after $loopCap model round-trips';
+      emit('${red('error: $message')}\n');
+      return (text: finalText, stopReason: 'loop_cap', error: message);
     }
     final outcome = await runStreamLoop(
       spec.provider.stream(buildRequest(registry, spec, session), cancelToken),
@@ -269,7 +277,7 @@ Future<TurnResult> runTurn(
     }
     if (outcome.stopReason == 'error' || outcome.blocks.isEmpty) {
       // Never log an empty assistant message: it poisons every later request.
-      return (text: finalText, stopReason: outcome.stopReason == 'error' ? 'error' : outcome.stopReason);
+      return (text: finalText, stopReason: outcome.stopReason, error: outcome.error);
     }
     session.appendMessage('assistant', agent, outcome.blocks,
         usage: outcome.usage, stopReason: outcome.stopReason);
@@ -277,7 +285,7 @@ Future<TurnResult> runTurn(
     final calls = outcome.blocks.whereType<ToolUseBlock>().toList();
     // Tools run whenever the turn has calls, whatever the stop_reason says.
     if (calls.isEmpty) {
-      return (text: finalText, stopReason: outcome.stopReason);
+      return (text: finalText, stopReason: outcome.stopReason, error: null);
     }
     // Sequential, in model order; entries interleave tool_use, tool_result.
     for (final call in calls) {
@@ -289,6 +297,7 @@ Future<TurnResult> runTurn(
       emit('${toolCallLine(call.name, call.input)}\n');
       final output = IndentedOutput(emit);
       String? delegateSummary;
+      TurnResult? delegateEnd;
       var result = await registry.dispatch(
         call.name,
         call.input,
@@ -306,9 +315,10 @@ Future<TurnResult> runTurn(
             session.appendMessage('user', target, [TextBlock(brief)]);
             final sub = await runTurn(registry, session, target,
                 emit: emit, cancelToken: cancelToken, depth: depth + 1);
+            delegateEnd = sub;
             final summary = switch (sub) {
-              (text: final text, stopReason: 'end_turn') => text,
-              (text: final text, :final stopReason) =>
+              (text: final text, stopReason: 'end_turn', error: _) => text,
+              (text: final text, :final stopReason, error: _) =>
                 '[${agentName(target)} stopped: $stopReason]${text.isEmpty ? '' : '\n$text'}',
             };
             session.appendDelegateEnd(agent, target, call.callId, summary);
@@ -319,8 +329,11 @@ Future<TurnResult> runTurn(
       output.finish();
       if (cancelToken.cancelled) result = ToolResult.cancelled;
       session.appendToolResult(agent, call.callId, result);
-      emit(switch (delegateSummary) {
-        final summary? when !cancelToken.cancelled => '  ${dim('∘')} delegate → ${summary.length} chars\n',
+      emit(switch ((delegateSummary, delegateEnd)) {
+        (_, _) when cancelToken.cancelled && delegateEnd != null => '  ${dim('∘')} delegate → cancelled\n',
+        (_, (stopReason: 'cancelled', text: _, error: _)?) => '  ${dim('∘')} delegate → cancelled\n',
+        (_, (stopReason: _, text: _, :final error?)?) => '  ${dim('∘')} ${red('delegate → error: $error')}\n',
+        (final summary?, _) when !cancelToken.cancelled => '  ${dim('∘')} delegate → ${summary.length} chars\n',
         _ => '${toolResultLine(call.name, result)}\n',
       });
     }

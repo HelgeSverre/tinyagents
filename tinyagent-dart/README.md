@@ -71,6 +71,7 @@ Two wire formats, `openai` (Chat Completions, default) and `anthropic` (Messages
 | `ANTHROPIC_BASE_URL`                         | `https://api.anthropic.com` |
 | `OPENAI_REASONING_EFFORT`                    | `none`; set empty to omit the field |
 | `TINYAGENT_CONTEXT_WINDOW`                   | `1000000`                   |
+| `TINYAGENT_IDLE_TIMEOUT`                     | `120` (seconds with no stream bytes before the request is aborted) |
 
 Provider defaults: `openai` runs `gpt-6-luna` for all three agents; `anthropic` runs `claude-haiku-5-5` for explorer and `claude-opus-5-5` for planner and coder. `just` recipes load the repo-root `.env`.
 
@@ -96,3 +97,6 @@ prompts/*.md           shared prompt sources
 - Repair rule 5 (merge consecutive same-role messages, results first) runs for both providers, not only Anthropic; the OpenAI converter then splits the merged message back into `tool` messages followed by user text, so the wire result is the same.
 - No startup warning when SIGINT is inherited as ignored: dart:io cannot query a signal's disposition.
 - Esc-to-cancel is not implemented (needs raw mode; optional in the spec).
+- The idle timeout also covers the wait for response headers, not only the gap between body bytes: both are "no bytes received".
+- `task_list` output starts with a `# <title>` line before the `- [ ] t1 text` items; the same text is the system prompt's task snapshot.
+- `bash` logs written before 2026-11-30 end in `[exit=N]`; the transcript replay still reads that form.
