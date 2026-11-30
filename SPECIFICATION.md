@@ -60,7 +60,7 @@ Seven tools, MCP-shaped by convention (JSON Schema input, structured output), bu
 
 | Tool           | Inputs                                                                                                | Notes                                                                                          |
 | -------------- | ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `bash`         | `command: string, timeout_s?: int = 120`                                                              | Streams stdout+stderr. Truncate at 100KB / 2000 lines. Kill process tree on timeout.           |
+| `bash`         | `command: string, timeout_s?: int = 120`                                                              | Streams stdout+stderr. Truncate at 100KB / 2000 lines. Kill the process group on timeout — see [Platform notes](#platform-notes). |
 | `grep`         | `pattern: string, path?: string, glob?: string, case_insensitive?: bool`                              | Shell out to `rg`; respect `.gitignore`. Fall back to `grep -R` if `rg` missing.               |
 | `read`         | `path: string, offset?: int (lines), limit?: int (lines, default 2000)`                               | Binary files rejected with a clear error.                                                      |
 | `write`        | `path: string, content: string`                                                                       | Creates parent dirs. Overwrites freely. Returns `{bytes_written}`.                             |
@@ -91,11 +91,29 @@ Append-only. One entry per line. Every entry carries `type`, `id`, `ts`.
 {"type":"session_start","id":"...","ts":"...","cwd":"...","agent":"coder","model":"<coder-model>"}
 {"type":"message","id":"...","ts":"...","role":"user","agent":"coder","content":[{"type":"text","text":"..."}]}
 {"type":"message","id":"...","ts":"...","role":"assistant","agent":"coder","content":[...],"usage":{"in":1200,"out":340,"cache_read":5400},"stop_reason":"tool_use"}
-{"type":"tool_use","id":"...","ts":"...","call_id":"toolu_...","name":"bash","input":{"command":"…"}}
-{"type":"tool_result","id":"...","ts":"...","call_id":"toolu_...","is_error":false,"content":"...","truncated":false,"original_bytes":4821}
-{"type":"delegate_start","id":"...","ts":"...","from":"coder","to":"explorer","brief":"map auth surface"}
-{"type":"delegate_end","id":"...","ts":"...","parent_call_id":"...","summary":"..."}
+{"type":"tool_use","id":"...","ts":"...","agent":"coder","call_id":"toolu_...","name":"bash","input":{"command":"…"}}
+{"type":"tool_result","id":"...","ts":"...","agent":"coder","call_id":"toolu_...","is_error":false,"content":"...","truncated":false,"original_bytes":4821}
+{"type":"delegate_start","id":"...","ts":"...","from":"coder","to":"explorer","parent_call_id":"call_...","brief":"map auth surface"}
+{"type":"delegate_end","id":"...","ts":"...","from":"coder","to":"explorer","parent_call_id":"call_...","summary":"..."}
 ```
+
+- `agent` is **required** on `message`, `tool_use` and `tool_result`: it is the agent whose loop produced the entry. Per-agent request building filters on it.
+- `parent_call_id` on both delegate entries is the `call_id` of the caller's `delegate` tool call — never empty.
+- `tool_result.content` is stored in full (after the `bash` 100 KB / 2000-line truncation). The log is what later requests are rebuilt from; truncating it further corrupts history.
+- Entries are written in order: assistant `message` (with its `tool_use` blocks in `content`) → one standalone `tool_use` entry per call → the matching `tool_result`. The standalone `tool_use` entries exist for `jq` and `read_history`; the request builder takes tool calls from the assistant message's `content` and **skips** standalone `tool_use` entries, so calls are never sent twice.
+- A provider error never writes an assistant `message`. An empty assistant message in the log makes every later request fail.
+
+### Rebuilding a request from the log
+
+For the active agent, take the entries tagged with that agent, then repair before sending — both providers reject malformed tool history with a 400, and a crashed or cancelled turn leaves it malformed:
+
+1. Drop everything between a `delegate_start` and its `delegate_end` when building the **caller's** request (the sub-agent's entries carry the sub-agent's tag anyway; this guards against untagged legacy entries).
+2. A `tool_use` with no matching `tool_result` gets a synthetic one: `is_error: true`, content `"[tool call interrupted: no result recorded]"`.
+3. A `tool_result` whose `tool_use` is not in the request (dropped by the safe buffer, or orphaned) is removed.
+4. Duplicate `call_id`s: keep the first.
+5. Anthropic only: merge consecutive same-role messages; tool results for one assistant turn go in a single user message, before any text.
+
+Repairs happen in the request only; the log is never rewritten.
 
 ### Session metadata — derived, not stored
 
@@ -104,7 +122,7 @@ There is no sibling `.meta.json` in v1. Everything a session-list UI needs is al
 - static facts (`cwd`, `git_branch`, initial `agent`/`model`) live in the `session_start` line — read the first line.
 - mutable facts (entry count, last agent/model, token totals) are **derived by scanning the file** — `tail -1` for the latest state, a one-pass fold for token sums.
 
-If a future implementation finds the scan too slow for a long session list, a `<ulid>.meta.json` cache is a permitted optimization — but it must be reconstructable from the log alone and is never the source of truth.
+Do not write a `<ulid>.meta.json`. `--resume` must work when only the `.jsonl` exists — `cwd` comes from `session_start`.
 
 ### Tasks — `sessions/<ulid>/tasks-<uuid>.json`
 
@@ -168,8 +186,12 @@ user submit
       · text          → write inline
       · tool_use      → pause stream, execute tool, append tool_result JSONL entry, resume
       · thinking      → render dimmed (optional)
-    → on stop_reason=end_turn:   return control to user
-    → on stop_reason=tool_use:   loop until done
+    → if the turn contains tool calls: execute them all, append results, loop
+      (regardless of stop_reason — some OpenAI-compatible servers report `stop`
+       alongside tool calls; every logged tool_use must get a result)
+    → otherwise: return control to the user
+    → cap: 50 model round-trips per user turn; on hitting it, stop with
+       stop_reason "loop_cap" (an `--prompt` exit 1)
   → if tool was `delegate(agent, brief)`:
        push active_agent onto stack,
        switch to target agent with its own system prompt + toolset,
@@ -180,6 +202,9 @@ user submit
 ### Configuration
 
 All configuration comes from environment variables (see [Providers](#providers)). Each `Justfile` loads the repo-root `.env` (just's `dotenv-load` searches parent directories), so one gitignored `.env` serves every track; `.env.example` lists the variables.
+
+- **An empty variable counts as unset**, everywhere except `OPENAI_REASONING_EFFORT`, where empty means "omit the field".
+- **Exit codes** (all entrypoints): `0` success; `1` runtime failure (provider/transport error, non-`end_turn` ending); `2` usage or configuration error (unknown flag, unknown provider or agent, missing key, no session to resume).
 
 - Optional `~/.tinyagent/config.toml`: default agent, safe-buffer-ratio, provider/model overrides. Environment variables win over the file.
 - Optional per-project `.tinyagent.toml` (future).
@@ -211,8 +236,9 @@ For each agent (`EXPLORER`, `PLANNER`, `CODER`), first match wins:
 | `openai`    | `gpt-6-luna`       | `gpt-6-luna`      | `gpt-6-luna`      |
 | `anthropic` | `claude-haiku-5-5` | `claude-opus-5-5` | `claude-opus-5-5` |
 
-- Read the key only for providers some agent actually resolves to. Missing key → fail fast with an error naming the variable, at the first request (not at startup, so `--help` and `--resume` replay work without keys). Check the keys of every provider any agent resolves to at that point, so a missing explorer key fails the turn up front instead of surfacing mid-turn as a `delegate` error.
-- An unknown provider value is a startup error.
+- Read the key only for providers some agent actually resolves to. Missing key → fail with an error naming the variable (exit 2) **before the first request and before anything is written** — not at startup, so `--help` and `--resume` replay work without keys. Check the keys of every provider any agent resolves to at that point, so a missing explorer key fails the turn up front instead of surfacing mid-turn as a `delegate` error. In `--prompt` mode the check runs before the session file is created; interactively it runs on the first submit, before the user message is appended.
+- An unknown provider value is a startup error (exit 2) naming the variable.
+- Output budget: `max_completion_tokens` / `max_tokens` = `32000` for agent turns. `--debug-prompt` uses `1024` (Anthropic rejects large `max_tokens` on non-streaming requests).
 - `TINYAGENT_CONTEXT_WINDOW` (tokens, default `1000000`) sizes the safe buffer and the status line's budget.
 
 ### `openai` — Chat Completions
@@ -244,11 +270,13 @@ Request body:
   - `choices[0].delta.tool_calls[]` — keyed by `index`. The first chunk for an index carries `id` + `function.name` → `ToolUseStart`; later chunks carry `function.arguments` fragments → `ToolUseDelta`. Concatenate fragments per index; parse once at the end.
   - `choices[0].finish_reason`: `stop` → `end_turn`, `tool_calls` → `tool_use`, `length` → `max_tokens`. Anything else → `end_turn`.
   - The final chunk (empty `choices`) carries `usage`: `prompt_tokens` → `in`, `completion_tokens` → `out`, `prompt_tokens_details.cached_tokens` → `cache_read`.
-  - An HTTP error or a `{"error":{…}}` body: show `error.message`, return to the prompt.
+  - Emit the final `Stop` at `[DONE]` (or end of stream), not at `finish_reason`: the usage chunk arrives **after** `finish_reason`, and stopping early loses it.
+  - An HTTP error or a `{"error":{…}}` body: show `error.message`, return to the prompt. Read the body of non-2xx responses — they are JSON, not SSE.
+- Tool results: Chat Completions has no error flag, so a result with `is_error: true` is sent as `"Error: " + content`.
 
 ### `anthropic` — Messages
 
-Headers `x-api-key`, `anthropic-version: 2023-06-01`. Body: `model`, `max_tokens`, `system`, `messages`, `tools` (`name`, `description`, `input_schema`), `stream: true`. Stream events: `content_block_start` / `content_block_delta` (`text_delta`, `input_json_delta`) / `message_delta` (`stop_reason`, usage) / `message_stop`. Usage: `input_tokens` → `in`, `output_tokens` → `out`, `cache_read_input_tokens` → `cache_read`.
+Headers `x-api-key`, `anthropic-version: 2023-06-01`. Body: `model`, `max_tokens`, `system`, `messages`, `tools` (`name`, `description`, `input_schema`), `stream: true`. Stream events: `message_start` (input usage) / `content_block_start` / `content_block_delta` (`text_delta`, `input_json_delta`) / `message_delta` (`stop_reason`, output usage) / `message_stop`. Emit the final `Stop` at `message_stop`, not `message_delta` — `message_delta` carries the output-token count. Usage: `input_tokens` → `in`, `output_tokens` → `out` (take the `message_delta` value; don't add it to `message_start`'s), `cache_read_input_tokens` → `cache_read`. A request that has `tool_use`/`tool_result` blocks in its history must also send `tools`, even on a path that won't call any.
 
 ### JSONL stays provider-neutral
 
@@ -256,11 +284,15 @@ The session log always stores Anthropic-shaped content blocks (`text`, `tool_use
 
 ### `--debug-prompt`
 
-`tinyagent --debug-prompt "<text>"` sends one non-streaming request to the **coder's** resolved provider/model (with tools) and prints the raw response JSON to stderr. Exit 0 on success, 1 on transport/HTTP error, 2 on missing key.
+`tinyagent --debug-prompt "<text>"` sends one non-streaming request to the **coder's** resolved provider/model — the coder's rendered system prompt, the user text, and the coder's tool schemas — and prints the raw response JSON to stderr. Writes no session file. Exit 0 on success, 1 on transport/HTTP error, 2 on missing key.
 
 ### `--prompt` (headless turn)
 
 `tinyagent --prompt "<text>" [--agent <kind>]` runs exactly one user turn through the full agent loop — streaming, tools, `delegate`, `read_history` — with output on stdout, writes the session JSONL as usual, prints the session file path to stderr as `session: <path>`, and exits. Exit 0 when the turn ends with `end_turn`; 1 for any other ending (provider/transport error, `max_tokens`, a tool-loop cap); 2 on missing key. No prompt line, no status line, no terminal mode changes. This is the smoke-test entrypoint; it must work with stdin not a TTY.
+
+`--resume <id|last> --prompt "<text>"` appends the turn to that session instead of creating one — the headless way to continue a session, including on a different provider.
+
+Other flags (`--tool-test`, `--stream-prompt`, …) are allowed as per-track debugging aids; document them in the track README. They are not part of the contract.
 
 ---
 
@@ -331,7 +363,40 @@ Required:
 - **Streaming**: write assistant tokens and tool output straight to stdout as they arrive. The terminal scrolls; you do nothing.
 - **Cancel**: Ctrl-C (or Esc) aborts the in-flight stream and returns to the prompt without exiting. Ctrl-D / `/exit` exits cleanly.
 
-Optional polish (not in the contract): a redrawn status footer, collapsing long tool output to head+tail, color, spinners. Implementations may add these, but no implementation is judged on them and none should depend on terminal-emulator-specific escape sequences to be correct.
+Optional polish (not in the contract): collapsing long tool output to head+tail, color, spinners. Implementations may add these, but no implementation is judged on them and none should depend on terminal-emulator-specific escape sequences to be correct.
+
+- **No raw mode, scroll regions or redrawn footers** in the interactive loop (axiom 4). Earlier drafts specified an inline DECSTBM footer; tracks built on it must move to the plain loop.
+- **Color only when stdout is a TTY and `NO_COLOR` is unset or empty.** `--prompt` output piped to a file contains no escape sequences.
+- **Cancel without raw mode:** install a SIGINT handler while a request or tool is in flight; it aborts the stream / kills the tool's process group and returns to the prompt. SIGINT at the idle prompt exits like Ctrl-D. Esc-to-cancel needs raw mode and is therefore optional.
+
+---
+
+## Platform notes
+
+Traps the tracks have hit. These are requirements, not tips.
+
+**Process management (`bash` tool)**
+
+- Run commands as `bash -c <command>` (not `sh` — `/bin/sh` is dash on Debian/Ubuntu) with **stdin = `/dev/null`**. Inheriting the agent's stdin lets a command steal the REPL's input or hang waiting on it.
+- Start each command in its **own process group** and kill the **group** on timeout or cancel (`kill(-pgid, SIGTERM)`, then `SIGKILL` after 2 s). Use the runtime's API for this (`setpgid`/`posix_spawn` attributes, `ProcessBuilder` + `ProcessHandle.descendants()`, `Process.Start` + `Kill(entireProcessTree: true)`, …). **macOS has no `setsid` binary**: never shell out to `setsid`, and never treat "the wrapper started" as "the wrapper worked" (`env setsid …` starts fine, then exits 127).
+- Drain stdout and stderr concurrently (or merge them, `2>&1`) — reading one to EOF first deadlocks once the other fills its pipe buffer (64 KB on Linux and macOS).
+- Exit status: report `exit=<n>` in the tool result; a timeout reports `killed after <n>s timeout`.
+
+**HTTP**
+
+- Never put the API key on a command line (`curl -H "Authorization: …"` is visible in `ps` to every user on the machine). Tracks that shell out to `curl` pass headers and body on stdin (`curl -K -`) or via a temp file with mode `0600` that is deleted after use.
+- Read non-2xx bodies; don't hand them to the SSE parser.
+
+**Filesystem**
+
+- macOS (APFS default) and Windows filesystems are **case-insensitive**. Generated files that differ from a system header only by case shadow it: a Haxe class `Time` → `Time.h` shadows `<time.h>` and breaks the C++ build. Avoid type/module names that collide case-insensitively with C headers (`Time`, `Paths`, `Signal`, `String`, `Assert`, …) in languages that generate C/C++.
+- `.gitignore` binary rules must be anchored to the track root (`/tinyagent-nim`, not `tinyagent-nim`): an unanchored rule also matches the source directory of the same name and silently drops it from git.
+- Home directory: `$HOME`, falling back to the platform API. Create `~/.tinyagent/sessions/` with mode `0700` — sessions contain tool output.
+
+**Time and IDs**
+
+- ULIDs need a 48-bit millisecond timestamp. Languages whose default integer or `floor` is 32-bit (Haxe `Math.floor`, some JS-hosted targets) silently corrupt it — use 64-bit or float math. A valid ULID created in 2026 starts with `01`.
+- Timestamps (`ts`) are RFC 3339 UTC with milliseconds: `2026-11-30T09:04:24.123Z`.
 
 ---
 
@@ -424,7 +489,7 @@ Eight steps, each independently verifiable. Ship after step 8 for v1.
 
 - **Step 1:** status line prints with fake values; typing at the prompt echoes and submits; Ctrl-D exits cleanly; terminal not left in a bad state.
 - **Step 2:** `tinyagent --debug-prompt "hello"` prints the raw `gpt-6-luna` response to stderr and exits 0.
-- **Step 3:** tokens appear character-by-character for 5-second prompts; Esc cancels the stream without crashing.
+- **Step 3:** tokens appear as they arrive for a 5-second response (not all at once at the end); Ctrl-C cancels the stream and returns to the prompt without exiting.
 - **Step 4:** after a session, `jq -c 'select(.type=="message")' <file>.jsonl` lists every turn; `--resume` replays into the scrollback.
 - **Step 5:** LLM-driven `bash("ls")`, `read("README.md")`, `write("/tmp/x","hi")`, `grep("foo","src/")` all succeed end-to-end.
 - **Step 6:** "create a file hello.txt with contents 'hi'" → coder calls `write`, verifies, reports success.
