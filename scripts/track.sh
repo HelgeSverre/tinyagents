@@ -32,6 +32,7 @@ case $lang in
   make)    bin=$dir/tinyagent-make ;;
   prolog)  bin=$dir/tinyagent-prolog ;;
   forth)   bin=$dir/tinyagent-forth ;;
+  janet)   bin=$dir/tinyagent-janet ;;
   *) echo "unknown track: $lang" >&2; exit 2 ;;
 esac
 

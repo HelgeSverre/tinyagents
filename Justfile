@@ -2,7 +2,7 @@ set dotenv-load
 set positional-arguments
 
 root := justfile_directory()
-tracks := "ocaml fsharp nim dart kotlin haxe sema swift rust bun c odin fortran verilog make prolog forth"
+tracks := "ocaml fsharp nim dart kotlin haxe sema swift rust bun c odin fortran verilog make prolog forth janet"
 
 [private]
 default:
@@ -95,6 +95,11 @@ prolog *args:
 [no-cd]
 forth *args:
     @"{{ root }}/scripts/track.sh" run forth "$@"
+
+[group('agents')]
+[no-cd]
+janet *args:
+    @"{{ root }}/scripts/track.sh" run janet "$@"
 
 
 # Smoke-test one track against the real providers
