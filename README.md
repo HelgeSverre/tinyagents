@@ -1,8 +1,8 @@
 # tinyagents
 
 [![license](https://img.shields.io/badge/license-MIT-1a7f37?style=flat-square&labelColor=24292f)](LICENSE)
-[![complete](https://img.shields.io/badge/complete-18%20of%2018-8250df?style=flat-square&labelColor=24292f)](#implementations)
-[![planned](https://img.shields.io/badge/planned-43-57606a?style=flat-square&labelColor=24292f)](#planned-languages)
+[![complete](https://img.shields.io/badge/complete-19%20of%2019-8250df?style=flat-square&labelColor=24292f)](#implementations)
+[![planned](https://img.shields.io/badge/planned-42-57606a?style=flat-square&labelColor=24292f)](#planned-languages)
 [![spec](https://img.shields.io/badge/spec-SPECIFICATION.md-9a6700?style=flat-square&labelColor=24292f)](SPECIFICATION.md)
 
 A minimal AI coding agent with a scrollback transcript and a one-line prompt editor — specified once, reimplemented in many languages to compare how each language expresses the same problem.
@@ -35,6 +35,7 @@ _Each row links to the track directory. Status counts the eight steps of [`SPECI
 | Prolog   | [![SWI-Prolog](https://img.shields.io/badge/Prolog-74283C?logo=prolog&logoColor=white)](tinyagent-prolog/) | [`tinyagent-prolog/`](tinyagent-prolog/) | ✅ Complete (1–8) | **SWI-Prolog 11**, 100% pure Prolog; `term_expansion` prompts, DCG SSE/CSI parsers, zipper UTF-8 editor, `qsave_program` 258 KB binary |
 | Forth    | [![Gforth](https://img.shields.io/badge/Forth-5C4B51?logoColor=white)](tinyagent-forth/)               | [`tinyagent-forth/`](tinyagent-forth/)   | ✅ Complete (1–8) | **Gforth 0.7.3** (`gforth-fast`); `create ... c,` prompts, 8-cell JSON arena, 9-bit tool mask, `c-library` POSIX bridge |
 | Janet    | [![Janet](https://img.shields.io/badge/Janet-4B32C3?logoColor=white)](tinyagent-janet/)                | [`tinyagent-janet/`](tinyagent-janet/)   | ✅ Complete (1–8) | **Janet 1.42** (`libjanet.a`); PEGs for JSON/SSE/CSI/templates; 844 KB single native binary; 8.7 ms cold start |
+| Tcl      | [![Tcl](https://img.shields.io/badge/Tcl-1D4E89?logoColor=white)](tinyagent-tcl/)                      | [`tinyagent-tcl/`](tinyagent-tcl/)       | ✅ Complete (1–8) | **Tcl 8.5** (`-framework Tcl`); tagged JSON lists, `string map` prompts; 134 KB single native binary; 7.5 ms cold start |
 
 Per-track detail — progress, build notes, deviations, tradeoffs — lives in each implementation's `README.md` and `JOURNAL.md`.
 
@@ -93,7 +94,6 @@ _Chosen for paradigm contrast rather than for convenience: every entry below is 
 | [Lua](https://www.lua.org)            | Tiny runtime, `io.popen` + curl, no batteries whatsoever            |
 | [PHP](https://www.php.net)            | Generators and `curl` streaming; a cold start you get almost for free |
 | [Crystal](https://crystal-lang.org)   | Ruby feel with static types, fibers, `--release` binaries           |
-| [Tcl](https://www.tcl-lang.org)       | Everything is a string; event loop instead of async; `package require http` |
 | [Raku](https://raku.org)              | Grammars for the SSE/JSON parsing, built-in concurrency             |
 | [Wren](https://wren.io)               | Tiny class-based VM with fibers; `wren-cli` plus a curl subprocess  |
 | [Mojo](https://www.modular.com/mojo)  | Python syntax with ownership; MLIR, and a language still moving    |
@@ -256,6 +256,7 @@ tinyagent/
 ├── tinyagent-prolog/      – Prolog   · SWI-Prolog 11, pure Prolog, DCGs, zipper editor
 ├── tinyagent-forth/       – Forth    · Gforth 0.7.3, JSON arena, c-library POSIX shim
 ├── tinyagent-janet/       – Janet    · libjanet.a single binary (844 KB), PEGs
+├── tinyagent-tcl/         – Tcl      · -framework Tcl single binary (134 KB)
 └── tinyagent-sema/        – Sema     · VM-hosted
 ```
 

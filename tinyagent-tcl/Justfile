@@ -1,0 +1,84 @@
+set shell := ["bash", "-uc"]
+set dotenv-load
+
+bin_name := "tinyagent-tcl"
+local_bin := env_var_or_default("LOCAL_BIN", env_var("HOME") + "/.local/bin")
+project_dir := justfile_directory()
+built_bin := project_dir + "/tinyagent-tcl"
+
+[private]
+default:
+    @just --list
+
+# Build and run in [path]
+dev path=".":
+    @just build
+    cd "{{path}}" && "{{built_bin}}"
+
+[private]
+bundle:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{project_dir}}"
+    mkdir -p build
+    python3 - <<'PY'
+    from pathlib import Path
+
+    order = [
+        "src/util.tcl",
+        "src/json.tcl",
+        "src/prompts.tcl",
+        "src/session.tcl",
+        "src/term.tcl",
+        "src/tools.tcl",
+        "src/provider.tcl",
+        "src/agent.tcl",
+        "src/main.tcl",
+    ]
+    parts = ["namespace eval ::ta {}\narray set ::ta::embedded_prompts {}\n"]
+    for name in ("coder", "planner", "explorer"):
+        raw = Path(f"prompts/{name}.md").read_bytes()
+        # Encode as hex and decode via binary format H* + encoding convertfrom utf-8 (zero Tcl escaping issues!)
+        hx = raw.hex()
+        parts.append(f'set ::ta::embedded_prompts({name}) [encoding convertfrom utf-8 [binary format H* "{hx}"]]\n')
+    for p in order:
+        parts.append(f"\n# === {p} ===\n")
+        parts.append(Path(p).read_text(encoding="utf-8"))
+        parts.append("\n")
+
+    data = "".join(parts).encode("utf-8")
+    out = [f"static const unsigned char ta_tcl_bundle[{len(data) + 1}] = " + "{\n"]
+    for i in range(0, len(data), 16):
+        chunk = ", ".join(str(b) for b in data[i:i+16])
+        out.append(f"  {chunk},\n")
+    out.append("  0\n};\n")
+    out.append(f"static const size_t ta_tcl_bundle_len = {len(data)};\n")
+    Path("build/bundle.h").write_text("".join(out))
+    PY
+
+[private]
+compile opt: bundle
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{project_dir}}"
+    clang {{opt}} -Wall -Wextra -Wno-deprecated-declarations \
+      -Ibuild src/host.c -framework Tcl \
+      -o "{{built_bin}}"
+
+build:
+    @just compile "-O0 -g"
+
+build-release:
+    @just compile "-O2"
+
+clean:
+    rm -rf "{{project_dir}}/build" "{{built_bin}}" "{{built_bin}}.dSYM"
+
+# Release build → $LOCAL_BIN (default ~/.local/bin)
+install: build-release
+    mkdir -p "{{local_bin}}"
+    cp "{{built_bin}}" "{{local_bin}}/{{bin_name}}"
+    chmod +x "{{local_bin}}/{{bin_name}}"
+
+uninstall:
+    rm -f "{{local_bin}}/{{bin_name}}"

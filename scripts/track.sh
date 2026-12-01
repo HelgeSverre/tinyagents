@@ -33,6 +33,7 @@ case $lang in
   prolog)  bin=$dir/tinyagent-prolog ;;
   forth)   bin=$dir/tinyagent-forth ;;
   janet)   bin=$dir/tinyagent-janet ;;
+  tcl)     bin=$dir/tinyagent-tcl ;;
   *) echo "unknown track: $lang" >&2; exit 2 ;;
 esac
 
