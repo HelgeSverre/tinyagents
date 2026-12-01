@@ -42,6 +42,7 @@ case $lang in
   pony)    bin=$dir/tinyagent-pony ;;
   just)    bin=$dir/tinyagent-just ;;
   jake)    bin=$dir/tinyagent-jake ;;
+  v)       bin=$dir/tinyagent-v ;;
   *) echo "unknown track: $lang" >&2; exit 2 ;;
 esac
 

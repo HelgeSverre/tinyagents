@@ -1,7 +1,7 @@
 # tinyagents
 
 [![license](https://img.shields.io/badge/license-MIT-1a7f37?style=flat-square&labelColor=24292f)](LICENSE)
-[![complete](https://img.shields.io/badge/complete-27%20of%2027-8250df?style=flat-square&labelColor=24292f)](#implementations)
+[![complete](https://img.shields.io/badge/complete-28%20of%2028-8250df?style=flat-square&labelColor=24292f)](#implementations)
 [![planned](https://img.shields.io/badge/planned-34-57606a?style=flat-square&labelColor=24292f)](#planned-languages)
 [![spec](https://img.shields.io/badge/spec-SPECIFICATION.md-9a6700?style=flat-square&labelColor=24292f)](SPECIFICATION.md)
 
@@ -44,6 +44,7 @@ _Each row links to the track directory. Status counts the eight steps of [`SPECI
 | Pony     | [![Pony](https://img.shields.io/badge/Pony-D96B27?logoColor=white)](tinyagent-pony/)                   | [`tinyagent-pony/`](tinyagent-pony/)     | ✅ Complete (1–8) | **Pony 0.78**, actors + reference capabilities, persistent `json`, C POSIX shim; 1.27 MiB native binary |
 | Just     | [![Just](https://img.shields.io/badge/Just-3B82F6?logoColor=white)](tinyagent-just/)                   | [`tinyagent-just/`](tinyagent-just/)     | ✅ Complete (1–8) | **Just 1.58** + `jq`; raw triple-quoted prompts, parameterized `[no-cd]` recipes, recursive `just` delegate |
 | Jake     | [![Jake](https://img.shields.io/badge/Jake-10B981?logoColor=white)](tinyagent-jake/)                   | [`tinyagent-jake/`](tinyagent-jake/)     | ✅ Complete (1–8) | **Jake 0.9.9** + `jq`; `@if` provider selection, 24-recipe task graph, recursive `jake` delegate |
+| V        | [![V](https://img.shields.io/badge/V-5D87BF?logo=v&logoColor=white)](tinyagent-v/)                     | [`tinyagent-v/`](tinyagent-v/)           | ✅ Complete (1–8) | **V 0.5.2**, stdlib-only (`x.json2`, `$embed_file` prompts, `#flag` POSIX shim); 628 KB binary; 3.4 ms cold start |
 
 Per-track detail — progress, build notes, deviations, tradeoffs — lives in each implementation's `README.md` and `JOURNAL.md`.
 
@@ -265,6 +266,7 @@ tinyagent/
 ├── tinyagent-pony/        – Pony     · Pony 0.78, actors + ref caps, 1.27 MiB binary
 ├── tinyagent-just/        – Just     · Just 1.58 + jq, parameterized [no-cd] recipes
 ├── tinyagent-jake/        – Jake     · Jake 0.9.9 + jq, @if task graph
+├── tinyagent-v/           – V        · V 0.5.2, $embed_file prompts, 628 KB binary
 └── tinyagent-sema/        – Sema     · VM-hosted
 ```
 
