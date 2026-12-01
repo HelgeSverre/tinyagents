@@ -1,0 +1,74 @@
+set shell := ["bash", "-uc"]
+set dotenv-load
+
+bin_name := "tinyagent-ruby"
+local_bin := env_var_or_default("LOCAL_BIN", env_var("HOME") + "/.local/bin")
+project_dir := justfile_directory()
+built_bin := project_dir + "/tinyagent-ruby"
+ruby := "/opt/homebrew/opt/ruby/bin/ruby"
+
+[private]
+default:
+    @just --list
+
+# Build and run in [path]
+dev path=".":
+    @just build
+    cd "{{path}}" && "{{built_bin}}"
+
+[private]
+bundle:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{project_dir}}"
+    "{{ruby}}" -e '
+      order = %w[
+        src/util.rb
+        src/config.rb
+        src/prompts.rb
+        src/tasks.rb
+        src/session.rb
+        src/term.rb
+        src/tools.rb
+        src/provider.rb
+        src/agent.rb
+        src/main.rb
+      ]
+      out = +"#!/opt/homebrew/opt/ruby/bin/ruby\n"
+      out << "# frozen_string_literal: true\n"
+      out << "# Bundled tinyagent-ruby executable (stdlib-only, zero gems)\n\n"
+      out << "module TinyAgent\n  EMBEDDED_PROMPTS = {\n"
+      %w[coder planner explorer].each do |name|
+        content = File.read("prompts/#{name}.md", encoding: "UTF-8")
+        out << "    #{name.inspect} => #{content.inspect}.freeze,\n"
+      end
+      out << "  }.freeze\nend\n\n"
+      order.each do |path|
+        src = File.read(path, encoding: "UTF-8")
+        src = src.sub(/\A# frozen_string_literal: true\n+/, "")
+        out << "# === #{path} ===\n"
+        out << src
+        out << "\n" unless src.end_with?("\n")
+        out << "\n"
+      end
+      out << "TinyAgent::CLI.run(ARGV)\n"
+      File.write("tinyagent-ruby", out)
+      File.chmod(0o755, "tinyagent-ruby")
+    '
+
+build: bundle
+
+build-release: bundle
+
+clean:
+    rm -f "{{built_bin}}"
+
+# Release build → $LOCAL_BIN (default ~/.local/bin)
+install: build-release
+    mkdir -p "{{local_bin}}"
+    install -m 0755 "{{built_bin}}" "{{local_bin}}/{{bin_name}}"
+    @echo "installed: {{local_bin}}/{{bin_name}}"
+
+uninstall:
+    rm -f "{{local_bin}}/{{bin_name}}"
+    @echo "uninstalled: {{local_bin}}/{{bin_name}}"
