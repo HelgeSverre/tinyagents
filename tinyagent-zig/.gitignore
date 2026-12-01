@@ -1,0 +1,4 @@
+/tinyagent-zig
+/zig-out/
+/.zig-cache/
+/tinyagent-zig.dSYM/

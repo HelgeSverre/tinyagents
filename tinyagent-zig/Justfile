@@ -1,0 +1,35 @@
+set shell := ["bash", "-uc"]
+set dotenv-load
+
+bin_name := "tinyagent-zig"
+local_bin := env_var_or_default("LOCAL_BIN", env_var("HOME") + "/.local/bin")
+project_dir := justfile_directory()
+built_bin := project_dir + "/tinyagent-zig"
+
+[private]
+default:
+    @just --list
+
+# Build and run in [path]
+dev path=".":
+    @just build
+    cd "{{path}}" && "{{built_bin}}"
+
+build:
+    cd "{{project_dir}}" && zig build && cp -f zig-out/bin/tinyagent-zig tinyagent-zig
+
+build-release:
+    cd "{{project_dir}}" && zig build -Doptimize=ReleaseFast && cp -f zig-out/bin/tinyagent-zig tinyagent-zig
+
+clean:
+    rm -rf "{{project_dir}}/zig-out" "{{project_dir}}/.zig-cache" "{{built_bin}}" "{{built_bin}}.dSYM"
+
+# Release build → $LOCAL_BIN (default ~/.local/bin)
+install: build-release
+    mkdir -p "{{local_bin}}"
+    install -m 0755 "{{built_bin}}" "{{local_bin}}/{{bin_name}}"
+    @echo "installed: {{local_bin}}/{{bin_name}}"
+
+uninstall:
+    rm -f "{{local_bin}}/{{bin_name}}"
+    @echo "uninstalled: {{local_bin}}/{{bin_name}}"
