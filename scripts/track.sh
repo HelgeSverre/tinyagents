@@ -34,6 +34,11 @@ case $lang in
   forth)   bin=$dir/tinyagent-forth ;;
   janet)   bin=$dir/tinyagent-janet ;;
   tcl)     bin=$dir/tinyagent-tcl ;;
+  go)      bin=$dir/tinyagent-go ;;
+  zig)     bin=$dir/tinyagent-zig ;;
+  lua)     bin=$dir/tinyagent-lua ;;
+  racket)  bin=$dir/tinyagent-racket ;;
+  ruby)    bin=$dir/tinyagent-ruby ;;
   *) echo "unknown track: $lang" >&2; exit 2 ;;
 esac
 

@@ -1,8 +1,8 @@
 # tinyagents
 
 [![license](https://img.shields.io/badge/license-MIT-1a7f37?style=flat-square&labelColor=24292f)](LICENSE)
-[![complete](https://img.shields.io/badge/complete-19%20of%2019-8250df?style=flat-square&labelColor=24292f)](#implementations)
-[![planned](https://img.shields.io/badge/planned-42-57606a?style=flat-square&labelColor=24292f)](#planned-languages)
+[![complete](https://img.shields.io/badge/complete-24%20of%2024-8250df?style=flat-square&labelColor=24292f)](#implementations)
+[![planned](https://img.shields.io/badge/planned-37-57606a?style=flat-square&labelColor=24292f)](#planned-languages)
 [![spec](https://img.shields.io/badge/spec-SPECIFICATION.md-9a6700?style=flat-square&labelColor=24292f)](SPECIFICATION.md)
 
 A minimal AI coding agent with a scrollback transcript and a one-line prompt editor — specified once, reimplemented in many languages to compare how each language expresses the same problem.
@@ -36,6 +36,11 @@ _Each row links to the track directory. Status counts the eight steps of [`SPECI
 | Forth    | [![Gforth](https://img.shields.io/badge/Forth-5C4B51?logoColor=white)](tinyagent-forth/)               | [`tinyagent-forth/`](tinyagent-forth/)   | ✅ Complete (1–8) | **Gforth 0.7.3** (`gforth-fast`); `create ... c,` prompts, 8-cell JSON arena, 9-bit tool mask, `c-library` POSIX bridge |
 | Janet    | [![Janet](https://img.shields.io/badge/Janet-4B32C3?logoColor=white)](tinyagent-janet/)                | [`tinyagent-janet/`](tinyagent-janet/)   | ✅ Complete (1–8) | **Janet 1.42** (`libjanet.a`); PEGs for JSON/SSE/CSI/templates; 844 KB single native binary; 8.7 ms cold start |
 | Tcl      | [![Tcl](https://img.shields.io/badge/Tcl-1D4E89?logoColor=white)](tinyagent-tcl/)                      | [`tinyagent-tcl/`](tinyagent-tcl/)       | ✅ Complete (1–8) | **Tcl 8.5** (`-framework Tcl`); tagged JSON lists, `string map` prompts; 134 KB single native binary; 7.5 ms cold start |
+| Go       | [![Go](https://img.shields.io/badge/Go-00ADD8?logo=go&logoColor=white)](tinyagent-go/)                 | [`tinyagent-go/`](tinyagent-go/)         | ✅ Complete (1–8) | **Go 1.27**, zero external deps; `net/http` streaming, `//go:embed` prompts; 6.4 MB binary; 4.4 ms cold start |
+| Zig      | [![Zig](https://img.shields.io/badge/Zig-F7A41D?logo=zig&logoColor=black)](tinyagent-zig/)             | [`tinyagent-zig/`](tinyagent-zig/)       | ✅ Complete (1–8) | **Zig 0.16**, `@embedFile` prompts, explicit allocators; 792 KiB binary; 2.3 ms cold start |
+| Lua      | [![Lua](https://img.shields.io/badge/Lua-2C2D72?logo=lua&logoColor=white)](tinyagent-lua/)             | [`tinyagent-lua/`](tinyagent-lua/)       | ✅ Complete (1–8) | **Lua 5.5** (`liblua.a`); `package.preload` bundled modules + POSIX C host; 359 KB static binary; 4.3 ms cold start |
+| Racket   | [![Racket](https://img.shields.io/badge/Racket-9F1D20?logo=racket&logoColor=white)](tinyagent-racket/) | [`tinyagent-racket/`](tinyagent-racket/) | ✅ Complete (1–8) | **Racket 9.3** (`#lang racket/base`); compile-time `define-syntax` prompts, `sync/timeout`, `raco exe` standalone binary |
+| Ruby     | [![Ruby](https://img.shields.io/badge/Ruby-CC342D?logo=ruby&logoColor=white)](tinyagent-ruby/)         | [`tinyagent-ruby/`](tinyagent-ruby/)     | ✅ Complete (1–8) | **Ruby 4.0**, stdlib-only (`Net::HTTP`, `io/console`, `Process.spawn` pgroup); zero gems; 90 KB bundled script |
 
 Per-track detail — progress, build notes, deviations, tradeoffs — lives in each implementation's `README.md` and `JOURNAL.md`.
 
@@ -49,8 +54,6 @@ _Chosen for paradigm contrast rather than for convenience: every entry below is 
 
 | Language                                  | What it stresses                                                          |
 | ----------------------------------------- | ------------------------------------------------------------------------- |
-| [Go](https://go.dev)                      | Goroutines, `net/http` streaming, one static binary for free              |
-| [Zig](https://ziglang.org)                | Comptime, manual allocation, `std.http`, error unions everywhere          |
 | [C++](https://isocpp.org)                 | RAII + `<format>`; how much stdlib before the comparison stops meaning something |
 | [D](https://dlang.org)                    | CTFE and mixins do the codegen; GC vs `@nogc`, ranges, `ldc2`             |
 | [Ada](https://ada-lang.io)                | Contracts, strong typing and tasking; a safety-critical posture           |
@@ -68,7 +71,6 @@ _Chosen for paradigm contrast rather than for convenience: every entry below is 
 | [Erlang](https://www.erlang.org)            | The purest actor story; records vs maps vs binaries as the data model  |
 | [Clojure](https://clojure.org)              | Transducers and `deps.edn`; JVM cold start is the fight                |
 | [Common Lisp](https://common-lisp.net)      | Macros all the way down; image vs dumped executable                    |
-| [Racket](https://racket-lang.org)           | `#lang`, contracts, typed/untyped module boundaries                    |
 | [Roc](https://roc-lang.org)                 | Platform/application split; how much of the agent lives in the host    |
 | [Standard ML](https://sml-family.org)       | MLton's whole-program optimisation, functors, zero FFI ceremony        |
 | [Koka](https://koka-lang.github.io)         | Algebraic effect handlers + Perceus reference counting, compiles to C  |
@@ -90,8 +92,6 @@ _Chosen for paradigm contrast rather than for convenience: every entry below is 
 | Language                              | What it stresses                                                    |
 | ------------------------------------- | ------------------------------------------------------------------- |
 | [Python](https://www.python.org)      | `asyncio`/`httpx`; 300 ms takes real care                           |
-| [Ruby](https://www.ruby-lang.org)     | Blocks, Fibers, stdlib `Net::HTTP`; gem hygiene                     |
-| [Lua](https://www.lua.org)            | Tiny runtime, `io.popen` + curl, no batteries whatsoever            |
 | [PHP](https://www.php.net)            | Generators and `curl` streaming; a cold start you get almost for free |
 | [Crystal](https://crystal-lang.org)   | Ruby feel with static types, fibers, `--release` binaries           |
 | [Raku](https://raku.org)              | Grammars for the SSE/JSON parsing, built-in concurrency             |
@@ -257,6 +257,11 @@ tinyagent/
 ├── tinyagent-forth/       – Forth    · Gforth 0.7.3, JSON arena, c-library POSIX shim
 ├── tinyagent-janet/       – Janet    · libjanet.a single binary (844 KB), PEGs
 ├── tinyagent-tcl/         – Tcl      · -framework Tcl single binary (134 KB)
+├── tinyagent-go/          – Go       · Go 1.27, zero deps, net/http, //go:embed
+├── tinyagent-zig/         – Zig      · Zig 0.16, @embedFile, 792 KiB binary
+├── tinyagent-lua/         – Lua      · Lua 5.5, liblua.a static binary (359 KB)
+├── tinyagent-racket/      – Racket   · Racket 9.3, raco exe, compile-time macros
+├── tinyagent-ruby/        – Ruby     · Ruby 4.0, stdlib-only, zero gems
 └── tinyagent-sema/        – Sema     · VM-hosted
 ```
 
