@@ -1,0 +1,35 @@
+set shell := ["bash", "-uc"]
+set dotenv-load
+
+bin_name := "tinyagent-rust"
+local_bin := env_var_or_default("LOCAL_BIN", env_var("HOME") + "/.local/bin")
+project_dir := justfile_directory()
+built_bin := project_dir + "/target/debug/tinyagent-rust"
+
+[private]
+default:
+    @just --list
+
+# Build and run in [path]
+dev path=".":
+    @just build
+    cd "{{path}}" && "{{built_bin}}"
+
+build:
+    cd "{{project_dir}}" && cargo build --quiet
+
+build-release:
+    cd "{{project_dir}}" && cargo build --release --quiet
+
+clean:
+    cd "{{project_dir}}" && cargo clean
+
+# Release build → $LOCAL_BIN (default ~/.local/bin)
+install: build-release
+    mkdir -p "{{local_bin}}"
+    install -m 0755 "{{project_dir}}/target/release/{{bin_name}}" "{{local_bin}}/{{bin_name}}"
+    @echo "installed: {{local_bin}}/{{bin_name}}"
+
+uninstall:
+    rm -f "{{local_bin}}/{{bin_name}}"
+    @echo "uninstalled: {{local_bin}}/{{bin_name}}"
