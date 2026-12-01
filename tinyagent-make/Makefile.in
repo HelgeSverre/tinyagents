@@ -1,0 +1,376 @@
+SHELL := /bin/bash
+.PHONY: check-providers check-keys render-prompt status-line replay debug-prompt \
+        build-request turn agent-loop prompt log-user cancel-cleanup \
+        tool-bash tool-grep tool-read tool-write tool-read_history \
+        tool-task_create tool-task_update tool-task_list tool-task_get_active tool-delegate
+
+# ── Build-time inlined prompts (base64, injected by `just build`) ────────────
+# @PROMPTS_B64@
+
+TRACK_DIR     ?= .
+MAKEFILE_SELF := $(TRACK_DIR)/build/tinyagent.mk
+OPS           := $(TRACK_DIR)/helpers/ops.py
+SSE           := $(TRACK_DIR)/helpers/sse_stream.py
+PGRP          := $(TRACK_DIR)/helpers/pgrp_run.py
+
+AGENT         ?= coder
+IS_SUBAGENT   ?= 0
+DEPTH         ?= 0
+STATE_DIR     ?= /tmp
+SESSION_FILE  ?=
+SESSION_ID    ?=
+CWD           ?= $(shell pwd)
+GIT_BRANCH    ?=
+USE_COLOR     ?= 0
+
+# ── Provider & model resolution (pure GNU Make!) ─────────────────────────────
+DEFAULT_MODEL_openai_coder       := gpt-6-luna
+DEFAULT_MODEL_openai_planner     := gpt-6-luna
+DEFAULT_MODEL_openai_explorer    := gpt-6-luna
+DEFAULT_MODEL_anthropic_coder    := claude-opus-5-5
+DEFAULT_MODEL_anthropic_planner  := claude-opus-5-5
+DEFAULT_MODEL_anthropic_explorer := claude-haiku-5-5
+
+PROV_coder    := $(or $(strip $(TINYAGENT_CODER_PROVIDER)),$(strip $(TINYAGENT_PROVIDER)),openai)
+PROV_planner  := $(or $(strip $(TINYAGENT_PLANNER_PROVIDER)),$(strip $(TINYAGENT_PROVIDER)),openai)
+PROV_explorer := $(or $(strip $(TINYAGENT_EXPLORER_PROVIDER)),$(strip $(TINYAGENT_PROVIDER)),openai)
+
+MODEL_coder    := $(or $(strip $(TINYAGENT_CODER_MODEL)),$(strip $(TINYAGENT_MODEL)),$(DEFAULT_MODEL_$(PROV_coder)_coder))
+MODEL_planner  := $(or $(strip $(TINYAGENT_PLANNER_MODEL)),$(strip $(TINYAGENT_MODEL)),$(DEFAULT_MODEL_$(PROV_planner)_planner))
+MODEL_explorer := $(or $(strip $(TINYAGENT_EXPLORER_MODEL)),$(strip $(TINYAGENT_MODEL)),$(DEFAULT_MODEL_$(PROV_explorer)_explorer))
+
+PROVIDER := $(PROV_$(AGENT))
+MODEL    := $(MODEL_$(AGENT))
+
+RAW_OPENAI_URL    := $(or $(strip $(OPENAI_BASE_URL)),https://api.openai.com/v1)
+RAW_ANTHROPIC_URL := $(or $(strip $(ANTHROPIC_BASE_URL)),https://api.anthropic.com)
+OPENAI_URL        := $(patsubst %/,%,$(RAW_OPENAI_URL))
+ANTHROPIC_URL     := $(patsubst %/,%,$(RAW_ANTHROPIC_URL))
+
+ENDPOINT_openai    := $(OPENAI_URL)/chat/completions
+ENDPOINT_anthropic := $(ANTHROPIC_URL)/v1/messages
+ENDPOINT           := $(ENDPOINT_$(PROVIDER))
+
+ifeq ($(origin OPENAI_REASONING_EFFORT),undefined)
+  REASONING_EFFORT := none
+else
+  REASONING_EFFORT := $(OPENAI_REASONING_EFFORT)
+endif
+
+CONTEXT_WINDOW := $(or $(strip $(TINYAGENT_CONTEXT_WINDOW)),1000000)
+IDLE_TIMEOUT   := $(or $(strip $(TINYAGENT_IDLE_TIMEOUT)),120)
+
+# ── Per-agent toolset lists (pure GNU Make!) ─────────────────────────────────
+TOOLS_coder    := bash grep read write read_history task_create task_update task_list task_get_active delegate
+TOOLS_planner  := grep read read_history task_create task_update task_list task_get_active delegate
+TOOLS_explorer := bash grep read read_history
+
+PROMPT_B64_coder    := $(PROMPT_CODER_B64)
+PROMPT_B64_planner  := $(PROMPT_PLANNER_B64)
+PROMPT_B64_explorer := $(PROMPT_EXPLORER_B64)
+
+SDIR := $(STATE_DIR)/d$(DEPTH)
+
+# ── Validation targets ───────────────────────────────────────────────────────
+
+check-providers:
+	@for pair in "coder:$(PROV_coder)" "planner:$(PROV_planner)" "explorer:$(PROV_explorer)"; do \
+	  ag=$${pair%%:*}; pv=$${pair#*:}; \
+	  if [[ "$$pv" != "openai" && "$$pv" != "anthropic" ]]; then \
+	    printf 'error: unknown provider %s (check TINYAGENT_PROVIDER / TINYAGENT_%s_PROVIDER)\n' "$$pv" "$$(echo $$ag | tr a-z A-Z)" >&3; \
+	    printf '2' > "$(STATE_DIR)/exit_code"; exit 2; \
+	  fi; \
+	done
+
+check-keys: check-providers
+	@need_o=0; need_a=0; \
+	for pv in "$(PROV_coder)" "$(PROV_planner)" "$(PROV_explorer)"; do \
+	  [[ "$$pv" == "openai" ]] && need_o=1; \
+	  [[ "$$pv" == "anthropic" ]] && need_a=1; \
+	done; \
+	if [[ $$need_o == 1 && -z "$${OPENAI_API_KEY:-}" ]]; then \
+	  printf 'error: missing API key: OPENAI_API_KEY is not set\n' >&3; \
+	  printf '2' > "$(STATE_DIR)/exit_code"; exit 2; \
+	fi; \
+	if [[ $$need_a == 1 && -z "$${ANTHROPIC_API_KEY:-}" ]]; then \
+	  printf 'error: missing API key: ANTHROPIC_API_KEY is not set\n' >&3; \
+	  printf '2' > "$(STATE_DIR)/exit_code"; exit 2; \
+	fi
+
+# ── Prompt rendering, status line, transcript replay ─────────────────────────
+
+render-prompt:
+	@mkdir -p "$(SDIR)"
+	@"$(OPS)" render_prompt "$(AGENT)" "$(MODEL)" "$(CWD)" "$(GIT_BRANCH)" "$(SESSION_FILE)" "$(TRACK_DIR)/jq/tools_catalog.json" "$(PROMPT_B64_$(AGENT))" "$(SDIR)/sys_prompt.txt"
+
+status-line:
+	@"$(OPS)" status_line "$(CWD)" "$(AGENT)" "$(MODEL)" "$(SESSION_FILE)" "$(CONTEXT_WINDOW)" "$(USE_COLOR)" "$(STATE_DIR)/status_line.txt"
+
+replay:
+	@if [[ -f "$(SESSION_FILE)" ]]; then \
+	  uc=false; [[ "$(USE_COLOR)" == "1" ]] && uc=true; \
+	  jq -r -s --argjson use_color "$$uc" --arg root_agent "$(AGENT)" -f "$(TRACK_DIR)/jq/replay.jq" "$(SESSION_FILE)"; \
+	fi
+
+# ── --debug-prompt (non-streaming raw JSON to stderr) ────────────────────────
+
+debug-prompt: check-keys render-prompt
+	@mkdir -p "$(SDIR)"; \
+	sys_p=$$(cat "$(SDIR)/sys_prompt.txt"); \
+	user_p=$$(cat "$(STATE_DIR)/prompt.txt"); \
+	jq -n --arg u "$$user_p" '[{type:"message",role:"user",agent:"coder",content:[{type:"text",text:$$u}]}]' \
+	  | jq -f "$(TRACK_DIR)/jq/build_request.jq" \
+	    --arg agent "coder" --arg provider "$(PROV_coder)" --arg model "$(MODEL_coder)" \
+	    --arg sys_prompt "$$sys_p" --argjson context_window "$(CONTEXT_WINDOW)" \
+	    --arg reasoning_effort "$(REASONING_EFFORT)" --argjson max_tokens 1024 \
+	    --argjson stream false --slurpfile catalog "$(TRACK_DIR)/jq/tools_catalog.json" \
+	  > "$(SDIR)/request.json"; \
+	chmod 600 "$(SDIR)/request.json"; \
+	"$(OPS)" debug_curl "$(PROV_coder)" "$(ENDPOINT_$(PROV_coder))" "$(SDIR)/request.json" "$(STATE_DIR)/exit_code"
+
+# ── Request builder via jq (30% safe buffer + repair rules 0-5) ──────────────
+
+build-request: render-prompt
+	@sys_p=$$(cat "$(SDIR)/sys_prompt.txt"); \
+	jq -s -f "$(TRACK_DIR)/jq/build_request.jq" \
+	  --arg agent "$(AGENT)" --arg provider "$(PROVIDER)" --arg model "$(MODEL)" \
+	  --arg sys_prompt "$$sys_p" --argjson context_window "$(CONTEXT_WINDOW)" \
+	  --arg reasoning_effort "$(REASONING_EFFORT)" --argjson max_tokens 32000 \
+	  --argjson stream true --slurpfile catalog "$(TRACK_DIR)/jq/tools_catalog.json" \
+	  "$(SESSION_FILE)" > "$(SDIR)/request.json"; \
+	chmod 600 "$(SDIR)/request.json"
+
+# ── Single model round-trip + sequential tool dispatch via $(MAKE) tool-<name>
+
+turn: build-request
+	@trap '' INT; \
+	rm -f "$(SDIR)/stream.json" "$(SDIR)/turn_status"; \
+	python3 -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execv(sys.argv[1], sys.argv[1:])' \
+	  "$(SSE)" "$(PROVIDER)" "$(AGENT)" "$(ENDPOINT)" "$(SDIR)/request.json" "$(IDLE_TIMEOUT)" "$(SDIR)/stream.json" || true; \
+	st=$$(jq -r '.status // "cancelled"' "$(SDIR)/stream.json" 2>/dev/null || echo "cancelled"); \
+	if [[ "$$st" == "cancelled" ]]; then \
+	  if [[ -f "$(SDIR)/stream.json" ]]; then \
+	    "$(OPS)" log_assistant "$(SESSION_FILE)" "$(AGENT)" "$(SDIR)/stream.json" "$(SDIR)/last_text.txt"; \
+	  fi; \
+	  if [[ "$(IS_SUBAGENT)" == "0" ]]; then \
+	    if [[ "$(USE_COLOR)" == "1" ]]; then printf '\033[33m[cancelled]\033[0m\n'; else printf '[cancelled]\n'; fi; \
+	  fi; \
+	  printf 'cancelled' > "$(SDIR)/turn_status"; exit 0; \
+	fi; \
+	if [[ "$$st" == "error" ]]; then \
+	  emsg=$$(jq -r '.error' "$(SDIR)/stream.json"); \
+	  printf '%s' "$$emsg" > "$(SDIR)/turn_error"; \
+	  if [[ "$(IS_SUBAGENT)" == "0" ]]; then \
+	    if [[ "$(USE_COLOR)" == "1" ]]; then printf '\033[31merror: %s\033[0m\n' "$$emsg"; else printf 'error: %s\n' "$$emsg"; fi; \
+	  fi; \
+	  printf 'error' > "$(SDIR)/turn_status"; exit 0; \
+	fi; \
+	"$(OPS)" log_assistant "$(SESSION_FILE)" "$(AGENT)" "$(SDIR)/stream.json" "$(SDIR)/last_text.txt"; \
+	ncalls=$$(jq '.tool_calls | length' "$(SDIR)/stream.json"); \
+	if [[ "$$ncalls" -eq 0 ]]; then \
+	  sr=$$(jq -r '.stop_reason' "$(SDIR)/stream.json"); \
+	  if [[ "$$sr" == "max_tokens" ]]; then printf 'max_tokens' > "$(SDIR)/turn_status"; \
+	  else printf 'end_turn' > "$(SDIR)/turn_status"; fi; \
+	  exit 0; \
+	fi; \
+	aborted=""; \
+	for i in $$(seq 0 $$((ncalls - 1))); do \
+	  jq --argjson i "$$i" '.tool_calls[$$i]' "$(SDIR)/stream.json" > "$(SDIR)/call.json"; \
+	  cid=$$(jq -r '.call_id' "$(SDIR)/call.json"); \
+	  tname=$$(jq -r '.name' "$(SDIR)/call.json"); \
+	  jq '.input' "$(SDIR)/call.json" > "$(SDIR)/tool_input.json"; \
+	  "$(OPS)" log_tool_use "$(SESSION_FILE)" "$(AGENT)" "$$cid" "$$tname" "$(SDIR)/tool_input.json"; \
+	  allowed=0; \
+	  for a in $(TOOLS_$(AGENT)); do [[ "$$a" == "$$tname" ]] && allowed=1; done; \
+	  if [[ "$$tname" == "delegate" ]]; then \
+	    rm -f "$(SDIR)/tool_out.json" "$(SDIR)/delegate_abort"; \
+	    $(MAKE) --no-print-directory -s -f "$(MAKEFILE_SELF)" tool-delegate \
+	      AGENT="$(AGENT)" DEPTH="$(DEPTH)" CALL_ID="$$cid" \
+	      STATE_DIR="$(STATE_DIR)" SESSION_FILE="$(SESSION_FILE)" SESSION_ID="$(SESSION_ID)" \
+	      CWD="$(CWD)" GIT_BRANCH="$(GIT_BRANCH)" USE_COLOR="$(USE_COLOR)" TRACK_DIR="$(TRACK_DIR)" || true; \
+	    if [[ -f "$(SDIR)/delegate_abort" ]]; then \
+	      ab=$$(cat "$(SDIR)/delegate_abort"); \
+	      if [[ "$$ab" == "cancelled" ]]; then \
+	        jq -n '{content:"[cancelled by user]",is_error:true,truncated:false,original_bytes:19,summary_hint:"cancelled",cancelled:true}' > "$(SDIR)/tool_out.json"; \
+	        "$(OPS)" log_tool_result "$(SESSION_FILE)" "$(AGENT)" "$$cid" "$(SDIR)/tool_out.json"; \
+	        if [[ "$(IS_SUBAGENT)" == "0" ]]; then \
+	          if [[ "$(USE_COLOR)" == "1" ]]; then printf '\033[33m[cancelled]\033[0m\n'; else printf '[cancelled]\n'; fi; \
+	        fi; \
+	      fi; \
+	      aborted="$$ab"; break; \
+	    fi; \
+	  else \
+	    "$(OPS)" print_tool_call "$$tname" "$(SDIR)/tool_input.json" "$(USE_COLOR)"; \
+	    rm -f "$(SDIR)/tool_out.json"; \
+	    if [[ $$allowed == 0 ]]; then \
+	      jq -n --arg t "$$tname" '{content:("unknown or disallowed tool: "+$$t),is_error:true,truncated:false,original_bytes:0,summary_hint:"",cancelled:false}' > "$(SDIR)/tool_out.json"; \
+	    else \
+	      $(MAKE) --no-print-directory -s -f "$(MAKEFILE_SELF)" "tool-$$tname" \
+	        AGENT="$(AGENT)" DEPTH="$(DEPTH)" CALL_ID="$$cid" \
+	        STATE_DIR="$(STATE_DIR)" SESSION_FILE="$(SESSION_FILE)" SESSION_ID="$(SESSION_ID)" \
+	        CWD="$(CWD)" GIT_BRANCH="$(GIT_BRANCH)" USE_COLOR="$(USE_COLOR)" TRACK_DIR="$(TRACK_DIR)" || true; \
+	    fi; \
+	    "$(OPS)" print_tool_result "$$tname" "$(SDIR)/tool_out.json" "$(USE_COLOR)"; \
+	  fi; \
+	  "$(OPS)" log_tool_result "$(SESSION_FILE)" "$(AGENT)" "$$cid" "$(SDIR)/tool_out.json"; \
+	  if [[ "$$(jq -r '.cancelled // false' "$(SDIR)/tool_out.json")" == "true" ]]; then \
+	    if [[ "$(IS_SUBAGENT)" == "0" ]]; then \
+	      if [[ "$(USE_COLOR)" == "1" ]]; then printf '\033[33m[cancelled]\033[0m\n'; else printf '[cancelled]\n'; fi; \
+	    fi; \
+	    aborted="cancelled"; break; \
+	  fi; \
+	done; \
+	if [[ -n "$$aborted" ]]; then printf '%s' "$$aborted" > "$(SDIR)/turn_status"; \
+	else printf 'continue' > "$(SDIR)/turn_status"; fi
+
+# ── Agent loop (50 round-trip cap; runs $(MAKE) turn per step) ───────────────
+
+agent-loop:
+	@mkdir -p "$(SDIR)"; \
+	rm -f "$(SDIR)/last_text.txt" "$(SDIR)/turn_error"; \
+	final_st="loop_cap"; \
+	for r in $$(seq 1 50); do \
+	  rm -f "$(SDIR)/turn_status"; \
+	  $(MAKE) --no-print-directory -s -f "$(MAKEFILE_SELF)" turn \
+	    AGENT="$(AGENT)" IS_SUBAGENT="$(IS_SUBAGENT)" DEPTH="$(DEPTH)" \
+	    STATE_DIR="$(STATE_DIR)" SESSION_FILE="$(SESSION_FILE)" SESSION_ID="$(SESSION_ID)" \
+	    CWD="$(CWD)" GIT_BRANCH="$(GIT_BRANCH)" USE_COLOR="$(USE_COLOR)" TRACK_DIR="$(TRACK_DIR)" || true; \
+	  ts=$$(cat "$(SDIR)/turn_status" 2>/dev/null || echo "cancelled"); \
+	  if [[ "$$ts" != "continue" ]]; then final_st="$$ts"; break; fi; \
+	done; \
+	if [[ "$$final_st" == "loop_cap" && "$(IS_SUBAGENT)" == "0" ]]; then \
+	  if [[ "$(USE_COLOR)" == "1" ]]; then printf '\033[31merror: stopped after 50 model round-trips\033[0m\n'; \
+	  else printf 'error: stopped after 50 model round-trips\n'; fi; \
+	fi; \
+	printf '%s' "$$final_st" > "$(SDIR)/loop_status"; \
+	if [[ "$$final_st" == "end_turn" ]]; then printf '0' > "$(STATE_DIR)/exit_code"; \
+	else printf '1' > "$(STATE_DIR)/exit_code"; fi
+
+cancel-cleanup:
+	@if [[ ! -f "$(STATE_DIR)/d0/turn_status" ]]; then \
+	  if [[ -f "$(STATE_DIR)/d0/stream.json" ]]; then \
+	    "$(OPS)" log_assistant "$(SESSION_FILE)" "$(AGENT)" "$(STATE_DIR)/d0/stream.json" "$(STATE_DIR)/d0/last_text.txt"; \
+	  fi; \
+	  if [[ "$(USE_COLOR)" == "1" ]]; then printf '\033[33m[cancelled]\033[0m\n'; else printf '[cancelled]\n'; fi; \
+	  printf 'cancelled' > "$(STATE_DIR)/d0/turn_status"; \
+	fi
+
+log-user:
+	@"$(OPS)" log_user "$(SESSION_FILE)" "$(AGENT)" "$(MODEL)" "$(CWD)" "$(GIT_BRANCH)" "$(STATE_DIR)/prompt.txt"
+
+# ── Headless --prompt target ─────────────────────────────────────────────────
+
+prompt: check-keys log-user
+	@mkdir -p "$(SDIR)"
+	@$(MAKE) --no-print-directory -s -f "$(MAKEFILE_SELF)" agent-loop \
+	  AGENT="$(AGENT)" IS_SUBAGENT=0 DEPTH=0 \
+	  STATE_DIR="$(STATE_DIR)" SESSION_FILE="$(SESSION_FILE)" SESSION_ID="$(SESSION_ID)" \
+	  CWD="$(CWD)" GIT_BRANCH="$(GIT_BRANCH)" USE_COLOR="$(USE_COLOR)" TRACK_DIR="$(TRACK_DIR)" || true
+	@printf 'session: %s\n' "$(SESSION_FILE)" >&3
+
+# ══════════════════════════════════════════════════════════════════════════════
+# One Make target per tool!
+# ══════════════════════════════════════════════════════════════════════════════
+
+tool-bash:
+	@cmd=$$(jq -r '.command // ""' "$(SDIR)/tool_input.json"); \
+	to=$$(jq -r '(.timeout_s // 120) | if . <= 0 then 120 else . end' "$(SDIR)/tool_input.json"); \
+	if [[ -z "$$cmd" ]]; then \
+	  jq -n '{content:"missing required parameter: command",is_error:true,truncated:false,original_bytes:0,summary_hint:"",cancelled:false}' > "$(SDIR)/tool_out.json"; \
+	else \
+	  "$(PGRP)" "$$to" "$(SDIR)/pgrp.json" bash -c "$$cmd"; \
+	  jq --argjson to "$$to" ' \
+	    if .spawn_error then {content:.error,is_error:true,truncated:false,original_bytes:0,summary_hint:"",cancelled:false} \
+	    elif .cancelled then {content:"[cancelled by user]",is_error:true,truncated:false,original_bytes:0,summary_hint:"cancelled",cancelled:true} \
+	    elif .timed_out then {content:"killed after \($$to)s timeout",is_error:true,truncated:false,original_bytes:0,summary_hint:"killed after \($$to)s timeout",cancelled:false} \
+	    else \
+	      (.body) as $$b | \
+	      (if ($$b|length)==0 then "exit=\(.exit_code)" \
+	       elif ($$b|endswith("\n")) then "\($$b)exit=\(.exit_code)" \
+	       else "\($$b)\nexit=\(.exit_code)" end) as $$c | \
+	      {content:$$c,is_error:false,truncated:.truncated,original_bytes:.original_bytes,summary_hint:"exit=\(.exit_code) · \(.line_count) lines",cancelled:false} \
+	    end' "$(SDIR)/pgrp.json" > "$(SDIR)/tool_out.json"; \
+	fi
+
+tool-grep:
+	@"$(OPS)" tool_grep "$(PGRP)" "$(SDIR)/tool_input.json" "$(SDIR)/pgrp.json" "$(SDIR)/tool_out.json"
+
+tool-read:
+	@"$(OPS)" tool_read "$(SDIR)/tool_input.json" "$(SDIR)/tool_out.json"
+
+tool-write:
+	@"$(OPS)" tool_write "$(SDIR)/tool_input.json" "$(SDIR)/tool_out.json"
+
+tool-read_history:
+	@inp=$$(cat "$(SDIR)/tool_input.json"); \
+	jq -s --argjson inp "$$inp" -f "$(TRACK_DIR)/jq/read_history.jq" "$(SESSION_FILE)" \
+	  | jq '{content:.content,is_error:.is_error,truncated:false,original_bytes:(.content|utf8bytelength),summary_hint:"",cancelled:false}' \
+	  > "$(SDIR)/tool_out.json"
+
+tool-task_create:
+	@"$(OPS)" tool_task_create "$(SESSION_FILE)" "$(SESSION_ID)" "$(SDIR)/tool_input.json" "$(SDIR)/tool_out.json"
+
+tool-task_update:
+	@"$(OPS)" tool_task_update "$(SESSION_FILE)" "$(SDIR)/tool_input.json" "$(SDIR)/tool_out.json"
+
+tool-task_list:
+	@tdir="$(SESSION_FILE)"; tdir=$${tdir%.jsonl}; \
+	f=$$(ls -1 "$$tdir"/tasks-*.json 2>/dev/null | tail -1 || true); \
+	if [[ -z "$$f" ]]; then \
+	  jq -n '{content:"no active task list",is_error:false,truncated:false,original_bytes:19,summary_hint:"",cancelled:false}' > "$(SDIR)/tool_out.json"; \
+	else \
+	  jq -r '.items | map("- [" + (if .status=="done" then "x" elif .status=="in_progress" then "~" elif .status=="skipped" then "-" else " " end) + "] " + .id + " " + .text) | join("\n")' "$$f" \
+	    | jq -R -s '{content:rtrimstr("\n"),is_error:false,truncated:false,original_bytes:(rtrimstr("\n")|utf8bytelength),summary_hint:"",cancelled:false}' > "$(SDIR)/tool_out.json"; \
+	fi
+
+tool-task_get_active:
+	@tdir="$(SESSION_FILE)"; tdir=$${tdir%.jsonl}; \
+	f=$$(ls -1 "$$tdir"/tasks-*.json 2>/dev/null | tail -1 || true); \
+	if [[ -z "$$f" ]]; then \
+	  jq -n '{content:"null",is_error:false,truncated:false,original_bytes:4,summary_hint:"",cancelled:false}' > "$(SDIR)/tool_out.json"; \
+	else \
+	  jq -R -s '{content:.,is_error:false,truncated:false,original_bytes:(.|utf8bytelength),summary_hint:"",cancelled:false}' "$$f" > "$(SDIR)/tool_out.json"; \
+	fi
+
+# ── Delegation via recursive $(MAKE)! ────────────────────────────────────────
+
+tool-delegate:
+	@target=$$(jq -r '.agent // ""' "$(SDIR)/tool_input.json"); \
+	brief=$$(jq -r '.brief // ""' "$(SDIR)/tool_input.json"); \
+	sb=$$(printf '%s' "$$brief" | tr '\r\n' '  ' | python3 -c 'import sys; print(sys.stdin.read()[:60], end="")'); \
+	if [[ "$(USE_COLOR)" == "1" ]]; then printf '  \033[35m∘ delegate(%s, "%s")\033[0m\n' "$$target" "$$sb"; \
+	else printf '  ∘ delegate(%s, "%s")\n' "$$target" "$$sb"; fi; \
+	err_msg=""; \
+	if [[ -z "$(filter delegate,$(TOOLS_$(AGENT)))" ]]; then err_msg="$(AGENT) cannot delegate"; \
+	elif [[ "$$target" != "coder" && "$$target" != "planner" && "$$target" != "explorer" ]]; then err_msg="unknown agent: $$target"; \
+	elif [[ "$$target" == "$(AGENT)" ]]; then err_msg="cannot delegate to self ($$target)"; \
+	elif [[ "$$target" == "coder" ]]; then err_msg="cannot delegate to coder (only explorer or planner)"; fi; \
+	if [[ -n "$$err_msg" ]]; then \
+	  if [[ "$(USE_COLOR)" == "1" ]]; then printf '    \033[31m→ error: %s\033[0m\n' "$$err_msg"; \
+	  else printf '    → error: %s\n' "$$err_msg"; fi; \
+	  jq -n --arg m "$$err_msg" '{content:$$m,is_error:true,truncated:false,original_bytes:($$m|utf8bytelength),summary_hint:"",cancelled:false}' > "$(SDIR)/tool_out.json"; \
+	  exit 0; \
+	fi; \
+	"$(OPS)" log_delegate_start "$(SESSION_FILE)" "$(AGENT)" "$$target" "$(CALL_ID)" "$(SDIR)/tool_input.json"; \
+	next_d=$$(( $(DEPTH) + 1 )); \
+	$(MAKE) --no-print-directory -s -f "$(MAKEFILE_SELF)" agent-loop \
+	  AGENT="$$target" IS_SUBAGENT=1 DEPTH="$$next_d" \
+	  STATE_DIR="$(STATE_DIR)" SESSION_FILE="$(SESSION_FILE)" SESSION_ID="$(SESSION_ID)" \
+	  CWD="$(CWD)" GIT_BRANCH="$(GIT_BRANCH)" USE_COLOR="$(USE_COLOR)" TRACK_DIR="$(TRACK_DIR)" || true; \
+	sub_dir="$(STATE_DIR)/d$$next_d"; \
+	sub_st=$$(cat "$$sub_dir/loop_status" 2>/dev/null || echo "cancelled"); \
+	if [[ "$$sub_st" == "cancelled" ]]; then \
+	  if [[ "$(USE_COLOR)" == "1" ]]; then printf '  \033[35m∘ delegate → cancelled\033[0m\n'; else printf '  ∘ delegate → cancelled\n'; fi; \
+	  printf 'cancelled' > "$(SDIR)/delegate_abort"; exit 0; \
+	elif [[ "$$sub_st" == "error" ]]; then \
+	  emsg=$$(cat "$$sub_dir/turn_error" 2>/dev/null || echo "provider error"); \
+	  if [[ "$(USE_COLOR)" == "1" ]]; then printf '  \033[35m∘ delegate → error: %s\033[0m\n' "$$emsg"; else printf '  ∘ delegate → error: %s\n' "$$emsg"; fi; \
+	  printf 'error' > "$(SDIR)/delegate_abort"; exit 0; \
+	elif [[ "$$sub_st" == "loop_cap" ]]; then \
+	  msg="sub-agent stopped after 50 model round-trips"; \
+	  if [[ "$(USE_COLOR)" == "1" ]]; then printf '  \033[35m∘ delegate → error: %s\033[0m\n' "$$msg"; else printf '  ∘ delegate → error: %s\n' "$$msg"; fi; \
+	  jq -n --arg m "$$msg" '{content:$$m,is_error:true,truncated:false,original_bytes:($$m|utf8bytelength),summary_hint:"",cancelled:false}' > "$(SDIR)/tool_out.json"; \
+	  exit 0; \
+	else \
+	  "$(OPS)" log_delegate_end "$(SESSION_FILE)" "$(AGENT)" "$$target" "$(CALL_ID)" "$$sub_dir/last_text.txt" "$(SDIR)/tool_out.json" "$(USE_COLOR)"; \
+	fi
