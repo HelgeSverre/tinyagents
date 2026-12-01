@@ -2,7 +2,7 @@ set dotenv-load
 set positional-arguments
 
 root := justfile_directory()
-tracks := "ocaml fsharp nim dart kotlin haxe sema swift rust bun c odin fortran verilog make prolog forth janet tcl go zig lua racket ruby pony just jake v"
+tracks := "ocaml fsharp nim dart kotlin haxe sema swift rust bun c odin fortran verilog make prolog forth janet tcl go zig lua racket ruby pony just jake v cobol"
 
 [private]
 default:
@@ -150,6 +150,11 @@ jake *args:
 [no-cd]
 v *args:
     @"{{ root }}/scripts/track.sh" run v "$@"
+
+[group('agents')]
+[no-cd]
+cobol *args:
+    @"{{ root }}/scripts/track.sh" run cobol "$@"
 
 
 # Smoke-test one track against the real providers

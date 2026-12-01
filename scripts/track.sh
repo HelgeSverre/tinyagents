@@ -43,6 +43,7 @@ case $lang in
   just)    bin=$dir/tinyagent-just ;;
   jake)    bin=$dir/tinyagent-jake ;;
   v)       bin=$dir/tinyagent-v ;;
+  cobol)   bin=$dir/tinyagent-cobol ;;
   *) echo "unknown track: $lang" >&2; exit 2 ;;
 esac
 
