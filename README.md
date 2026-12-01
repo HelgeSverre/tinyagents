@@ -1,8 +1,8 @@
 # tinyagents
 
 [![license](https://img.shields.io/badge/license-MIT-1a7f37?style=flat-square&labelColor=24292f)](LICENSE)
-[![complete](https://img.shields.io/badge/complete-8%20of%208-8250df?style=flat-square&labelColor=24292f)](#implementations)
-[![planned](https://img.shields.io/badge/planned-52-57606a?style=flat-square&labelColor=24292f)](#planned-languages)
+[![complete](https://img.shields.io/badge/complete-13%20of%2013-8250df?style=flat-square&labelColor=24292f)](#implementations)
+[![planned](https://img.shields.io/badge/planned-48-57606a?style=flat-square&labelColor=24292f)](#planned-languages)
 [![spec](https://img.shields.io/badge/spec-SPECIFICATION.md-9a6700?style=flat-square&labelColor=24292f)](SPECIFICATION.md)
 
 A minimal AI coding agent with a scrollback transcript and a one-line prompt editor — specified once, reimplemented in many languages to compare how each language expresses the same problem.
@@ -25,6 +25,11 @@ _Each row links to the track directory. Status counts the eight steps of [`SPECI
 | Kotlin   | [![Kotlin](https://img.shields.io/badge/Kotlin-7F52FF?logo=kotlin&logoColor=white)](tinyagent-kotlin/) | [`tinyagent-kotlin/`](tinyagent-kotlin/) | ✅ Complete (1–8) | **Kotlin 2.1 / JVM** (GraalVM native-image not wired yet); Ktor CIO + kotlinx.serialization |
 | Haxe     | [![Haxe](https://img.shields.io/badge/Haxe-EA8220?logo=haxe&logoColor=white)](tinyagent-haxe/)         | [`tinyagent-haxe/`](tinyagent-haxe/)     | ✅ Complete (1–8) | **Haxe 4.3 + hxcpp**; `curl -K -` subprocess; small inline-C++ POSIX shim |
 | Swift    | [![Swift](https://img.shields.io/badge/Swift-F05138?logo=swift&logoColor=white)](tinyagent-swift/)     | [`tinyagent-swift/`](tinyagent-swift/)   | ✅ Complete (1–8) | **Swift 6.2 + SwiftPM**; `URLSession` streaming; `posix_spawn` process groups; build plugin embeds prompts |
+| Odin     | [![Odin](https://img.shields.io/badge/Odin-3882D2?logoColor=white)](tinyagent-odin/)                   | [`tinyagent-odin/`](tinyagent-odin/)     | ✅ Complete (1–8) | **Odin 2026-09**, stdlib-only (`core:`); `curl -K -` with `poll()` idle timeout; `#load` prompts; 473 KB binary |
+| Fortran  | [![Fortran](https://img.shields.io/badge/Fortran-734F96?logo=fortran&logoColor=white)](tinyagent-fortran/) | [`tinyagent-fortran/`](tinyagent-fortran/) | ✅ Complete (1–8) | **gfortran 16.2** (Fortran 2018/2023); `elemental` UTF-8 line editor, arena JSON, 2D tool matrix, C POSIX shim; 338 KB binary |
+| Verilog  | [![SystemVerilog](https://img.shields.io/badge/Verilog-007ACC?logoColor=white)](tinyagent-verilog/)    | [`tinyagent-verilog/`](tinyagent-verilog/) | ✅ Complete (1–8) | **Verilator 5.054** (SystemVerilog); clocked top-level FSM, 128-bit bit-vector ULID, 10-bit `TOOL_MASK` ROM, DPI-C POSIX bridge |
+| Make     | [![GNU Make](https://img.shields.io/badge/GNU%20Make-A42E2B?logo=gnu&logoColor=white)](tinyagent-make/) | [`tinyagent-make/`](tinyagent-make/)     | ✅ Complete (1–8) | **GNU Make 3.81** + `jq`; native Make provider resolution, `tool-*` targets, recursive `$(MAKE)` delegate; documented POSIX helpers |
+| Prolog   | [![SWI-Prolog](https://img.shields.io/badge/Prolog-74283C?logo=prolog&logoColor=white)](tinyagent-prolog/) | [`tinyagent-prolog/`](tinyagent-prolog/) | ✅ Complete (1–8) | **SWI-Prolog 11**, 100% pure Prolog; `term_expansion` prompts, DCG SSE/CSI parsers, zipper UTF-8 editor, `qsave_program` 258 KB binary |
 
 Per-track detail — progress, build notes, deviations, tradeoffs — lives in each implementation's `README.md` and `JOURNAL.md`.
 
@@ -43,7 +48,6 @@ _Chosen for paradigm contrast rather than for convenience: every entry below is 
 | [Zig](https://ziglang.org)                | Comptime, manual allocation, `std.http`, error unions everywhere          |
 | [C](https://en.cppreference.com/w/c)      | The floor: no deps at all, hand-rolled JSON and SSE, deliberate footguns  |
 | [C++](https://isocpp.org)                 | RAII + `<format>`; how much stdlib before the comparison stops meaning something |
-| [Odin](https://odin-lang.org)             | Data-oriented, explicit allocators, `core:` stdlib, no OOP to hide behind |
 | [D](https://dlang.org)                    | CTFE and mixins do the codegen; GC vs `@nogc`, ranges, `ldc2`             |
 | [Ada](https://ada-lang.io)                | Contracts, strong typing and tasking; a safety-critical posture           |
 | [Hare](https://harelang.org)              | No runtime, no generics, small stdlib; C's discipline, modern spelling    |
@@ -98,8 +102,6 @@ _Chosen for paradigm contrast rather than for convenience: every entry below is 
 | Language                                        | What it stresses                                              |
 | ----------------------------------------------- | ------------------------------------------------------------- |
 | [Julia](https://julialang.org)                  | Multiple dispatch, JIT warm-up vs `--compile=min`             |
-| [Fortran](https://fortran-lang.org)             | Array syntax, `do concurrent`, coarrays; gfortran as the whole toolchain |
-| [Prolog](https://www.swi-prolog.org)            | Unification and backtracking — can it stream a response at all? |
 | [BQN](https://mlochbaum.github.io/BQN)          | Tacit array code for reshaping JSON; CBQN as the runtime      |
 
 #### Paradigm probes
@@ -112,7 +114,6 @@ _Chosen for paradigm contrast rather than for convenience: every entry below is 
 | [Unison](https://www.unison-lang.org)                 | Content-addressed code; no build-or-link step in the usual sense |
 | [Pharo](https://pharo.org)                            | Live image and message passing; where the "single binary" goes  |
 | [Forth](https://gforth.org)                           | Stack machine and immediate words; the smallest possible runtime |
-| [Make](https://www.gnu.org/software/make)             | The original dependency engine: pattern rules, `$(shell …)` at expansion time, `$(MAKE)` for delegation. No JSON, no state, no error model beyond the recipe line — the most hostile of the three, and the best story for file-backed sessions |
 | [Just](https://just.systems)                          | A task runner with real interpolation, parameters and shebang recipes — the loophole being that a `#!/usr/bin/env bash` recipe is a whole program with arguments passed in. It also runs this repo's own Justfile, which makes it the control case for the family |
 | [Jakefile](https://jakefile.dev)                      | A task graph as the agent loop: one `turn` task, one task per tool, `@if` for provider selection, session state in files, `jq` for JSON, `curl -N` for SSE. It has no data structures and no in-process state, so the honest question it asks is where the shell ends and the language begins. |
 
@@ -245,6 +246,11 @@ tinyagent/
 ├── tinyagent-haxe/        – Haxe     · hxcpp + curl
 ├── tinyagent-kotlin/      – Kotlin   · JVM + GraalVM native-image
 ├── tinyagent-swift/       – Swift    · SwiftPM
+├── tinyagent-odin/        – Odin     · stdlib-only, #load prompts
+├── tinyagent-fortran/     – Fortran  · gfortran 16.2, arena JSON, C POSIX shim
+├── tinyagent-verilog/     – Verilog  · Verilator 5.054, clocked FSM, DPI-C shim
+├── tinyagent-make/        – Make     · GNU Make 3.81 + jq, recursive $(MAKE) delegate
+├── tinyagent-prolog/      – Prolog   · SWI-Prolog 11, pure Prolog, DCGs, zipper editor
 └── tinyagent-sema/        – Sema     · VM-hosted
 ```
 
@@ -274,7 +280,7 @@ _The `Justfile` recipes every track exposes. Learn them once; they work everywhe
 | `just clean`         | Remove build artefacts                                                 |
 | `just install`       | Release build, then copy to `~/.local/bin/tinyagent-<lang>`            |
 | `just uninstall`     | Remove the installed binary                                            |
-| `just tui [scenes]`  | Render-check the terminal UI against `tests/tui/*.screen` goldens      |
+| `just tui <lang> [scenario…]` | Render-check the terminal UI against `tests/tui/*.screen` goldens |
 
 Override the install location with **`LOCAL_BIN=/path/to/bin`**.
 

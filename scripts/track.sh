@@ -23,6 +23,11 @@ case $lang in
   haxe)   bin=$dir/bin/Main ;;
   sema)   bin=$dir/tinyagent-sema ;;
   swift)  bin=$dir/.build/debug/tinyagent-swift ;;
+  odin)   bin=$dir/tinyagent-odin ;;
+  fortran) bin=$dir/tinyagent-fortran ;;
+  verilog) bin=$dir/tinyagent-verilog ;;
+  make)    bin=$dir/tinyagent-make ;;
+  prolog)  bin=$dir/tinyagent-prolog ;;
   *) echo "unknown track: $lang" >&2; exit 2 ;;
 esac
 
