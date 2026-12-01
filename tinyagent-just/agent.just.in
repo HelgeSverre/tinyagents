@@ -1,0 +1,533 @@
+set quiet
+set shell := ["bash", "-uc"]
+
+# ── Paths & self-reference ───────────────────────────────────────────────────
+just_bin  := just_executable()
+self      := justfile()
+track_dir := parent_directory(justfile_directory())
+ops       := track_dir / "helpers" / "ops.py"
+sse       := track_dir / "helpers" / "sse_stream.py"
+pgrp      := track_dir / "helpers" / "pgrp_run.py"
+jq_dir    := track_dir / "jq"
+
+# ── Build-time inlined prompts (raw Just strings, injected by `just build`) ──
+# @PROMPTS@
+
+# ── Provider & model resolution (pure Just conditionals & env()) ─────────────
+prov_coder    := if env("TINYAGENT_CODER_PROVIDER", "") != "" { env("TINYAGENT_CODER_PROVIDER") } else if env("TINYAGENT_PROVIDER", "") != "" { env("TINYAGENT_PROVIDER") } else { "openai" }
+prov_planner  := if env("TINYAGENT_PLANNER_PROVIDER", "") != "" { env("TINYAGENT_PLANNER_PROVIDER") } else if env("TINYAGENT_PROVIDER", "") != "" { env("TINYAGENT_PROVIDER") } else { "openai" }
+prov_explorer := if env("TINYAGENT_EXPLORER_PROVIDER", "") != "" { env("TINYAGENT_EXPLORER_PROVIDER") } else if env("TINYAGENT_PROVIDER", "") != "" { env("TINYAGENT_PROVIDER") } else { "openai" }
+
+model_coder    := if env("TINYAGENT_CODER_MODEL", "") != "" { env("TINYAGENT_CODER_MODEL") } else if env("TINYAGENT_MODEL", "") != "" { env("TINYAGENT_MODEL") } else if prov_coder == "anthropic" { "claude-opus-5-5" } else { "gpt-6-luna" }
+model_planner  := if env("TINYAGENT_PLANNER_MODEL", "") != "" { env("TINYAGENT_PLANNER_MODEL") } else if env("TINYAGENT_MODEL", "") != "" { env("TINYAGENT_MODEL") } else if prov_planner == "anthropic" { "claude-opus-5-5" } else { "gpt-6-luna" }
+model_explorer := if env("TINYAGENT_EXPLORER_MODEL", "") != "" { env("TINYAGENT_EXPLORER_MODEL") } else if env("TINYAGENT_MODEL", "") != "" { env("TINYAGENT_MODEL") } else if prov_explorer == "anthropic" { "claude-haiku-5-5" } else { "gpt-6-luna" }
+
+openai_url    := trim_end_match(if env("OPENAI_BASE_URL", "") != "" { env("OPENAI_BASE_URL") } else { "https://api.openai.com/v1" }, "/")
+anthropic_url := trim_end_match(if env("ANTHROPIC_BASE_URL", "") != "" { env("ANTHROPIC_BASE_URL") } else { "https://api.anthropic.com" }, "/")
+
+endpoint_openai    := openai_url + "/chat/completions"
+endpoint_anthropic := anthropic_url + "/v1/messages"
+
+reasoning_effort := env("OPENAI_REASONING_EFFORT", "none")
+context_window   := if env("TINYAGENT_CONTEXT_WINDOW", "") != "" { env("TINYAGENT_CONTEXT_WINDOW") } else { "1000000" }
+idle_timeout     := if env("TINYAGENT_IDLE_TIMEOUT", "") != "" { env("TINYAGENT_IDLE_TIMEOUT") } else { "120" }
+
+# ── Per-agent toolsets (pure Just variables) ─────────────────────────────────
+tools_coder    := "bash grep read write read_history task_create task_update task_list task_get_active delegate"
+tools_planner  := "grep read read_history task_create task_update task_list task_get_active delegate"
+tools_explorer := "bash grep read read_history"
+
+# ── Validation recipes ───────────────────────────────────────────────────────
+
+[no-cd]
+check-providers:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for pair in "coder:{{prov_coder}}" "planner:{{prov_planner}}" "explorer:{{prov_explorer}}"; do
+      ag="${pair%%:*}"
+      pv="${pair#*:}"
+      if [[ "$pv" != "openai" && "$pv" != "anthropic" ]]; then
+        printf 'error: unknown provider %s (check TINYAGENT_PROVIDER / TINYAGENT_%s_PROVIDER)\n' "$pv" "$(echo "$ag" | tr 'a-z' 'A-Z')" >&3
+        printf '2' > "$TA_STATE_DIR/exit_code"
+        exit 2
+      fi
+    done
+
+[no-cd]
+check-keys: check-providers
+    #!/usr/bin/env bash
+    set -euo pipefail
+    need_o=0; need_a=0
+    for pv in "{{prov_coder}}" "{{prov_planner}}" "{{prov_explorer}}"; do
+      [[ "$pv" == "openai" ]] && need_o=1
+      [[ "$pv" == "anthropic" ]] && need_a=1
+    done
+    if [[ $need_o == 1 && -z "${OPENAI_API_KEY:-}" ]]; then
+      printf 'error: missing API key: OPENAI_API_KEY is not set\n' >&3
+      printf '2' > "$TA_STATE_DIR/exit_code"
+      exit 2
+    fi
+    if [[ $need_a == 1 && -z "${ANTHROPIC_API_KEY:-}" ]]; then
+      printf 'error: missing API key: ANTHROPIC_API_KEY is not set\n' >&3
+      printf '2' > "$TA_STATE_DIR/exit_code"
+      exit 2
+    fi
+
+# ── Prompt rendering, status line, transcript replay ─────────────────────────
+
+[no-cd]
+render-prompt agent model depth="0":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sdir="$TA_STATE_DIR/d{{depth}}"
+    mkdir -p "$sdir"
+    case "{{agent}}" in
+      coder)    TA_PROMPT_TMPL="$prompt_coder" ;;
+      planner)  TA_PROMPT_TMPL="$prompt_planner" ;;
+      explorer) TA_PROMPT_TMPL="$prompt_explorer" ;;
+      *)        TA_PROMPT_TMPL="$prompt_coder" ;;
+    esac
+    export TA_PROMPT_TMPL
+    "{{ops}}" render_prompt "{{agent}}" "{{model}}" "$TA_CWD" "$TA_GIT_BRANCH" "$TA_SESSION_FILE" "{{jq_dir}}/tools_catalog.json" "$sdir/sys_prompt.txt"
+
+[no-cd]
+status-line agent:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{agent}}" in
+      coder)    model="{{model_coder}}" ;;
+      planner)  model="{{model_planner}}" ;;
+      explorer) model="{{model_explorer}}" ;;
+      *)        model="{{model_coder}}" ;;
+    esac
+    "{{ops}}" status_line "$TA_CWD" "{{agent}}" "$model" "$TA_SESSION_FILE" "{{context_window}}" "$TA_USE_COLOR" "$TA_STATE_DIR/status_line.txt"
+
+[no-cd]
+replay agent:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -f "$TA_SESSION_FILE" ]]; then
+      uc=false
+      [[ "$TA_USE_COLOR" == "1" ]] && uc=true
+      jq -r -s --argjson use_color "$uc" --arg root_agent "{{agent}}" -f "{{jq_dir}}/replay.jq" "$TA_SESSION_FILE"
+    fi
+
+[no-cd]
+log-user agent:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{agent}}" in
+      coder)    model="{{model_coder}}" ;;
+      planner)  model="{{model_planner}}" ;;
+      explorer) model="{{model_explorer}}" ;;
+      *)        model="{{model_coder}}" ;;
+    esac
+    "{{ops}}" log_user "$TA_SESSION_FILE" "{{agent}}" "$model" "$TA_CWD" "$TA_GIT_BRANCH" "$TA_STATE_DIR/prompt.txt"
+
+[no-cd]
+cancel-cleanup agent:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ ! -f "$TA_STATE_DIR/d0/turn_status" ]]; then
+      if [[ -f "$TA_STATE_DIR/d0/stream.json" ]]; then
+        "{{ops}}" log_assistant "$TA_SESSION_FILE" "{{agent}}" "$TA_STATE_DIR/d0/stream.json" "$TA_STATE_DIR/d0/last_text.txt"
+      fi
+      if [[ "$TA_USE_COLOR" == "1" ]]; then
+        printf '\033[33m[cancelled]\033[0m\n'
+      else
+        printf '[cancelled]\n'
+      fi
+      printf 'cancelled' > "$TA_STATE_DIR/d0/turn_status"
+    fi
+
+# ── --debug-prompt (non-streaming raw JSON to stderr) ────────────────────────
+
+[no-cd]
+debug-prompt: check-keys
+    #!/usr/bin/env bash
+    set -euo pipefail
+    "{{just_bin}}" -f "{{self}}" render-prompt "coder" "{{model_coder}}" "0"
+    sdir="$TA_STATE_DIR/d0"
+    sys_p=$(cat "$sdir/sys_prompt.txt")
+    user_p=$(cat "$TA_STATE_DIR/prompt.txt")
+    endpoint=$(if [[ "{{prov_coder}}" == "anthropic" ]]; then echo "{{endpoint_anthropic}}"; else echo "{{endpoint_openai}}"; fi)
+    jq -n --arg u "$user_p" '[{type:"message",role:"user",agent:"coder",content:[{type:"text",text:$u}]}]' \
+      | jq -f "{{jq_dir}}/build_request.jq" \
+        --arg agent "coder" --arg provider "{{prov_coder}}" --arg model "{{model_coder}}" \
+        --arg sys_prompt "$sys_p" --argjson context_window "{{context_window}}" \
+        --arg reasoning_effort "{{reasoning_effort}}" --argjson max_tokens 1024 \
+        --argjson stream false --slurpfile catalog "{{jq_dir}}/tools_catalog.json" \
+      > "$sdir/request.json"
+    chmod 600 "$sdir/request.json"
+    "{{ops}}" debug_curl "{{prov_coder}}" "$endpoint" "$sdir/request.json" "$TA_STATE_DIR/exit_code"
+
+# ── Request builder via jq (30% safe buffer + repair rules 0-5) ──────────────
+
+[no-cd]
+build-request agent provider model depth="0":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    "{{just_bin}}" -f "{{self}}" render-prompt "{{agent}}" "{{model}}" "{{depth}}"
+    sdir="$TA_STATE_DIR/d{{depth}}"
+    sys_p=$(cat "$sdir/sys_prompt.txt")
+    jq -s -f "{{jq_dir}}/build_request.jq" \
+      --arg agent "{{agent}}" --arg provider "{{provider}}" --arg model "{{model}}" \
+      --arg sys_prompt "$sys_p" --argjson context_window "{{context_window}}" \
+      --arg reasoning_effort "{{reasoning_effort}}" --argjson max_tokens 32000 \
+      --argjson stream true --slurpfile catalog "{{jq_dir}}/tools_catalog.json" \
+      "$TA_SESSION_FILE" > "$sdir/request.json"
+    chmod 600 "$sdir/request.json"
+
+# ── Single model round-trip + sequential tool dispatch via `just tool-*` ─────
+
+[no-cd]
+turn agent provider model is_subagent="0" depth="0":
+    #!/usr/bin/env bash
+    set -uo pipefail
+    trap '' INT
+    sdir="$TA_STATE_DIR/d{{depth}}"
+    mkdir -p "$sdir"
+    "{{just_bin}}" -f "{{self}}" build-request "{{agent}}" "{{provider}}" "{{model}}" "{{depth}}"
+    endpoint=$(if [[ "{{provider}}" == "anthropic" ]]; then echo "{{endpoint_anthropic}}"; else echo "{{endpoint_openai}}"; fi)
+    rm -f "$sdir/stream.json" "$sdir/turn_status"
+    python3 -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execv(sys.argv[1], sys.argv[1:])' \
+      "{{sse}}" "{{provider}}" "{{agent}}" "$endpoint" "$sdir/request.json" "{{idle_timeout}}" "$sdir/stream.json" || true
+    st=$(jq -r '.status // "cancelled"' "$sdir/stream.json" 2>/dev/null || echo "cancelled")
+    if [[ "$st" == "cancelled" ]]; then
+      if [[ -f "$sdir/stream.json" ]]; then
+        "{{ops}}" log_assistant "$TA_SESSION_FILE" "{{agent}}" "$sdir/stream.json" "$sdir/last_text.txt"
+      fi
+      if [[ "{{is_subagent}}" == "0" ]]; then
+        if [[ "$TA_USE_COLOR" == "1" ]]; then printf '\033[33m[cancelled]\033[0m\n'; else printf '[cancelled]\n'; fi
+      fi
+      printf 'cancelled' > "$sdir/turn_status"
+      exit 0
+    fi
+    if [[ "$st" == "error" ]]; then
+      emsg=$(jq -r '.error' "$sdir/stream.json")
+      printf '%s' "$emsg" > "$sdir/turn_error"
+      if [[ "{{is_subagent}}" == "0" ]]; then
+        if [[ "$TA_USE_COLOR" == "1" ]]; then printf '\033[31merror: %s\033[0m\n' "$emsg"; else printf 'error: %s\n' "$emsg"; fi
+      fi
+      printf 'error' > "$sdir/turn_status"
+      exit 0
+    fi
+    "{{ops}}" log_assistant "$TA_SESSION_FILE" "{{agent}}" "$sdir/stream.json" "$sdir/last_text.txt"
+    ncalls=$(jq '.tool_calls | length' "$sdir/stream.json")
+    if [[ "$ncalls" -eq 0 ]]; then
+      sr=$(jq -r '.stop_reason' "$sdir/stream.json")
+      if [[ "$sr" == "max_tokens" ]]; then printf 'max_tokens' > "$sdir/turn_status"
+      else printf 'end_turn' > "$sdir/turn_status"; fi
+      exit 0
+    fi
+    case "{{agent}}" in
+      coder)    allowed_tools="{{tools_coder}}" ;;
+      planner)  allowed_tools="{{tools_planner}}" ;;
+      explorer) allowed_tools="{{tools_explorer}}" ;;
+      *)        allowed_tools="" ;;
+    esac
+    aborted=""
+    for i in $(seq 0 $((ncalls - 1))); do
+      jq --argjson i "$i" '.tool_calls[$i]' "$sdir/stream.json" > "$sdir/call.json"
+      cid=$(jq -r '.call_id' "$sdir/call.json")
+      tname=$(jq -r '.name' "$sdir/call.json")
+      jq '.input' "$sdir/call.json" > "$sdir/tool_input.json"
+      "{{ops}}" log_tool_use "$TA_SESSION_FILE" "{{agent}}" "$cid" "$tname" "$sdir/tool_input.json"
+      allowed=0
+      for a in $allowed_tools; do [[ "$a" == "$tname" ]] && allowed=1; done
+      if [[ "$tname" == "delegate" ]]; then
+        rm -f "$sdir/tool_out.json" "$sdir/delegate_abort"
+        d_target=$(jq -r '.agent // ""' "$sdir/tool_input.json")
+        d_brief=$(jq -r '(.brief // "") + "x"' "$sdir/tool_input.json"); d_brief="${d_brief%x}"
+        "{{just_bin}}" -f "{{self}}" tool-delegate "{{agent}}" "$d_target" "$d_brief" "$cid" "{{depth}}" || true
+        if [[ -f "$sdir/delegate_abort" ]]; then
+          ab=$(cat "$sdir/delegate_abort")
+          if [[ "$ab" == "cancelled" ]]; then
+            jq -n '{content:"[cancelled by user]",is_error:true,truncated:false,original_bytes:19,summary_hint:"cancelled",cancelled:true}' > "$sdir/tool_out.json"
+            "{{ops}}" log_tool_result "$TA_SESSION_FILE" "{{agent}}" "$cid" "$sdir/tool_out.json"
+            if [[ "{{is_subagent}}" == "0" ]]; then
+              if [[ "$TA_USE_COLOR" == "1" ]]; then printf '\033[33m[cancelled]\033[0m\n'; else printf '[cancelled]\n'; fi
+            fi
+          fi
+          aborted="$ab"
+          break
+        fi
+      else
+        "{{ops}}" print_tool_call "$tname" "$sdir/tool_input.json" "$TA_USE_COLOR"
+        rm -f "$sdir/tool_out.json"
+        if [[ $allowed == 0 ]]; then
+          jq -n --arg t "$tname" '{content:("unknown or disallowed tool: "+$t),is_error:true,truncated:false,original_bytes:0,summary_hint:"",cancelled:false}' > "$sdir/tool_out.json"
+        else
+          case "$tname" in
+            bash)
+              b_cmd=$(jq -r '(.command // "") + "x"' "$sdir/tool_input.json"); b_cmd="${b_cmd%x}"
+              b_to=$(jq -r '(.timeout_s // 120) | if . <= 0 then 120 else . end' "$sdir/tool_input.json")
+              "{{just_bin}}" -f "{{self}}" tool-bash "$b_cmd" "$b_to" "{{depth}}" || true
+              ;;
+            grep)
+              g_pat=$(jq -r '(.pattern // "") + "x"' "$sdir/tool_input.json"); g_pat="${g_pat%x}"
+              g_path=$(jq -r '.path // ""' "$sdir/tool_input.json")
+              g_glob=$(jq -r '.glob // ""' "$sdir/tool_input.json")
+              g_ci=$(jq -r 'if .case_insensitive then "true" else "false" end' "$sdir/tool_input.json")
+              "{{just_bin}}" -f "{{self}}" tool-grep "$g_pat" "$g_path" "$g_glob" "$g_ci" "{{depth}}" || true
+              ;;
+            read)
+              r_path=$(jq -r '.path // ""' "$sdir/tool_input.json")
+              r_off=$(jq -r '.offset // 0' "$sdir/tool_input.json")
+              r_lim=$(jq -r '.limit // 2000' "$sdir/tool_input.json")
+              "{{just_bin}}" -f "{{self}}" tool-read "$r_path" "$r_off" "$r_lim" "{{depth}}" || true
+              ;;
+            write)
+              w_path=$(jq -r '.path // ""' "$sdir/tool_input.json")
+              w_has=$(jq -r 'if has("content") and .content != null then "1" else "0" end' "$sdir/tool_input.json")
+              w_content=$(jq -r '(.content // "") + "x"' "$sdir/tool_input.json"); w_content="${w_content%x}"
+              "{{just_bin}}" -f "{{self}}" tool-write "$w_path" "$w_content" "$w_has" "{{depth}}" || true
+              ;;
+            read_history)
+              h_off=$(jq -r '.offset // 0' "$sdir/tool_input.json")
+              h_lim=$(jq -r '.limit // 20' "$sdir/tool_input.json")
+              h_types=$(jq -c '.types // []' "$sdir/tool_input.json")
+              h_role=$(jq -r '.role // ""' "$sdir/tool_input.json")
+              h_query=$(jq -r '(.query // "") + "x"' "$sdir/tool_input.json"); h_query="${h_query%x}"
+              h_ei=$(jq -r 'if has("expand_index") and .expand_index != null then (.expand_index|tostring) else "" end' "$sdir/tool_input.json")
+              "{{just_bin}}" -f "{{self}}" tool-read-history "$h_off" "$h_lim" "$h_types" "$h_role" "$h_query" "$h_ei" "{{depth}}" || true
+              ;;
+            task_create)
+              tc_title=$(jq -r '(.title // "") + "x"' "$sdir/tool_input.json"); tc_title="${tc_title%x}"
+              tc_items=$(jq -c 'if has("items") then .items else null end' "$sdir/tool_input.json")
+              "{{just_bin}}" -f "{{self}}" tool-task-create "$tc_title" "$tc_items" "{{depth}}" || true
+              ;;
+            task_update)
+              tu_id=$(jq -r '.id // ""' "$sdir/tool_input.json")
+              tu_status=$(jq -r '.status // ""' "$sdir/tool_input.json")
+              tu_text=$(jq -r '(.text // "") + "x"' "$sdir/tool_input.json"); tu_text="${tu_text%x}"
+              "{{just_bin}}" -f "{{self}}" tool-task-update "$tu_id" "$tu_status" "$tu_text" "{{depth}}" || true
+              ;;
+            task_list)
+              "{{just_bin}}" -f "{{self}}" tool-task-list "{{depth}}" || true
+              ;;
+            task_get_active)
+              "{{just_bin}}" -f "{{self}}" tool-task-get-active "{{depth}}" || true
+              ;;
+          esac
+        fi
+        "{{ops}}" print_tool_result "$tname" "$sdir/tool_out.json" "$TA_USE_COLOR"
+      fi
+      "{{ops}}" log_tool_result "$TA_SESSION_FILE" "{{agent}}" "$cid" "$sdir/tool_out.json"
+      if [[ "$(jq -r '.cancelled // false' "$sdir/tool_out.json")" == "true" ]]; then
+        if [[ "{{is_subagent}}" == "0" ]]; then
+          if [[ "$TA_USE_COLOR" == "1" ]]; then printf '\033[33m[cancelled]\033[0m\n'; else printf '[cancelled]\n'; fi
+        fi
+        aborted="cancelled"
+        break
+      fi
+    done
+    if [[ -n "$aborted" ]]; then printf '%s' "$aborted" > "$sdir/turn_status"
+    else printf 'continue' > "$sdir/turn_status"; fi
+
+# ── Agent loop (50 round-trip cap; invokes `just turn` per step) ─────────────
+
+[no-cd]
+agent-loop agent is_subagent="0" depth="0":
+    #!/usr/bin/env bash
+    set -uo pipefail
+    sdir="$TA_STATE_DIR/d{{depth}}"
+    mkdir -p "$sdir"
+    rm -f "$sdir/last_text.txt" "$sdir/turn_error"
+    case "{{agent}}" in
+      coder)    prov="{{prov_coder}}";    model="{{model_coder}}" ;;
+      planner)  prov="{{prov_planner}}";  model="{{model_planner}}" ;;
+      explorer) prov="{{prov_explorer}}"; model="{{model_explorer}}" ;;
+      *)        prov="{{prov_coder}}";    model="{{model_coder}}" ;;
+    esac
+    final_st="loop_cap"
+    for r in $(seq 1 50); do
+      rm -f "$sdir/turn_status"
+      "{{just_bin}}" -f "{{self}}" turn "{{agent}}" "$prov" "$model" "{{is_subagent}}" "{{depth}}" || true
+      ts=$(cat "$sdir/turn_status" 2>/dev/null || echo "cancelled")
+      if [[ "$ts" != "continue" ]]; then
+        final_st="$ts"
+        break
+      fi
+    done
+    if [[ "$final_st" == "loop_cap" && "{{is_subagent}}" == "0" ]]; then
+      if [[ "$TA_USE_COLOR" == "1" ]]; then
+        printf '\033[31merror: stopped after 50 model round-trips\033[0m\n'
+      else
+        printf 'error: stopped after 50 model round-trips\n'
+      fi
+    fi
+    printf '%s' "$final_st" > "$sdir/loop_status"
+    if [[ "$final_st" == "end_turn" ]]; then printf '0' > "$TA_STATE_DIR/exit_code"
+    else printf '1' > "$TA_STATE_DIR/exit_code"; fi
+
+# ── Headless --prompt recipe ─────────────────────────────────────────────────
+
+[no-cd]
+prompt agent: check-keys
+    #!/usr/bin/env bash
+    set -uo pipefail
+    mkdir -p "$TA_STATE_DIR/d0"
+    "{{just_bin}}" -f "{{self}}" log-user "{{agent}}"
+    "{{just_bin}}" -f "{{self}}" agent-loop "{{agent}}" "0" "0" || true
+    printf 'session: %s\n' "$TA_SESSION_FILE" >&3
+
+# ══════════════════════════════════════════════════════════════════════════════
+# One parameterized Just recipe per tool!
+# ══════════════════════════════════════════════════════════════════════════════
+
+[no-cd]
+tool-bash $cmd $timeout="120" depth="0":
+    #!/usr/bin/env bash
+    set -uo pipefail
+    sdir="$TA_STATE_DIR/d{{depth}}"
+    if [[ -z "$cmd" ]]; then
+      jq -n '{content:"missing required parameter: command",is_error:true,truncated:false,original_bytes:0,summary_hint:"",cancelled:false}' > "$sdir/tool_out.json"
+      exit 0
+    fi
+    "{{pgrp}}" "$timeout" "$sdir/pgrp.json" bash -c "$cmd"
+    jq --argjson to "$timeout" '
+      if .spawn_error then {content:.error,is_error:true,truncated:false,original_bytes:0,summary_hint:"",cancelled:false}
+      elif .cancelled then {content:"[cancelled by user]",is_error:true,truncated:false,original_bytes:0,summary_hint:"cancelled",cancelled:true}
+      elif .timed_out then {content:"killed after \($to)s timeout",is_error:true,truncated:false,original_bytes:0,summary_hint:"killed after \($to)s timeout",cancelled:false}
+      else
+        (.body) as $b |
+        (if ($b|length)==0 then "exit=\(.exit_code)"
+         elif ($b|endswith("\n")) then "\($b)exit=\(.exit_code)"
+         else "\($b)\nexit=\(.exit_code)" end) as $c |
+        {content:$c,is_error:false,truncated:.truncated,original_bytes:.original_bytes,summary_hint:"exit=\(.exit_code) · \(.line_count) lines",cancelled:false}
+      end' "$sdir/pgrp.json" > "$sdir/tool_out.json"
+
+[no-cd]
+tool-grep $pattern $path="" $glob_pat="" $case_insensitive="false" depth="0":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sdir="$TA_STATE_DIR/d{{depth}}"
+    "{{ops}}" tool_grep "{{pgrp}}" "$sdir/pgrp.json" "$sdir/tool_out.json"
+
+[no-cd]
+tool-read $path $offset="0" $limit="2000" depth="0":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    "{{ops}}" tool_read "$TA_STATE_DIR/d{{depth}}/tool_out.json"
+
+[no-cd]
+tool-write $path $content $has_content="1" depth="0":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    "{{ops}}" tool_write "$TA_STATE_DIR/d{{depth}}/tool_out.json"
+
+[no-cd]
+tool-read-history $offset="0" $limit="20" $types_json="[]" $role="" $query="" $expand_index="" depth="0":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    inp=$(jq -n \
+      --argjson offset "${offset:-0}" \
+      --argjson limit "${limit:-20}" \
+      --argjson types "${types_json:-[]}" \
+      --arg role "$role" \
+      --arg query "$query" \
+      --arg ei "$expand_index" \
+      '{offset:$offset, limit:$limit, types:$types, role:$role, query:$query} + (if $ei != "" then {expand_index:($ei|tonumber)} else {} end)')
+    jq -s --argjson inp "$inp" -f "{{jq_dir}}/read_history.jq" "$TA_SESSION_FILE" \
+      | jq '{content:.content,is_error:.is_error,truncated:false,original_bytes:(.content|utf8bytelength),summary_hint:"",cancelled:false}' \
+      > "$TA_STATE_DIR/d{{depth}}/tool_out.json"
+
+[no-cd]
+tool-task-create $title $items_json="[]" depth="0":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    "{{ops}}" tool_task_create "$TA_SESSION_FILE" "$TA_SESSION_ID" "$TA_STATE_DIR/d{{depth}}/tool_out.json"
+
+[no-cd]
+tool-task-update $id $status="" $text="" depth="0":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    "{{ops}}" tool_task_update "$TA_SESSION_FILE" "$TA_STATE_DIR/d{{depth}}/tool_out.json"
+
+[no-cd]
+tool-task-list depth="0":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tdir="${TA_SESSION_FILE%.jsonl}"
+    f=$(ls -1 "$tdir"/tasks-*.json 2>/dev/null | tail -1 || true)
+    if [[ -z "$f" ]]; then
+      jq -n '{content:"no active task list",is_error:false,truncated:false,original_bytes:19,summary_hint:"",cancelled:false}' > "$TA_STATE_DIR/d{{depth}}/tool_out.json"
+    else
+      jq -r '.items | map("- [" + (if .status=="done" then "x" elif .status=="in_progress" then "~" elif .status=="skipped" then "-" else " " end) + "] " + .id + " " + .text) | join("\n")' "$f" \
+        | jq -R -s '{content:rtrimstr("\n"),is_error:false,truncated:false,original_bytes:(rtrimstr("\n")|utf8bytelength),summary_hint:"",cancelled:false}' \
+        > "$TA_STATE_DIR/d{{depth}}/tool_out.json"
+    fi
+
+[no-cd]
+tool-task-get-active depth="0":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tdir="${TA_SESSION_FILE%.jsonl}"
+    f=$(ls -1 "$tdir"/tasks-*.json 2>/dev/null | tail -1 || true)
+    if [[ -z "$f" ]]; then
+      jq -n '{content:"null",is_error:false,truncated:false,original_bytes:4,summary_hint:"",cancelled:false}' > "$TA_STATE_DIR/d{{depth}}/tool_out.json"
+    else
+      jq -R -s '{content:.,is_error:false,truncated:false,original_bytes:(.|utf8bytelength),summary_hint:"",cancelled:false}' "$f" \
+        > "$TA_STATE_DIR/d{{depth}}/tool_out.json"
+    fi
+
+# ── Delegation via recursive `just -f ...`! ──────────────────────────────────
+
+[no-cd]
+tool-delegate caller $target $brief $call_id depth="0":
+    #!/usr/bin/env bash
+    set -uo pipefail
+    sdir="$TA_STATE_DIR/d{{depth}}"
+    sb=$(printf '%s' "$brief" | tr '\r\n' '  ' | python3 -c 'import sys; print(sys.stdin.read()[:60], end="")')
+    if [[ "$TA_USE_COLOR" == "1" ]]; then
+      printf '  \033[35m∘ delegate(%s, "%s")\033[0m\n' "$target" "$sb"
+    else
+      printf '  ∘ delegate(%s, "%s")\n' "$target" "$sb"
+    fi
+    case "{{caller}}" in
+      coder)    can_del=1 ;;
+      planner)  can_del=1 ;;
+      *)        can_del=0 ;;
+    esac
+    err_msg=""
+    if [[ $can_del == 0 ]]; then
+      err_msg="{{caller}} cannot delegate"
+    elif [[ "$target" != "coder" && "$target" != "planner" && "$target" != "explorer" ]]; then
+      err_msg="unknown agent: $target"
+    elif [[ "$target" == "{{caller}}" ]]; then
+      err_msg="cannot delegate to self ($target)"
+    elif [[ "$target" == "coder" ]]; then
+      err_msg="cannot delegate to coder (only explorer or planner)"
+    fi
+    if [[ -n "$err_msg" ]]; then
+      if [[ "$TA_USE_COLOR" == "1" ]]; then
+        printf '    \033[31m→ error: %s\033[0m\n' "$err_msg"
+      else
+        printf '    → error: %s\n' "$err_msg"
+      fi
+      jq -n --arg m "$err_msg" '{content:$m,is_error:true,truncated:false,original_bytes:($m|utf8bytelength),summary_hint:"",cancelled:false}' > "$sdir/tool_out.json"
+      exit 0
+    fi
+    "{{ops}}" log_delegate_start "$TA_SESSION_FILE" "{{caller}}" "$target" "$call_id"
+    next_d=$(( {{depth}} + 1 ))
+    "{{just_bin}}" -f "{{self}}" agent-loop "$target" "1" "$next_d" || true
+    sub_dir="$TA_STATE_DIR/d$next_d"
+    sub_st=$(cat "$sub_dir/loop_status" 2>/dev/null || echo "cancelled")
+    if [[ "$sub_st" == "cancelled" ]]; then
+      if [[ "$TA_USE_COLOR" == "1" ]]; then printf '  \033[35m∘ delegate → cancelled\033[0m\n'; else printf '  ∘ delegate → cancelled\n'; fi
+      printf 'cancelled' > "$sdir/delegate_abort"
+      exit 0
+    elif [[ "$sub_st" == "error" ]]; then
+      emsg=$(cat "$sub_dir/turn_error" 2>/dev/null || echo "provider error")
+      if [[ "$TA_USE_COLOR" == "1" ]]; then printf '  \033[35m∘ delegate → error: %s\033[0m\n' "$emsg"; else printf '  ∘ delegate → error: %s\n' "$emsg"; fi
+      printf 'error' > "$sdir/delegate_abort"
+      exit 0
+    elif [[ "$sub_st" == "loop_cap" ]]; then
+      msg="sub-agent stopped after 50 model round-trips"
+      if [[ "$TA_USE_COLOR" == "1" ]]; then printf '  \033[35m∘ delegate → error: %s\033[0m\n' "$msg"; else printf '  ∘ delegate → error: %s\n' "$msg"; fi
+      jq -n --arg m "$msg" '{content:$m,is_error:true,truncated:false,original_bytes:($m|utf8bytelength),summary_hint:"",cancelled:false}' > "$sdir/tool_out.json"
+      exit 0
+    else
+      "{{ops}}" log_delegate_end "$TA_SESSION_FILE" "{{caller}}" "$target" "$call_id" "$sub_dir/last_text.txt" "$sdir/tool_out.json" "$TA_USE_COLOR"
+    fi
