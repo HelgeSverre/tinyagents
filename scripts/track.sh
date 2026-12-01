@@ -31,6 +31,7 @@ case $lang in
   verilog) bin=$dir/tinyagent-verilog ;;
   make)    bin=$dir/tinyagent-make ;;
   prolog)  bin=$dir/tinyagent-prolog ;;
+  forth)   bin=$dir/tinyagent-forth ;;
   *) echo "unknown track: $lang" >&2; exit 2 ;;
 esac
 
