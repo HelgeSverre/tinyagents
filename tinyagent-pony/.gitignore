@@ -1,0 +1,4 @@
+/build/
+/tinyagent-pony
+/tinyagent-pony.dSYM/
+/src/prompts_embedded.pony

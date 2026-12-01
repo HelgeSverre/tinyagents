@@ -1,0 +1,45 @@
+set shell := ["bash", "-uc"]
+set dotenv-load
+
+bin_name := "tinyagent-pony"
+local_bin := env_var_or_default("LOCAL_BIN", env_var("HOME") + "/.local/bin")
+project_dir := justfile_directory()
+built_bin := project_dir + "/tinyagent-pony"
+
+[private]
+default:
+    @just --list
+
+# Build and run in [path]
+dev path=".":
+    @just build
+    cd "{{path}}" && "{{built_bin}}"
+
+[private]
+_gen-prompts:
+    @python3 -c 'import json, pathlib; d = pathlib.Path("{{project_dir}}"); lines = ["primitive PromptsEmbedded"]; [lines.append("  fun " + n + "(): String =>\n    " + json.dumps((d / "prompts" / (n + ".md")).read_text(), ensure_ascii=False)) for n in ("coder", "planner", "explorer")]; (d / "src" / "prompts_embedded.pony").write_text("\n".join(lines) + "\n")'
+
+[private]
+_build-shim:
+    @mkdir -p "{{project_dir}}/build"
+    cc -O2 -Wall -Wextra -c "{{project_dir}}/src/posix_shim.c" -o "{{project_dir}}/build/posix_shim.o"
+    ar rcs "{{project_dir}}/build/libta_posix.a" "{{project_dir}}/build/posix_shim.o"
+
+build: _gen-prompts _build-shim
+    cd "{{project_dir}}" && ponyc --debug --path build -o . -b tinyagent-pony src
+
+build-release: _gen-prompts _build-shim
+    cd "{{project_dir}}" && ponyc --strip --path build -o . -b tinyagent-pony src
+
+clean:
+    rm -rf "{{project_dir}}/build" "{{built_bin}}" "{{built_bin}}.dSYM" "{{project_dir}}/src/prompts_embedded.pony"
+
+# Release build → $LOCAL_BIN (default ~/.local/bin)
+install: build-release
+    mkdir -p "{{local_bin}}"
+    install -m 0755 "{{built_bin}}" "{{local_bin}}/{{bin_name}}"
+    @echo "installed: {{local_bin}}/{{bin_name}}"
+
+uninstall:
+    rm -f "{{local_bin}}/{{bin_name}}"
+    @echo "uninstalled: {{local_bin}}/{{bin_name}}"
