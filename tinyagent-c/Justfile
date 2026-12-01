@@ -1,0 +1,56 @@
+set shell := ["bash", "-uc"]
+set dotenv-load
+
+bin_name := "tinyagent-c"
+local_bin := env_var_or_default("LOCAL_BIN", env_var("HOME") + "/.local/bin")
+project_dir := justfile_directory()
+built_bin := project_dir + "/tinyagent-c"
+
+[private]
+default:
+    @just --list
+
+# Build and run in [path]
+dev path=".":
+    @just build
+    cd "{{path}}" && "{{built_bin}}"
+
+# Generate gen/prompts.h from prompts/*.md (embedded at build time; no runtime
+# prompt reads). The awk pass escapes backslashes and quotes and joins the
+# lines as C string literals.
+[private]
+gen-prompts:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{project_dir}}"
+    mkdir -p gen
+    {
+      echo '#ifndef TINYAGENT_PROMPTS_H'
+      echo '#define TINYAGENT_PROMPTS_H'
+      for pair in "explorer:PROMPT_EXPLORER" "planner:PROMPT_PLANNER" "coder:PROMPT_CODER"; do
+        f=${pair%%:*}; name=${pair##*:}
+        echo "static const char $name[] ="
+        awk 'BEGIN{ORS=""} { gsub(/\\/,"\\\\"); gsub(/"/,"\\\""); print "\"" $0 "\\n\"\n" }' "prompts/$f.md"
+        echo ";"
+      done
+      echo '#endif'
+    } > gen/prompts.h
+
+build: gen-prompts
+    cd "{{project_dir}}" && cc -std=c17 -O2 -g -Wall -Wextra -o tinyagent-c src/*.c
+
+build-release: gen-prompts
+    cd "{{project_dir}}" && cc -std=c17 -O2 -DNDEBUG -o tinyagent-c src/*.c
+
+clean:
+    rm -f "{{built_bin}}"
+
+# Release build → $LOCAL_BIN (default ~/.local/bin)
+install: build-release
+    mkdir -p "{{local_bin}}"
+    install -m 0755 "{{built_bin}}" "{{local_bin}}/{{bin_name}}"
+    @echo "installed: {{local_bin}}/{{bin_name}}"
+
+uninstall:
+    rm -f "{{local_bin}}/{{bin_name}}"
+    @echo "uninstalled: {{local_bin}}/{{bin_name}}"
