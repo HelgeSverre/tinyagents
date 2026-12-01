@@ -1,6 +1,5 @@
        IDENTIFICATION DIVISION.
        PROGRAM-ID. TINYAGENT.
-       AUTHOR. TINYAGENT-COBOL.
 
        DATA DIVISION.
        WORKING-STORAGE SECTION.
@@ -867,12 +866,13 @@
       *> =================================================================
        FORMAT-COUNT.
            MOVE SPACES TO WS-FMT-OUT
-           IF WS-FMT-VAL < 1000
+           EVALUATE TRUE
+             WHEN WS-FMT-VAL < 1000
                MOVE WS-FMT-VAL TO WS-FMT-NUM-STR
                PERFORM TRIM-FMT-NUM
                MOVE WS-FMT-TRIM(1:WS-FMT-TRIM-LEN) TO WS-FMT-OUT
                MOVE WS-FMT-TRIM-LEN TO WS-FMT-LEN
-           ELSE IF WS-FMT-VAL < 1000000
+             WHEN WS-FMT-VAL < 1000000
                COMPUTE WS-FMT-INT = WS-FMT-VAL / 1000
                COMPUTE WS-FMT-DEC = FUNCTION MOD(WS-FMT-VAL, 1000) / 100
                MOVE WS-FMT-INT TO WS-FMT-NUM-STR
@@ -889,7 +889,7 @@
                           WITH POINTER WS-FMT-LEN
                END-IF
                SUBTRACT 1 FROM WS-FMT-LEN
-           ELSE
+             WHEN OTHER
                COMPUTE WS-FMT-INT = WS-FMT-VAL / 1000000
                COMPUTE WS-FMT-DEC =
                    FUNCTION MOD(WS-FMT-VAL, 1000000) / 100000
@@ -907,7 +907,7 @@
                           WITH POINTER WS-FMT-LEN
                END-IF
                SUBTRACT 1 FROM WS-FMT-LEN
-           END-IF.
+           END-EVALUATE.
 
        TRIM-FMT-NUM.
            MOVE 1 TO WS-I
@@ -927,10 +927,11 @@
            MOVE WS-CWD-LEN TO WS-SHORT-CWD-LEN
            IF WS-HOME-LEN > 0 AND WS-CWD-LEN >= WS-HOME-LEN
                IF WS-CWD(1:WS-HOME-LEN) = WS-HOME(1:WS-HOME-LEN)
-                   IF WS-CWD-LEN = WS-HOME-LEN
+                   EVALUATE TRUE
+                     WHEN WS-CWD-LEN = WS-HOME-LEN
                        MOVE "~" TO WS-SHORT-CWD
                        MOVE 1 TO WS-SHORT-CWD-LEN
-                   ELSE IF WS-CWD(WS-HOME-LEN + 1:1) = "/"
+                     WHEN WS-CWD(WS-HOME-LEN + 1:1) = "/"
                        COMPUTE WS-K = WS-CWD-LEN - WS-HOME-LEN
                        MOVE SPACES TO WS-SHORT-CWD
                        MOVE 1 TO WS-SHORT-CWD-LEN
@@ -938,7 +939,7 @@
                               DELIMITED BY SIZE INTO WS-SHORT-CWD
                               WITH POINTER WS-SHORT-CWD-LEN
                        SUBTRACT 1 FROM WS-SHORT-CWD-LEN
-                   END-IF
+                   END-EVALUATE
                END-IF
            END-IF.
 
@@ -2053,6 +2054,7 @@
            PERFORM BUILD-SYSTEM-PROMPT
            CALL "ta_provider_debug" USING
                 BY VALUE WS-CFG-IS-ANTH
+                BY REFERENCE WS-CFG-AGENT BY VALUE WS-CFG-AGENT-LEN
                 BY REFERENCE WS-CFG-MODEL BY VALUE WS-CFG-MODEL-LEN
                 BY REFERENCE WS-CFG-BASE BY VALUE WS-CFG-BASE-LEN
                 BY REFERENCE WS-CFG-KEY BY VALUE WS-CFG-KEY-LEN
@@ -2401,7 +2403,8 @@
                MOVE 2 TO WS-ED-STATUS
                MOVE 1 TO WS-ED-DONE
              WHEN 4
-               IF WS-ED-LEN = 0
+               EVALUATE TRUE
+                 WHEN WS-ED-LEN = 0
                    MOVE SPACES TO WS-OUT-BUF
                    MOVE WS-CR TO WS-OUT-BUF(1:1)
                    MOVE WS-NL TO WS-OUT-BUF(2:1)
@@ -2410,10 +2413,10 @@
                         RETURNING WS-DUMMY
                    MOVE 1 TO WS-ED-STATUS
                    MOVE 1 TO WS-ED-DONE
-               ELSE IF WS-ED-POS < WS-ED-LEN
+                 WHEN WS-ED-POS < WS-ED-LEN
                    PERFORM ED-DELETE-AT-POS
                    PERFORM ED-REDRAW
-               END-IF
+               END-EVALUATE
              WHEN 1
                MOVE 0 TO WS-ED-POS
                PERFORM ED-REDRAW
@@ -2611,7 +2614,8 @@
                MOVE WS-ED-B TO WS-ED-CP-IN
                EXIT PARAGRAPH
            END-IF
-           IF WS-ED-B >= 192 AND WS-ED-B < 224
+           EVALUATE TRUE
+             WHEN WS-ED-B >= 192 AND WS-ED-B < 224
                CALL "ta_read_byte_timeout" USING BY VALUE 50
                     RETURNING WS-ED-B2
                IF WS-ED-B2 < 128
@@ -2620,7 +2624,7 @@
                END-IF
                COMPUTE WS-ED-CP-IN = (WS-ED-B - 192) * 64
                                      + (WS-ED-B2 - 128)
-           ELSE IF WS-ED-B >= 224 AND WS-ED-B < 240
+             WHEN WS-ED-B >= 224 AND WS-ED-B < 240
                CALL "ta_read_byte_timeout" USING BY VALUE 50
                     RETURNING WS-ED-B2
                CALL "ta_read_byte_timeout" USING BY VALUE 50
@@ -2632,7 +2636,7 @@
                COMPUTE WS-ED-CP-IN = (WS-ED-B - 224) * 4096
                                      + (WS-ED-B2 - 128) * 64
                                      + (WS-ED-B3 - 128)
-           ELSE IF WS-ED-B >= 240 AND WS-ED-B < 248
+             WHEN WS-ED-B >= 240 AND WS-ED-B < 248
                CALL "ta_read_byte_timeout" USING BY VALUE 50
                     RETURNING WS-ED-B2
                CALL "ta_read_byte_timeout" USING BY VALUE 50
@@ -2647,9 +2651,9 @@
                                      + (WS-ED-B2 - 128) * 4096
                                      + (WS-ED-B3 - 128) * 64
                                      + (WS-ED-B4 - 128)
-           ELSE
+             WHEN OTHER
                MOVE 0 TO WS-ED-CP-IN
-           END-IF.
+           END-EVALUATE.
 
        ED-INSERT-CP.
            IF WS-ED-LEN >= 4096
@@ -2817,20 +2821,21 @@
            PERFORM UNTIL WS-I > WS-ED-LOAD-LEN OR WS-ED-LEN >= 4096
                COMPUTE WS-ED-B =
                    FUNCTION ORD(WS-ED-LOAD-BUF(WS-I:1)) - 1
-               IF WS-ED-B < 128
+               EVALUATE TRUE
+                 WHEN WS-ED-B < 128
                    ADD 1 TO WS-ED-LEN
                    MOVE WS-ED-B TO WS-ED-CP(WS-ED-LEN)
                    ADD 1 TO WS-I
-               ELSE IF WS-ED-B >= 192 AND WS-ED-B < 224
-                       AND WS-I + 1 <= WS-ED-LOAD-LEN
+                 WHEN WS-ED-B >= 192 AND WS-ED-B < 224
+                      AND WS-I + 1 <= WS-ED-LOAD-LEN
                    COMPUTE WS-ED-B2 =
                        FUNCTION ORD(WS-ED-LOAD-BUF(WS-I + 1:1)) - 1
                    ADD 1 TO WS-ED-LEN
                    COMPUTE WS-ED-CP(WS-ED-LEN) =
                        (WS-ED-B - 192) * 64 + (WS-ED-B2 - 128)
                    ADD 2 TO WS-I
-               ELSE IF WS-ED-B >= 224 AND WS-ED-B < 240
-                       AND WS-I + 2 <= WS-ED-LOAD-LEN
+                 WHEN WS-ED-B >= 224 AND WS-ED-B < 240
+                      AND WS-I + 2 <= WS-ED-LOAD-LEN
                    COMPUTE WS-ED-B2 =
                        FUNCTION ORD(WS-ED-LOAD-BUF(WS-I + 1:1)) - 1
                    COMPUTE WS-ED-B3 =
@@ -2840,8 +2845,8 @@
                        (WS-ED-B - 224) * 4096 + (WS-ED-B2 - 128) * 64
                        + (WS-ED-B3 - 128)
                    ADD 3 TO WS-I
-               ELSE IF WS-ED-B >= 240 AND WS-ED-B < 248
-                       AND WS-I + 3 <= WS-ED-LOAD-LEN
+                 WHEN WS-ED-B >= 240 AND WS-ED-B < 248
+                      AND WS-I + 3 <= WS-ED-LOAD-LEN
                    COMPUTE WS-ED-B2 =
                        FUNCTION ORD(WS-ED-LOAD-BUF(WS-I + 1:1)) - 1
                    COMPUTE WS-ED-B3 =
@@ -2854,9 +2859,9 @@
                        + (WS-ED-B2 - 128) * 4096
                        + (WS-ED-B3 - 128) * 64 + (WS-ED-B4 - 128)
                    ADD 4 TO WS-I
-               ELSE
+                 WHEN OTHER
                    ADD 1 TO WS-I
-               END-IF
+               END-EVALUATE
            END-PERFORM
            MOVE WS-ED-LEN TO WS-ED-POS.
 
@@ -2868,11 +2873,12 @@
            END-PERFORM.
 
        APPEND-CP-TO-UTF8.
-           IF WS-ED-CP-IN < 128
+           EVALUATE TRUE
+             WHEN WS-ED-CP-IN < 128
                ADD 1 TO WS-ED-UTF8-LEN
                MOVE FUNCTION CHAR(WS-ED-CP-IN + 1)
                  TO WS-ED-UTF8(WS-ED-UTF8-LEN:1)
-           ELSE IF WS-ED-CP-IN < 2048
+             WHEN WS-ED-CP-IN < 2048
                COMPUTE WS-ED-B = 192 + (WS-ED-CP-IN / 64)
                COMPUTE WS-ED-B2 = 128 + FUNCTION MOD(WS-ED-CP-IN, 64)
                ADD 1 TO WS-ED-UTF8-LEN
@@ -2881,7 +2887,7 @@
                ADD 1 TO WS-ED-UTF8-LEN
                MOVE FUNCTION CHAR(WS-ED-B2 + 1)
                  TO WS-ED-UTF8(WS-ED-UTF8-LEN:1)
-           ELSE IF WS-ED-CP-IN < 65536
+             WHEN WS-ED-CP-IN < 65536
                COMPUTE WS-ED-B = 224 + (WS-ED-CP-IN / 4096)
                COMPUTE WS-ED-B2 =
                    128 + FUNCTION MOD(WS-ED-CP-IN / 64, 64)
@@ -2895,7 +2901,7 @@
                ADD 1 TO WS-ED-UTF8-LEN
                MOVE FUNCTION CHAR(WS-ED-B3 + 1)
                  TO WS-ED-UTF8(WS-ED-UTF8-LEN:1)
-           ELSE
+             WHEN OTHER
                COMPUTE WS-ED-B = 240 + (WS-ED-CP-IN / 262144)
                COMPUTE WS-ED-B2 =
                    128 + FUNCTION MOD(WS-ED-CP-IN / 4096, 64)
@@ -2914,24 +2920,25 @@
                ADD 1 TO WS-ED-UTF8-LEN
                MOVE FUNCTION CHAR(WS-ED-B4 + 1)
                  TO WS-ED-UTF8(WS-ED-UTF8-LEN:1)
-           END-IF.
+           END-EVALUATE.
 
        RUNE-WIDTH.
            MOVE 1 TO WS-ED-W
-           IF WS-ED-CP-IN = 0
-              OR (WS-ED-CP-IN >= 768 AND WS-ED-CP-IN <= 879)
-              OR (WS-ED-CP-IN >= 65024 AND WS-ED-CP-IN <= 65039)
-              OR WS-ED-CP-IN = 8205
+           EVALUATE TRUE
+             WHEN WS-ED-CP-IN = 0
+                  OR (WS-ED-CP-IN >= 768 AND WS-ED-CP-IN <= 879)
+                  OR (WS-ED-CP-IN >= 65024 AND WS-ED-CP-IN <= 65039)
+                  OR WS-ED-CP-IN = 8205
                MOVE 0 TO WS-ED-W
-           ELSE IF (WS-ED-CP-IN >= 4352 AND WS-ED-CP-IN <= 4447)
-                OR (WS-ED-CP-IN >= 11904 AND WS-ED-CP-IN <= 42191)
-                OR (WS-ED-CP-IN >= 44032 AND WS-ED-CP-IN <= 55203)
-                OR (WS-ED-CP-IN >= 63744 AND WS-ED-CP-IN <= 64255)
-                OR (WS-ED-CP-IN >= 65281 AND WS-ED-CP-IN <= 65376)
-                OR (WS-ED-CP-IN >= 127744 AND WS-ED-CP-IN <= 129791)
-                OR (WS-ED-CP-IN >= 131072 AND WS-ED-CP-IN <= 196605)
+             WHEN (WS-ED-CP-IN >= 4352 AND WS-ED-CP-IN <= 4447)
+                  OR (WS-ED-CP-IN >= 11904 AND WS-ED-CP-IN <= 42191)
+                  OR (WS-ED-CP-IN >= 44032 AND WS-ED-CP-IN <= 55203)
+                  OR (WS-ED-CP-IN >= 63744 AND WS-ED-CP-IN <= 64255)
+                  OR (WS-ED-CP-IN >= 65281 AND WS-ED-CP-IN <= 65376)
+                  OR (WS-ED-CP-IN >= 127744 AND WS-ED-CP-IN <= 129791)
+                  OR (WS-ED-CP-IN >= 131072 AND WS-ED-CP-IN <= 196605)
                MOVE 2 TO WS-ED-W
-           END-IF.
+           END-EVALUATE.
 
        ED-MOVE-TO-EOL.
            MOVE WS-ED-LEN TO WS-ED-POS

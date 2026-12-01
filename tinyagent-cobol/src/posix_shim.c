@@ -1261,7 +1261,19 @@ int32_t ta_format_arg_sum(const char *name, int32_t nlen, const char *inp, int32
         } else if (strcmp(nm, "delegate") == 0) {
             buf_apps(&raw, j_str(d, "agent"));
             const char *br = j_str(d, "brief");
-            if (*br) { buf_apps(&raw, ", \""); buf_apps(&raw, br); buf_push(&raw, '"'); }
+            if (*br) {
+                buf_apps(&raw, ", \"");
+                size_t bl = strlen(br);
+                if (bl > 60) {
+                    size_t cut = 60;
+                    while (cut > 0 && ((unsigned char)br[cut] & 0xC0) == 0x80) cut--;
+                    buf_app(&raw, br, cut);
+                    buf_apps(&raw, "\xE2\x80\xA6");
+                } else {
+                    buf_apps(&raw, br);
+                }
+                buf_push(&raw, '"');
+            }
         }
     }
     if (raw.len > 80) { raw.len = 80; raw.data[80] = '\0'; buf_apps(&raw, "\xE2\x80\xA6"); }
@@ -1981,12 +1993,14 @@ void ta_sess_log_stream_asst(const char *id, int32_t idlen, const char *agent, i
     buf_free(&b);
 }
 
-int32_t ta_provider_debug(int32_t is_anth, const char *model, int32_t modlen,
+int32_t ta_provider_debug(int32_t is_anth, const char *agent, int32_t aglen,
+                          const char *model, int32_t modlen,
                           const char *base_url, int32_t blen,
                           const char *api_key, int32_t klen,
                           const char *reasoning, int32_t rlen,
                           const char *sys_prompt, int32_t splen,
                           const char *user_txt, int32_t ulen) {
+    char *ag = dup_slice(agent, aglen);
     char *mod = dup_slice(model, modlen);
     char *base = dup_slice(base_url, blen);
     char *key = dup_slice(api_key, klen);
@@ -1996,8 +2010,9 @@ int32_t ta_provider_debug(int32_t is_anth, const char *model, int32_t modlen,
     buf_apps(&ub, "[{\"type\":\"text\",\"text\":"); buf_json_str(&ub, user_txt, (size_t)ulen); buf_apps(&ub, "}]");
     CMsg m = { 0, ub.data, 0, 1 };
     Buf pay; buf_init(&pay, 4096);
-    build_provider_payload(is_anth, "coder", mod, sysp, reas, &m, 1, 0, 1024, &pay);
+    build_provider_payload(is_anth, *ag ? ag : "coder", mod, sysp, reas, &m, 1, 0, 1024, &pay);
     buf_free(&ub);
+    free(ag);
 
     const char *td = getenv("TMPDIR"); if (!td || !*td) td = "/tmp";
     char tpath[512]; snprintf(tpath, sizeof(tpath), "%s/tinyagent-cobol-XXXXXX", td);
