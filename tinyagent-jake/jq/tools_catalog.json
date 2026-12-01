@@ -1,0 +1,125 @@
+[
+  {
+    "name": "bash",
+    "agents": ["coder", "explorer"],
+    "description": "Run a shell command with bash -c. Returns stdout+stderr and exit status.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "command": {"type": "string", "description": "Shell command to execute"},
+        "timeout_s": {"type": "integer", "description": "Timeout in seconds (default 120)"}
+      },
+      "required": ["command"]
+    }
+  },
+  {
+    "name": "grep",
+    "agents": ["coder", "planner", "explorer"],
+    "description": "Search files using ripgrep (rg), respecting .gitignore.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "pattern": {"type": "string", "description": "Regex pattern to search for"},
+        "path": {"type": "string", "description": "Optional file or directory path"},
+        "glob": {"type": "string", "description": "Optional glob filter"},
+        "case_insensitive": {"type": "boolean", "description": "Case-insensitive search"}
+      },
+      "required": ["pattern"]
+    }
+  },
+  {
+    "name": "read",
+    "agents": ["coder", "planner", "explorer"],
+    "description": "Read a text file with optional line offset and limit (default 2000 lines). Rejects binary files.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "path": {"type": "string", "description": "File path to read"},
+        "offset": {"type": "integer", "description": "Line offset to start reading from (0-based)"},
+        "limit": {"type": "integer", "description": "Maximum number of lines to read (default 2000)"}
+      },
+      "required": ["path"]
+    }
+  },
+  {
+    "name": "write",
+    "agents": ["coder"],
+    "description": "Write content to a file, creating parent directories and overwriting if it exists.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "path": {"type": "string", "description": "File path to write"},
+        "content": {"type": "string", "description": "Full file contents"}
+      },
+      "required": ["path", "content"]
+    }
+  },
+  {
+    "name": "read_history",
+    "agents": ["coder", "planner", "explorer"],
+    "description": "Read rendered summaries of earlier session log entries, or expand a single entry by index.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "offset": {"type": "integer", "description": "0-based entry index to start scanning from (default 0)"},
+        "limit": {"type": "integer", "description": "Max entries to return (default 20)"},
+        "types": {"type": "array", "items": {"type": "string"}, "description": "Filter by entry types"},
+        "role": {"type": "string", "description": "Filter message entries by role"},
+        "query": {"type": "string", "description": "Case-insensitive substring filter"},
+        "expand_index": {"type": "integer", "description": "Return full JSON of this single 0-based entry index"}
+      }
+    }
+  },
+  {
+    "name": "task_create",
+    "agents": ["coder", "planner"],
+    "description": "Create a new active task list for this session, archiving any existing active task list.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "title": {"type": "string", "description": "Task list title"},
+        "items": {"type": "array", "items": {"type": "string"}, "description": "Task item descriptions"}
+      },
+      "required": ["title", "items"]
+    }
+  },
+  {
+    "name": "task_update",
+    "agents": ["coder", "planner"],
+    "description": "Update the status or text of an item in the active task list.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string", "description": "Task item id (e.g. t1)"},
+        "status": {"type": "string", "enum": ["pending", "in_progress", "done", "skipped"], "description": "New status"},
+        "text": {"type": "string", "description": "New text"}
+      },
+      "required": ["id"]
+    }
+  },
+  {
+    "name": "task_list",
+    "agents": ["coder", "planner"],
+    "description": "Return the active task list formatted as markdown.",
+    "input_schema": {"type": "object", "properties": {}}
+  },
+  {
+    "name": "task_get_active",
+    "agents": ["coder", "planner"],
+    "description": "Return the active task list JSON verbatim, or null if none exists.",
+    "input_schema": {"type": "object", "properties": {}}
+  },
+  {
+    "name": "delegate",
+    "agents": ["coder", "planner"],
+    "description": "Delegate a task to a specialist sub-agent (explorer or planner) and return its final summary.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "agent": {"type": "string", "enum": ["explorer", "planner"], "description": "Target specialist agent"},
+        "brief": {"type": "string", "description": "Clear brief describing what the sub-agent should do"}
+      },
+      "required": ["agent", "brief"]
+    }
+  }
+]

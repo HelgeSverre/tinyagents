@@ -1,0 +1,53 @@
+set shell := ["bash", "-uc"]
+set dotenv-load
+
+bin_name := "tinyagent-jake"
+local_bin := env_var_or_default("LOCAL_BIN", env_var("HOME") + "/.local/bin")
+project_dir := justfile_directory()
+built_bin := project_dir + "/tinyagent-jake"
+
+[private]
+default:
+    @just --list
+
+# Build and run in [path]
+dev path=".":
+    @just build
+    cd "{{path}}" && "{{built_bin}}"
+
+# Inline prompts/*.md into build/Jakefile and generate wrapper binary
+build:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{project_dir}}"
+    mkdir -p build
+    python3 - <<'PY'
+    import base64
+    from pathlib import Path
+    tmpl = Path("Jakefile.in").read_text(encoding="utf-8")
+    defs = []
+    for name in ("explorer", "planner", "coder"):
+        b64 = base64.b64encode(Path(f"prompts/{name}.md").read_bytes()).decode("ascii")
+        defs.append(f'prompt_{name}_b64 = "{b64}"')
+    Path("build/Jakefile").write_text(tmpl.replace("# @PROMPTS_B64@", "\n".join(defs)), encoding="utf-8")
+    PY
+    cat > "{{built_bin}}" <<'EOF'
+    #!/usr/bin/env bash
+    exec "{{project_dir}}/tinyagent-jake.sh" "$@"
+    EOF
+    chmod +x "{{built_bin}}" "{{project_dir}}/tinyagent-jake.sh" helpers/*.py
+
+build-release: build
+
+clean:
+    rm -rf "{{project_dir}}/build" "{{built_bin}}"
+
+# Install wrapper → $LOCAL_BIN (default ~/.local/bin)
+install: build-release
+    mkdir -p "{{local_bin}}"
+    install -m 0755 "{{built_bin}}" "{{local_bin}}/{{bin_name}}"
+    @echo "installed: {{local_bin}}/{{bin_name}}"
+
+uninstall:
+    rm -f "{{local_bin}}/{{bin_name}}"
+    @echo "uninstalled: {{local_bin}}/{{bin_name}}"
