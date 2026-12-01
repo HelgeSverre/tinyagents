@@ -1,0 +1,6 @@
+/tinyagent-fortran
+/build/
+/src/mod_prompts_data.f90
+*.mod
+*.o
+*.dSYM/

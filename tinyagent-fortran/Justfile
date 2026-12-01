@@ -1,0 +1,73 @@
+set shell := ["bash", "-uc"]
+set dotenv-load
+
+bin_name := "tinyagent-fortran"
+local_bin := env_var_or_default("LOCAL_BIN", env_var("HOME") + "/.local/bin")
+project_dir := justfile_directory()
+built_bin := project_dir + "/tinyagent-fortran"
+
+f_sources := "src/mod_posix.f90 src/mod_util.f90 src/mod_json.f90 src/mod_types.f90 src/mod_prompts_data.f90 src/mod_term.f90 src/mod_session.f90 src/mod_tools.f90 src/mod_provider.f90 src/mod_agent.f90 src/main.f90"
+
+[private]
+default:
+    @just --list
+
+# Build and run in [path]
+dev path=".":
+    @just build
+    cd "{{path}}" && "{{built_bin}}"
+
+[private]
+gen-prompts:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{project_dir}}"
+    python3 - <<'PY'
+    from pathlib import Path
+    out = ["module mod_prompts_data", "  implicit none", "contains"]
+    for name in ("explorer", "planner", "coder"):
+        data = Path(f"prompts/{name}.md").read_bytes()
+        out.append(f"  function prompt_{name}_raw() result(res)")
+        out.append("    character(len=:), allocatable :: res")
+        chunks = []
+        cur = []
+        for b in data:
+            if 32 <= b <= 126 and b != 39 and b != 92:
+                cur.append(chr(b))
+            else:
+                if cur:
+                    chunks.append("'" + "".join(cur) + "'")
+                    cur = []
+                chunks.append(f"achar({b})")
+            if len(cur) >= 60:
+                chunks.append("'" + "".join(cur) + "'")
+                cur = []
+        if cur:
+            chunks.append("'" + "".join(cur) + "'")
+        out.append("    res = ''")
+        for i in range(0, len(chunks), 8):
+            expr = " // ".join(chunks[i:i+8])
+            out.append(f"    res = res // {expr}")
+        out.append("  end function")
+    out.append("end module mod_prompts_data")
+    Path("src/mod_prompts_data.f90").write_text("\n".join(out) + "\n")
+    PY
+
+build: gen-prompts
+    cd "{{project_dir}}" && mkdir -p build && gfortran -g -O0 -c src/posix_shim.c -o build/posix_shim.o && gfortran -g -O0 -ffree-line-length-none -J build build/posix_shim.o {{f_sources}} -o "{{built_bin}}"
+
+build-release: gen-prompts
+    cd "{{project_dir}}" && mkdir -p build && gfortran -O2 -c src/posix_shim.c -o build/posix_shim.o && gfortran -O2 -ffree-line-length-none -J build build/posix_shim.o {{f_sources}} -o "{{built_bin}}"
+
+clean:
+    rm -rf "{{project_dir}}/build" "{{built_bin}}" "{{project_dir}}/src/mod_prompts_data.f90"
+
+# Release build → $LOCAL_BIN (default ~/.local/bin)
+install: build-release
+    mkdir -p "{{local_bin}}"
+    install -m 0755 "{{built_bin}}" "{{local_bin}}/{{bin_name}}"
+    @echo "installed: {{local_bin}}/{{bin_name}}"
+
+uninstall:
+    rm -f "{{local_bin}}/{{bin_name}}"
+    @echo "uninstalled: {{local_bin}}/{{bin_name}}"
