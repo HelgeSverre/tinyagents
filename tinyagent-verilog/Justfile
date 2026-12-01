@@ -1,0 +1,61 @@
+set shell := ["bash", "-uc"]
+set dotenv-load
+
+bin_name := "tinyagent-verilog"
+local_bin := env_var_or_default("LOCAL_BIN", env_var("HOME") + "/.local/bin")
+project_dir := justfile_directory()
+built_bin := project_dir + "/tinyagent-verilog"
+
+sv_sources := "src/prompts_rom.sv src/pkg_dpi.sv src/pkg_util.sv src/pkg_json.sv src/pkg_types.sv src/pkg_term.sv src/pkg_session.sv src/pkg_tools.sv src/pkg_provider.sv src/tinyagent_top.sv"
+
+[private]
+default:
+    @just --list
+
+# Build and run in [path]
+dev path=".":
+    @just build
+    cd "{{path}}" && "{{built_bin}}"
+
+[private]
+gen-prompts:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{project_dir}}"
+    python3 - <<'PY'
+    from pathlib import Path
+    out = ["package prompts_rom;"]
+    for name in ("explorer", "planner", "coder"):
+        data = Path(f"prompts/{name}.md").read_bytes()
+        esc = []
+        for b in data:
+            if b == 92: esc.append("\\\\")
+            elif b == 34: esc.append('\\"')
+            elif b == 10: esc.append("\\n")
+            elif b == 13: esc.append("\\r")
+            elif b == 9:  esc.append("\\t")
+            elif 32 <= b <= 126: esc.append(chr(b))
+            else: esc.append(f"\\x{b:02x}")
+        out.append(f'  localparam string PROMPT_{name.upper()} = "{"".join(esc)}";')
+    out.append("endpackage")
+    Path("src/prompts_rom.sv").write_text("\n".join(out) + "\n")
+    PY
+
+build: gen-prompts
+    cd "{{project_dir}}" && verilator --cc --exe --build -j 0 --Mdir obj_dir -o "{{built_bin}}" --top-module tinyagent_top -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-IGNOREDRETURN -CFLAGS "-O0" {{sv_sources}} src/sim_main.cpp src/dpi_posix.c
+
+build-release: gen-prompts
+    cd "{{project_dir}}" && verilator --cc --exe --build -j 0 --Mdir obj_dir -o "{{built_bin}}" --top-module tinyagent_top -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-IGNOREDRETURN -CFLAGS "-O2" {{sv_sources}} src/sim_main.cpp src/dpi_posix.c
+
+clean:
+    rm -rf "{{project_dir}}/obj_dir" "{{built_bin}}" "{{project_dir}}/src/prompts_rom.sv"
+
+# Release build → $LOCAL_BIN (default ~/.local/bin)
+install: build-release
+    mkdir -p "{{local_bin}}"
+    install -m 0755 "{{built_bin}}" "{{local_bin}}/{{bin_name}}"
+    @echo "installed: {{local_bin}}/{{bin_name}}"
+
+uninstall:
+    rm -f "{{local_bin}}/{{bin_name}}"
+    @echo "uninstalled: {{local_bin}}/{{bin_name}}"

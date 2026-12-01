@@ -1,0 +1,4 @@
+/tinyagent-verilog
+/obj_dir/
+/src/prompts_rom.sv
+*.dSYM/
