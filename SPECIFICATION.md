@@ -398,11 +398,15 @@ Active when **both stdin and stdout are TTYs**. Otherwise read plain lines (`--p
 
 ```
 start = 0
-while P + w(start..pos) >= cols:  start += 1
+while start < pos and P + w(start..pos) >= cols:  start += 1
 end = len(buffer)
-while P + w(start..end) > cols:   end -= 1
+while end > start and P + w(start..end) > cols:   end -= 1
 draw buffer[start..end];  cursor column = P + w(start..pos)
 ```
+
+The `start < pos` and `end > start` guards are required, not defensive: when `cols <= P` the window width reaches 0 while `P >= cols` stays true, so the unguarded loops never terminate. A terminal reporting 1–2 columns must still leave the editor responsive.
+
+A resize (`SIGWINCH`) needs no handling beyond the width re-read above: dragging a window mid-line may leave the row stale until the next keystroke or redraw. That is permitted — only the screen after the *next* redraw is specified.
 
 **Display width.** 2 for U+1100–115F, U+2E80–303E, U+3041–33FF, U+3400–4DBF, U+4E00–9FFF, U+A000–A4CF, U+AC00–D7A3, U+F900–FAFF, U+FE30–FE4F, U+FF00–FF60, U+FFE0–FFE6, U+1F300–1F64F, U+1F900–1F9FF, U+20000–3FFFD; 0 for U+0300–036F, U+200B–200F, U+FE00–FE0F; 1 otherwise.
 
