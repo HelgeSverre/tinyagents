@@ -1,8 +1,8 @@
 # tinyagents
 
 [![license](https://img.shields.io/badge/license-MIT-1a7f37?style=flat-square&labelColor=24292f)](LICENSE)
-[![complete](https://img.shields.io/badge/complete-13%20of%2013-8250df?style=flat-square&labelColor=24292f)](#implementations)
-[![planned](https://img.shields.io/badge/planned-48-57606a?style=flat-square&labelColor=24292f)](#planned-languages)
+[![complete](https://img.shields.io/badge/complete-16%20of%2016-8250df?style=flat-square&labelColor=24292f)](#implementations)
+[![planned](https://img.shields.io/badge/planned-45-57606a?style=flat-square&labelColor=24292f)](#planned-languages)
 [![spec](https://img.shields.io/badge/spec-SPECIFICATION.md-9a6700?style=flat-square&labelColor=24292f)](SPECIFICATION.md)
 
 A minimal AI coding agent with a scrollback transcript and a one-line prompt editor — specified once, reimplemented in many languages to compare how each language expresses the same problem.
@@ -25,6 +25,9 @@ _Each row links to the track directory. Status counts the eight steps of [`SPECI
 | Kotlin   | [![Kotlin](https://img.shields.io/badge/Kotlin-7F52FF?logo=kotlin&logoColor=white)](tinyagent-kotlin/) | [`tinyagent-kotlin/`](tinyagent-kotlin/) | ✅ Complete (1–8) | **Kotlin 2.1 / JVM** (GraalVM native-image not wired yet); Ktor CIO + kotlinx.serialization |
 | Haxe     | [![Haxe](https://img.shields.io/badge/Haxe-EA8220?logo=haxe&logoColor=white)](tinyagent-haxe/)         | [`tinyagent-haxe/`](tinyagent-haxe/)     | ✅ Complete (1–8) | **Haxe 4.3 + hxcpp**; `curl -K -` subprocess; small inline-C++ POSIX shim |
 | Swift    | [![Swift](https://img.shields.io/badge/Swift-F05138?logo=swift&logoColor=white)](tinyagent-swift/)     | [`tinyagent-swift/`](tinyagent-swift/)   | ✅ Complete (1–8) | **Swift 6.2 + SwiftPM**; `URLSession` streaming; `posix_spawn` process groups; build plugin embeds prompts |
+| Rust     | [![Rust](https://img.shields.io/badge/Rust-000000?logo=rust&logoColor=white)](tinyagent-rust/)         | [`tinyagent-rust/`](tinyagent-rust/)     | ✅ Complete (1–8) | **Cargo / Rust**; hand-rolled SSE, raw termios line editor, `include_str!` embedded prompts |
+| Bun      | [![Bun](https://img.shields.io/badge/Bun-000000?logo=bun&logoColor=white)](tinyagent-bun/)             | [`tinyagent-bun/`](tinyagent-bun/)       | ✅ Complete (1–8) | **Bun / TypeScript**; `bun build --compile` single binary; embedded prompts; native `fetch` SSE |
+| C        | [![C](https://img.shields.io/badge/C-A8B9CC?logo=c&logoColor=black)](tinyagent-c/)                     | [`tinyagent-c/`](tinyagent-c/)           | ✅ Complete (1–8) | **C**, zero third-party deps; arena allocator, hand-rolled JSON & SSE, `gen/prompts.h` embedded prompts |
 | Odin     | [![Odin](https://img.shields.io/badge/Odin-3882D2?logoColor=white)](tinyagent-odin/)                   | [`tinyagent-odin/`](tinyagent-odin/)     | ✅ Complete (1–8) | **Odin 2026-09**, stdlib-only (`core:`); `curl -K -` with `poll()` idle timeout; `#load` prompts; 473 KB binary |
 | Fortran  | [![Fortran](https://img.shields.io/badge/Fortran-734F96?logo=fortran&logoColor=white)](tinyagent-fortran/) | [`tinyagent-fortran/`](tinyagent-fortran/) | ✅ Complete (1–8) | **gfortran 16.2** (Fortran 2018/2023); `elemental` UTF-8 line editor, arena JSON, 2D tool matrix, C POSIX shim; 338 KB binary |
 | Verilog  | [![SystemVerilog](https://img.shields.io/badge/Verilog-007ACC?logoColor=white)](tinyagent-verilog/)    | [`tinyagent-verilog/`](tinyagent-verilog/) | ✅ Complete (1–8) | **Verilator 5.054** (SystemVerilog); clocked top-level FSM, 128-bit bit-vector ULID, 10-bit `TOOL_MASK` ROM, DPI-C POSIX bridge |
@@ -43,10 +46,8 @@ _Chosen for paradigm contrast rather than for convenience: every entry below is 
 
 | Language                                  | What it stresses                                                          |
 | ----------------------------------------- | ------------------------------------------------------------------------- |
-| [Rust](https://www.rust-lang.org)         | Ownership, `tokio`/`reqwest`; the obvious reference for the 300 ms budget |
 | [Go](https://go.dev)                      | Goroutines, `net/http` streaming, one static binary for free              |
 | [Zig](https://ziglang.org)                | Comptime, manual allocation, `std.http`, error unions everywhere          |
-| [C](https://en.cppreference.com/w/c)      | The floor: no deps at all, hand-rolled JSON and SSE, deliberate footguns  |
 | [C++](https://isocpp.org)                 | RAII + `<format>`; how much stdlib before the comparison stops meaning something |
 | [D](https://dlang.org)                    | CTFE and mixins do the codegen; GC vs `@nogc`, ranges, `ldc2`             |
 | [Ada](https://ada-lang.io)                | Contracts, strong typing and tasking; a safety-critical posture           |
@@ -89,7 +90,6 @@ _Chosen for paradigm contrast rather than for convenience: every entry below is 
 | [Ruby](https://www.ruby-lang.org)     | Blocks, Fibers, stdlib `Net::HTTP`; gem hygiene                     |
 | [Lua](https://www.lua.org)            | Tiny runtime, `io.popen` + curl, no batteries whatsoever            |
 | [PHP](https://www.php.net)            | Generators and `curl` streaming; a cold start you get almost for free |
-| [Bun](https://bun.sh)                 | Bun's HTTP server plus a single-binary compile of TypeScript        |
 | [Crystal](https://crystal-lang.org)   | Ruby feel with static types, fibers, `--release` binaries           |
 | [Tcl](https://www.tcl-lang.org)       | Everything is a string; event loop instead of async; `package require http` |
 | [Raku](https://raku.org)              | Grammars for the SSE/JSON parsing, built-in concurrency             |
@@ -246,6 +246,9 @@ tinyagent/
 ├── tinyagent-haxe/        – Haxe     · hxcpp + curl
 ├── tinyagent-kotlin/      – Kotlin   · JVM + GraalVM native-image
 ├── tinyagent-swift/       – Swift    · SwiftPM
+├── tinyagent-rust/        – Rust     · Cargo, raw termios, hand-rolled SSE
+├── tinyagent-bun/         – Bun      · TypeScript, bun build --compile
+├── tinyagent-c/           – C        · zero deps, arena allocator, hand-rolled JSON/SSE
 ├── tinyagent-odin/        – Odin     · stdlib-only, #load prompts
 ├── tinyagent-fortran/     – Fortran  · gfortran 16.2, arena JSON, C POSIX shim
 ├── tinyagent-verilog/     – Verilog  · Verilator 5.054, clocked FSM, DPI-C shim

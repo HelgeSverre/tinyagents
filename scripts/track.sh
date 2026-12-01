@@ -23,6 +23,9 @@ case $lang in
   haxe)   bin=$dir/bin/Main ;;
   sema)   bin=$dir/tinyagent-sema ;;
   swift)  bin=$dir/.build/debug/tinyagent-swift ;;
+  rust)   bin=$dir/target/debug/tinyagent-rust ;;
+  bun)    bin=$dir/build/tinyagent-bun ;;
+  c)      bin=$dir/tinyagent-c ;;
   odin)   bin=$dir/tinyagent-odin ;;
   fortran) bin=$dir/tinyagent-fortran ;;
   verilog) bin=$dir/tinyagent-verilog ;;

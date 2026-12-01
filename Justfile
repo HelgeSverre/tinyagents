@@ -2,7 +2,7 @@ set dotenv-load
 set positional-arguments
 
 root := justfile_directory()
-tracks := "ocaml fsharp nim dart kotlin haxe sema swift odin fortran verilog make prolog"
+tracks := "ocaml fsharp nim dart kotlin haxe sema swift rust bun c odin fortran verilog make prolog"
 
 [private]
 default:
@@ -51,6 +51,20 @@ sema *args:
 swift *args:
     @"{{ root }}/scripts/track.sh" run swift "$@"
 
+[group('agents')]
+[no-cd]
+rust *args:
+    @"{{ root }}/scripts/track.sh" run rust "$@"
+
+[group('agents')]
+[no-cd]
+bun *args:
+    @"{{ root }}/scripts/track.sh" run bun "$@"
+
+[group('agents')]
+[no-cd]
+c *args:
+    @"{{ root }}/scripts/track.sh" run c "$@"
 
 [group('agents')]
 [no-cd]
@@ -76,6 +90,7 @@ make *args:
 [no-cd]
 prolog *args:
     @"{{ root }}/scripts/track.sh" run prolog "$@"
+
 
 # Smoke-test one track against the real providers
 [group('test')]
