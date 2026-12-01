@@ -39,6 +39,9 @@ case $lang in
   lua)     bin=$dir/tinyagent-lua ;;
   racket)  bin=$dir/tinyagent-racket ;;
   ruby)    bin=$dir/tinyagent-ruby ;;
+  pony)    bin=$dir/tinyagent-pony ;;
+  just)    bin=$dir/tinyagent-just ;;
+  jake)    bin=$dir/tinyagent-jake ;;
   *) echo "unknown track: $lang" >&2; exit 2 ;;
 esac
 

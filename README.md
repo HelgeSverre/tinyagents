@@ -1,8 +1,8 @@
 # tinyagents
 
 [![license](https://img.shields.io/badge/license-MIT-1a7f37?style=flat-square&labelColor=24292f)](LICENSE)
-[![complete](https://img.shields.io/badge/complete-24%20of%2024-8250df?style=flat-square&labelColor=24292f)](#implementations)
-[![planned](https://img.shields.io/badge/planned-37-57606a?style=flat-square&labelColor=24292f)](#planned-languages)
+[![complete](https://img.shields.io/badge/complete-27%20of%2027-8250df?style=flat-square&labelColor=24292f)](#implementations)
+[![planned](https://img.shields.io/badge/planned-34-57606a?style=flat-square&labelColor=24292f)](#planned-languages)
 [![spec](https://img.shields.io/badge/spec-SPECIFICATION.md-9a6700?style=flat-square&labelColor=24292f)](SPECIFICATION.md)
 
 A minimal AI coding agent with a scrollback transcript and a one-line prompt editor — specified once, reimplemented in many languages to compare how each language expresses the same problem.
@@ -41,6 +41,9 @@ _Each row links to the track directory. Status counts the eight steps of [`SPECI
 | Lua      | [![Lua](https://img.shields.io/badge/Lua-2C2D72?logo=lua&logoColor=white)](tinyagent-lua/)             | [`tinyagent-lua/`](tinyagent-lua/)       | ✅ Complete (1–8) | **Lua 5.5** (`liblua.a`); `package.preload` bundled modules + POSIX C host; 359 KB static binary; 4.3 ms cold start |
 | Racket   | [![Racket](https://img.shields.io/badge/Racket-9F1D20?logo=racket&logoColor=white)](tinyagent-racket/) | [`tinyagent-racket/`](tinyagent-racket/) | ✅ Complete (1–8) | **Racket 9.3** (`#lang racket/base`); compile-time `define-syntax` prompts, `sync/timeout`, `raco exe` standalone binary |
 | Ruby     | [![Ruby](https://img.shields.io/badge/Ruby-CC342D?logo=ruby&logoColor=white)](tinyagent-ruby/)         | [`tinyagent-ruby/`](tinyagent-ruby/)     | ✅ Complete (1–8) | **Ruby 4.0**, stdlib-only (`Net::HTTP`, `io/console`, `Process.spawn` pgroup); zero gems; 90 KB bundled script |
+| Pony     | [![Pony](https://img.shields.io/badge/Pony-D96B27?logoColor=white)](tinyagent-pony/)                   | [`tinyagent-pony/`](tinyagent-pony/)     | ✅ Complete (1–8) | **Pony 0.78**, actors + reference capabilities, persistent `json`, C POSIX shim; 1.27 MiB native binary |
+| Just     | [![Just](https://img.shields.io/badge/Just-3B82F6?logoColor=white)](tinyagent-just/)                   | [`tinyagent-just/`](tinyagent-just/)     | ✅ Complete (1–8) | **Just 1.58** + `jq`; raw triple-quoted prompts, parameterized `[no-cd]` recipes, recursive `just` delegate |
+| Jake     | [![Jake](https://img.shields.io/badge/Jake-10B981?logoColor=white)](tinyagent-jake/)                   | [`tinyagent-jake/`](tinyagent-jake/)     | ✅ Complete (1–8) | **Jake 0.9.9** + `jq`; `@if` provider selection, 24-recipe task graph, recursive `jake` delegate |
 
 Per-track detail — progress, build notes, deviations, tradeoffs — lives in each implementation's `README.md` and `JOURNAL.md`.
 
@@ -109,13 +112,10 @@ _Chosen for paradigm contrast rather than for convenience: every entry below is 
 
 | Language                                              | What it stresses                                                |
 | ----------------------------------------------------- | --------------------------------------------------------------- |
-| [Pony](https://www.ponylang.io)                       | Actors plus reference capabilities; data-race freedom by types  |
 | [Zed](https://github.com/zedlanguage/zed)             | Reactive dataflow where the program is a value DAG              |
 | [Zerolang](https://zerolang.ai)                       | Graph-is-the-program, agent-checked patches, readable projections |
 | [Unison](https://www.unison-lang.org)                 | Content-addressed code; no build-or-link step in the usual sense |
 | [Pharo](https://pharo.org)                            | Live image and message passing; where the "single binary" goes  |
-| [Just](https://just.systems)                          | A task runner with real interpolation, parameters and shebang recipes — the loophole being that a `#!/usr/bin/env bash` recipe is a whole program with arguments passed in. It also runs this repo's own Justfile, which makes it the control case for the family |
-| [Jakefile](https://jakefile.dev)                      | A task graph as the agent loop: one `turn` task, one task per tool, `@if` for provider selection, session state in files, `jq` for JSON, `curl -N` for SSE. It has no data structures and no in-process state, so the honest question it asks is where the shell ends and the language begins. |
 
 _First three to start with, if the choice is free: **Pony**, **Koka** and **Unison** — none of the three has a covered analogue among the eight complete tracks._
 
@@ -262,6 +262,9 @@ tinyagent/
 ├── tinyagent-lua/         – Lua      · Lua 5.5, liblua.a static binary (359 KB)
 ├── tinyagent-racket/      – Racket   · Racket 9.3, raco exe, compile-time macros
 ├── tinyagent-ruby/        – Ruby     · Ruby 4.0, stdlib-only, zero gems
+├── tinyagent-pony/        – Pony     · Pony 0.78, actors + ref caps, 1.27 MiB binary
+├── tinyagent-just/        – Just     · Just 1.58 + jq, parameterized [no-cd] recipes
+├── tinyagent-jake/        – Jake     · Jake 0.9.9 + jq, @if task graph
 └── tinyagent-sema/        – Sema     · VM-hosted
 ```
 

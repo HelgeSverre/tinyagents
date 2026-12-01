@@ -2,7 +2,7 @@ set dotenv-load
 set positional-arguments
 
 root := justfile_directory()
-tracks := "ocaml fsharp nim dart kotlin haxe sema swift rust bun c odin fortran verilog make prolog forth janet tcl go zig lua racket ruby"
+tracks := "ocaml fsharp nim dart kotlin haxe sema swift rust bun c odin fortran verilog make prolog forth janet tcl go zig lua racket ruby pony just jake"
 
 [private]
 default:
@@ -130,6 +130,21 @@ racket *args:
 [no-cd]
 ruby *args:
     @"{{ root }}/scripts/track.sh" run ruby "$@"
+
+[group('agents')]
+[no-cd]
+pony *args:
+    @"{{ root }}/scripts/track.sh" run pony "$@"
+
+[group('agents')]
+[no-cd]
+just *args:
+    @"{{ root }}/scripts/track.sh" run just "$@"
+
+[group('agents')]
+[no-cd]
+jake *args:
+    @"{{ root }}/scripts/track.sh" run jake "$@"
 
 
 # Smoke-test one track against the real providers
