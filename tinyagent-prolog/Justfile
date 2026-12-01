@@ -1,0 +1,35 @@
+set shell := ["bash", "-uc"]
+set dotenv-load
+
+bin_name := "tinyagent-prolog"
+local_bin := env_var_or_default("LOCAL_BIN", env_var("HOME") + "/.local/bin")
+project_dir := justfile_directory()
+built_bin := project_dir + "/tinyagent-prolog"
+
+[private]
+default:
+    @just --list
+
+# Build and run in [path]
+dev path=".":
+    @just build
+    cd "{{path}}" && "{{built_bin}}"
+
+build:
+    cd "{{project_dir}}" && swipl -q -g 'consult("src/main.pl"), qsave_program("tinyagent-prolog", [goal(main), toplevel(halt), stand_alone(true), autoload(false)])' -t halt
+
+build-release:
+    cd "{{project_dir}}" && swipl -q -O -g 'consult("src/main.pl"), qsave_program("tinyagent-prolog", [goal(main), toplevel(halt), stand_alone(true), autoload(false)])' -t halt
+
+clean:
+    rm -f "{{built_bin}}"
+
+# Release build → $LOCAL_BIN (default ~/.local/bin)
+install: build-release
+    mkdir -p "{{local_bin}}"
+    install -m 0755 "{{built_bin}}" "{{local_bin}}/{{bin_name}}"
+    @echo "installed: {{local_bin}}/{{bin_name}}"
+
+uninstall:
+    rm -f "{{local_bin}}/{{bin_name}}"
+    @echo "uninstalled: {{local_bin}}/{{bin_name}}"
